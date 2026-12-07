@@ -4,6 +4,9 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "bin": {
+    "pairrun": "./dist/bin.js"
+  },
   "exports": {
     ".": {
       "source": "./src/index.ts",

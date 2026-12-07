@@ -35,7 +35,14 @@ importers:
 
   packages/action: {}
 
-  packages/analysis: {}
+  packages/analysis:
+    dependencies:
+      '@pairrun/probes':
+        specifier: workspace:*
+        version: link:../probes
+      '@pairrun/stats':
+        specifier: workspace:*
+        version: link:../stats
 
   packages/cli:
     dependencies:

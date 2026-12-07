@@ -3,7 +3,7 @@
 
 import { randomBytes } from 'node:crypto';
 
-import { eq } from 'drizzle-orm';
+import { and, eq, gt } from 'drizzle-orm';
 import { cookies } from 'next/headers';
 import { cache } from 'react';
 
@@ -12,6 +12,9 @@ import { sessions, users } from '@/db/schema';
 import { verifyPassword } from '@/lib/password';
 
 const SESSION_COOKIE = 'session';
+// How long a login lasts. The server checks this itself: the cookie's expiry is
+// applied by the browser, and a copied token would ignore it.
+const SESSION_DAYS = 30;
 
 export interface User {
   id: number;
@@ -33,9 +36,14 @@ export const getCurrentUser = cache(async (): Promise<User | null> => {
     .select({ id: users.id, email: users.email, name: users.name })
     .from(sessions)
     .innerJoin(users, eq(users.id, sessions.userId))
-    .where(eq(sessions.id, token));
+    .where(and(eq(sessions.id, token), gt(sessions.createdAt, sessionCutoff())));
   return user ?? null;
 });
+
+/** Sessions started before this have expired. */
+function sessionCutoff(): Date {
+  return new Date(Date.now() - SESSION_DAYS * 24 * 60 * 60 * 1000);
+}
 
 /** Starts a session if the email and password match. Call from a server action. */
 export async function logIn(email: string, password: string): Promise<boolean> {
@@ -51,7 +59,7 @@ export async function logIn(email: string, password: string): Promise<boolean> {
     httpOnly: true,
     sameSite: 'lax',
     path: '/',
-    maxAge: 60 * 60 * 24 * 30, // 30 days
+    maxAge: SESSION_DAYS * 24 * 60 * 60, // in seconds
     // Not `secure`: the example runs on plain http, and Chrome drops secure
     // cookies on http hosts other than localhost (Docker service names, LAN IPs).
   });

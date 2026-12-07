@@ -4,15 +4,15 @@ import { redirect } from 'next/navigation';
 
 import { getCurrentUser } from '@/lib/auth';
 import { getCartId } from '@/lib/cart';
-import type { FormState } from '@/lib/form';
+import { formText, type FormState } from '@/lib/form';
 import { placeOrder } from '@/lib/orders';
 
 const EMAIL = /^[^\s@]+@[^\s@]+$/;
 
 export async function placeOrderAction(_previous: FormState, form: FormData): Promise<FormState> {
-  const name = String(form.get('name') ?? '').trim();
-  const email = String(form.get('email') ?? '').trim();
-  const address = String(form.get('address') ?? '').trim();
+  const name = formText(form, 'name')?.trim() ?? '';
+  const email = formText(form, 'email')?.trim() ?? '';
+  const address = formText(form, 'address')?.trim() ?? '';
   if (name === '' || address === '' || !EMAIL.test(email)) {
     return { error: 'Please fill in your name, a valid email and your address.' };
   }

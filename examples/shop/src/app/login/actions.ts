@@ -3,11 +3,13 @@
 import { redirect } from 'next/navigation';
 
 import { logIn } from '@/lib/auth';
-import type { FormState } from '@/lib/form';
+import { formText, type FormState } from '@/lib/form';
 
 export async function logInAction(_previous: FormState, form: FormData): Promise<FormState> {
-  const email = String(form.get('email') ?? '');
-  const password = String(form.get('password') ?? '');
-  if (!(await logIn(email, password))) return { error: 'Wrong email or password.' };
+  const email = formText(form, 'email');
+  const password = formText(form, 'password');
+  if (email === null || password === null || !(await logIn(email, password))) {
+    return { error: 'Wrong email or password.' };
+  }
   redirect('/account');
 }

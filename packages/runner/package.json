@@ -14,5 +14,8 @@
   "files": [
     "dist",
     "!dist/**/*.test.*"
-  ]
+  ],
+  "dependencies": {
+    "@playwright/test": "^1.65.2"
+  }
 }

@@ -244,7 +244,7 @@ function freePort(): Promise<number> {
   });
 }
 
-/** A fresh browser context. Like pairrun, requests to other sites get an empty answer. */
+/** A fresh browser context. Requests to other sites get an empty answer, as pairrun's will. */
 async function newContext(browser: Browser, server: Server): Promise<BrowserContext> {
   const context = await browser.newContext({ baseURL: server.url });
   const appHost = new URL(server.url).host;
@@ -452,8 +452,8 @@ function pad(text: string, width: number): string {
 
 /**
  * Checks, before any app starts, that the database answers and is seeded.
- * Otherwise each copy of the app would wait a minute for a database that isn't
- * there. Returns what's wrong, or null.
+ * Otherwise the app would wait a minute for a database that isn't there, and
+ * the check would stop with little to go on. Returns what's wrong, or null.
  */
 async function checkDatabase(url: string): Promise<string | null> {
   const pool = new pg.Pool({ connectionString: url, connectionTimeoutMillis: 5_000, max: 1 });
@@ -464,7 +464,12 @@ async function checkDatabase(url: string): Promise<string | null> {
       : null;
   } catch (error) {
     const { code, message } = error as { code?: string; message?: string };
-    if (code === '42P01') return 'The database has no tables: run npm run seed first.';
+    if (code === '42P01') {
+      return (
+        "The database has no products table. Is DATABASE_URL the shop's database? " +
+        'If it is a new, empty one, run npm run seed (it deletes everything in the database).'
+      );
+    }
     // A refused connection to "localhost" can come with an empty message and only a code.
     return `Can't use the database in DATABASE_URL: ${message || code || String(error)}`;
   } finally {

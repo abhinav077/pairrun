@@ -89,8 +89,9 @@ export const orders = pgTable(
     /** Set when the buyer was logged in. */
     userId: integer('user_id').references(() => users.id),
     /**
-     * The cart a guest order came from, so the browser that placed it can see
-     * it. An order placed while logged in is shown only to its account.
+     * The cart the order came from. Only a guest order is shown by it, to the
+     * browser that placed it; an order placed while logged in is shown only to
+     * its account.
      */
     cartId: text('cart_id'),
     name: text('name').notNull(),

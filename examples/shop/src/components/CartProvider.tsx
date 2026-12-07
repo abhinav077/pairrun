@@ -43,7 +43,8 @@ export function CartProvider({ children }: { children: ReactNode }) {
       .then(readCart)
       .then(
         (loaded) => {
-          if (active) setCart(loaded);
+          // Unless an add or remove already answered with a newer cart.
+          if (active) setCart((current) => current ?? loaded);
         },
         (error: unknown) => {
           console.error('Could not load the cart:', error);

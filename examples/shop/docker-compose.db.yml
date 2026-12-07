@@ -1,0 +1,26 @@
+# Just the database, for running the app with plain commands:
+#
+#   docker compose -f docker-compose.db.yml up -d
+#   DATABASE_URL=postgres://shop:shop@localhost:5433/shop
+#
+# docker-compose.yml includes this file, so the full stack uses the same database.
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_PASSWORD: shop
+      POSTGRES_DB: shop
+    ports:
+      - '5433:5432' # 5433 on your machine, so it doesn't clash with a local Postgres
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U shop -d shop']
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  db-data:

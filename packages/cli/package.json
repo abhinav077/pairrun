@@ -1,0 +1,26 @@
+{
+  "name": "pairrun",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.test.*"
+  ],
+  "dependencies": {
+    "@pairrun/analysis": "workspace:*",
+    "@pairrun/config": "workspace:*",
+    "@pairrun/probes": "workspace:*",
+    "@pairrun/report": "workspace:*",
+    "@pairrun/runner": "workspace:*",
+    "@pairrun/stats": "workspace:*"
+  }
+}

@@ -5,10 +5,14 @@
 /** The largest value of a Postgres `integer`, the type of every id column. */
 const MAX_ID = 2_147_483_647;
 
-/** The value as a row id (a whole number from 1 to MAX_ID), or null. */
+/**
+ * The value as a row id, or null: a whole number from 1 to MAX_ID, given as a
+ * number or as plain digits. Other spellings ('0x10', '1e3', ' 5 ', '05') are
+ * refused, so each id has one URL.
+ */
 export function parseId(value: unknown): number | null {
-  const id = Number(value);
-  return Number.isInteger(id) && id >= 1 && id <= MAX_ID ? id : null;
+  const id = typeof value === 'string' && /^[1-9][0-9]*$/.test(value) ? Number(value) : value;
+  return typeof id === 'number' && Number.isInteger(id) && id >= 1 && id <= MAX_ID ? id : null;
 }
 
 /** Product and category slugs: lowercase letters, digits and dashes. */

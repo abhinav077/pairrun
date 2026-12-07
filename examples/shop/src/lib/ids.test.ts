@@ -20,6 +20,15 @@ test('anything else is not an id', () => {
     '1.5',
     '2147483648',
     '9007199254740993',
+    '0x10',
+    '1e3',
+    ' 5 ',
+    '05',
+    '3.0',
+    true,
+    [3],
+    1.5,
+    0,
   ]) {
     assert.equal(parseId(value), null, `parseId(${JSON.stringify(value)})`);
   }

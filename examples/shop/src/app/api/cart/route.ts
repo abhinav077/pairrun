@@ -29,8 +29,14 @@ export async function POST(request: Request): Promise<Response> {
     quantity?: unknown;
   } | null;
   const productId = parseId(body?.productId);
-  const quantity = Number(body?.quantity ?? 1);
-  if (productId === null || !Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
+  const quantity = body?.quantity ?? 1;
+  if (
+    productId === null ||
+    typeof quantity !== 'number' ||
+    !Number.isInteger(quantity) ||
+    quantity < 1 ||
+    quantity > 99
+  ) {
     return new Response('Expected { productId, quantity } as positive integers', { status: 400 });
   }
   if (!(await productExists(productId))) return new Response('No such product', { status: 404 });

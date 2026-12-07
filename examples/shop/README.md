@@ -11,7 +11,7 @@ You need Node 22.18 or newer, and Postgres. Docker is the easiest way to get Pos
 ### With plain commands
 
 ```bash
-docker compose -f docker-compose.db.yml up -d   # Postgres on port 5433, or use your own
+docker compose -f docker-compose.db.yml up -d   # Postgres on port 5433
 cp .env.example .env                            # DATABASE_URL points at that database
 npm ci
 npm run build
@@ -20,6 +20,8 @@ npm start
 ```
 
 Open http://localhost:3000.
+
+To use your own Postgres instead, point `DATABASE_URL` in `.env` at a new, empty database: `npm run seed` deletes everything in the database it's given.
 
 ### With Docker Compose
 
@@ -51,18 +53,18 @@ The server prints which ones are on when it starts, and refuses to start if a na
 | `slow-click`         | Add to cart does 250 ms of work before it reacts (INP).                                                                                                                  | `src/components/AddToCartButton.tsx`                   |
 | `duplicate-request`  | The cart link in the header loads `/api/cart` again, though the page already has the cart.                                                                               | `src/components/CartLink.tsx`                          |
 | `n-plus-one`         | Product ratings take one database query per product instead of one in total: 26 queries for the home page instead of 3.                                                  | `src/lib/catalog.ts`                                   |
-| `console-error`      | Every product page logs an error while saving the "recently viewed" list.                                                                                                | `src/components/ViewTracker.tsx`                       |
+| `console-error`      | Every product page logs an error while updating the "recently viewed" list.                                                                                              | `src/components/ViewTracker.tsx`                       |
 | `uncaught-error`     | Every product page throws an error that nothing catches, by calling an analytics script that isn't there.                                                                | `src/components/ViewTracker.tsx`                       |
 | `memory-leak`        | The product picture's resize listener is never removed, so each visit leaves about 1 MB behind.                                                                          | `src/components/ProductGallery.tsx`                    |
 | `third-party-script` | Every page loads a chat widget's script from another site.                                                                                                               | `src/app/layout.tsx`                                   |
 
 Each one is marked in the code with a `Planted regression (name)` comment.
 
-To plant one on a git branch instead, so that two commits can be compared, add its name to `PLANTED_IN_CODE` in `src/lib/planted.ts` and commit.
+To plant one on a git branch instead, so that two commits can be compared, add its name to `PLANTED_IN_CODE` in `src/lib/planted.ts` and commit. On that branch `check:planted` stops with a message, because the app with `PLANT` empty isn't clean any more.
 
 ### See them by hand
 
-Switch the regression on, open http://localhost:3000 in Chrome, and open DevTools (F12):
+Switch the regression on, open http://localhost:3000 in Chrome, and open DevTools (F12). In the Network panel, tick **Disable cache**, so every reload downloads everything again, as a first visit does.
 
 - **slow-image:** in the Network panel, reload the home page. The hero picture is `hero-original.png` at 1.7 MB, instead of `hero.png` at 15 KB. The Performance panel shows a later LCP.
 - **layout-shift:** in the Performance panel, record a reload of the home page. The "Layout shifts" track shows the banner pushing the page down.
@@ -106,4 +108,5 @@ npm run check:planted   # every planted regression shows up, each in its own sig
 - There are no image files. Pictures are painted in code (`src/lib/images.ts`) the first time they're requested, then sent no faster than a 40 Mbit/s connection, so a big file costs time even on localhost.
 - The production build publishes source maps, so errors and requests can be traced back to the line in `src/`.
 - `/healthz` answers as soon as the app can reach the database, even before it's seeded.
+- The Compose files publish their ports (3000 and 5433) on this machine only, not to your network: the database password is in the files.
 - After changing `src/db/schema.ts`, run `npm run db:generate` to write the next migration into `drizzle/`.

@@ -18,7 +18,13 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-import { chromium, type Browser, type BrowserContext, type CDPSession } from '@playwright/test';
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type CDPSession,
+  type Page,
+} from '@playwright/test';
 
 import { REGRESSIONS, type Regression } from '../src/lib/planted.ts';
 
@@ -132,7 +138,13 @@ interface Server {
   stop: () => Promise<void>;
 }
 
-/** Starts `next start` with PLANT set, and waits until /healthz answers. */
+/** A failure explained in its message, so it's printed without a stack trace. */
+class CheckFailed extends Error {}
+
+/**
+ * Starts `next start` with PLANT set, waits until /healthz answers, and checks
+ * that exactly what PLANT names is switched on.
+ */
 async function startServer(plant: string): Promise<Server> {
   const port = await freePort();
   const url = `http://localhost:${port}`;
@@ -146,10 +158,12 @@ async function startServer(plant: string): Promise<Server> {
   createInterface({ input: child.stderr }).on('line', (line) => logs.push(line));
   const exited = once(child, 'exit');
   const stop = async () => {
-    if (child.exitCode === null) {
-      child.kill();
-      await exited;
-    }
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill();
+    // Next.js waits for open connections before it exits; don't wait for ever.
+    const timer = setTimeout(() => child.kill('SIGKILL'), 5_000);
+    await exited;
+    clearTimeout(timer);
   };
 
   const deadline = performance.now() + 60_000;
@@ -159,11 +173,50 @@ async function startServer(plant: string): Promise<Server> {
       (response) => response.ok,
       () => false,
     );
-    if (ok) return { url, logs, stop };
+    if (ok) {
+      const server = { url, logs, stop };
+      await checkSwitchedOn(server, plant);
+      return server;
+    }
     await sleep(200);
   }
   await stop();
-  throw new Error(`The app didn't start with PLANT=${plant}:\n${logs.slice(-15).join('\n')}`);
+  throw new CheckFailed(`The app didn't start with PLANT=${plant}:\n${appLog(logs).join('\n')}`);
+}
+
+/**
+ * The app prints what's switched on as it starts. A name left in
+ * PLANTED_IN_CODE is switched on too, even with PLANT empty, and would make
+ * every comparison wrong.
+ */
+async function checkSwitchedOn(server: Server, plant: string): Promise<void> {
+  const expected =
+    plant === '' ? '[shop] No planted regressions.' : `[shop] Planted regressions: ${plant}`;
+  let line: string | undefined;
+  // The line comes through a pipe, so it can arrive just after /healthz answers.
+  for (let tries = 0; tries < 20 && line === undefined; tries++) {
+    line = server.logs.find((candidate) =>
+      /^\[shop\] (No planted|Planted) regressions/.test(candidate),
+    );
+    if (line === undefined) await sleep(100);
+  }
+  if (line === expected) return;
+  await server.stop();
+  throw new CheckFailed(
+    `With PLANT=${plant || "''"} the app says: ${line ?? '(nothing)'}\n` +
+      'Is a name left in PLANTED_IN_CODE (src/lib/planted.ts)? Empty it, then npm run build.',
+  );
+}
+
+/**
+ * What the app logged that explains a failure: its last error (the '⨯' line
+ * and its cause), or else its last lines. No SQL queries or stack frames.
+ */
+function appLog(logs: string[]): string[] {
+  const lines = logs.filter((line) => !line.startsWith('[db] ') && !/^\s+at /.test(line));
+  const lastError = lines.findLastIndex((line) => line.startsWith('⨯'));
+  if (lastError === -1) return lines.slice(-15);
+  return lines.slice(lastError).filter((line, index) => index === 0 || line.includes('[cause]:'));
 }
 
 function freePort(): Promise<number> {
@@ -188,12 +241,37 @@ async function newContext(browser: Browser, server: Server): Promise<BrowserCont
   return context;
 }
 
-async function measure(browser: Browser, server: Server): Promise<Signals> {
-  return {
-    ...(await visitHome(browser, server)),
-    ...(await visitProduct(browser, server)),
-    ...(await visitProductsRepeatedly(browser, server)),
-  };
+/** Starts the app with PLANT set, measures everything, and stops it. */
+async function measureWith(browser: Browser, plant: string): Promise<Signals> {
+  const server = await startServer(plant);
+  try {
+    return {
+      ...(await visitHome(browser, server)),
+      ...(await visitProduct(browser, server)),
+      ...(await visitProductsRepeatedly(browser, server)),
+    };
+  } catch (error) {
+    // The browser only sees that a page failed; the app's log says why.
+    throw new CheckFailed(
+      `Measuring with PLANT=${plant || "''"} failed: ${error instanceof Error ? error.message : String(error)}\n` +
+        `The app's log says:\n${appLog(server.logs).join('\n')}`,
+    );
+  } finally {
+    // A visit that failed leaves its browser context open, and the app won't
+    // stop while the browser still holds a connection to it.
+    await Promise.all(browser.contexts().map((context) => context.close()));
+    await server.stop();
+  }
+}
+
+/** Opens a page of the app. A page that fails stops the check at once, not after a timeout. */
+async function open(page: Page, path: string): Promise<void> {
+  const response = await page.goto(path);
+  if (response === null || !response.ok()) {
+    throw new Error(
+      `${path} answered ${response?.status() ?? 'nothing'}. (Is the database seeded? npm run seed)`,
+    );
+  }
 }
 
 /** The home page: LCP, layout shift, requests, third parties, SQL queries. */
@@ -210,7 +288,7 @@ async function visitHome(browser: Browser, server: Server) {
   });
 
   const logStart = server.logs.length;
-  await page.goto('/');
+  await open(page, '/');
   await page.getByRole('heading', { name: 'Winter sale' }).waitFor();
   await page.waitForLoadState('networkidle');
   await sleep(300); // late layout shifts and log lines
@@ -270,7 +348,7 @@ async function visitProduct(browser: Browser, server: Server) {
   });
   page.on('pageerror', (error) => pageErrors.push(error.message));
 
-  await page.goto(PRODUCT_PATH);
+  await open(page, PRODUCT_PATH);
   await page.evaluate(() => {
     const durations: number[] = [];
     (window as unknown as { clickDurations: number[] }).clickDurations = durations;
@@ -299,7 +377,7 @@ async function visitProduct(browser: Browser, server: Server) {
 async function visitProductsRepeatedly(browser: Browser, server: Server) {
   const context = await newContext(browser, server);
   const page = await context.newPage();
-  await page.goto('/');
+  await open(page, '/');
   const cdp = await context.newCDPSession(page);
   const before = await memory(cdp);
   for (let visit = 0; visit < MEMORY_LOOPS; visit++) {
@@ -372,14 +450,12 @@ async function main(): Promise<number> {
   const browser = await launchBrowser();
   try {
     console.log('Measuring the app with nothing planted…');
-    const cleanServer = await startServer('');
-    const clean = await measure(browser, cleanServer).finally(() => cleanServer.stop());
+    const clean = await measureWith(browser, '');
 
     const rows: { check: Check; planted: Signals; others: string[] }[] = [];
     for (const regression of regressions) {
       console.log(`Measuring with PLANT=${regression}…`);
-      const server = await startServer(regression);
-      const planted = await measure(browser, server).finally(() => server.stop());
+      const planted = await measureWith(browser, regression);
       const check = CHECKS.find((candidate) => candidate.regression === regression);
       if (check === undefined) throw new Error(`No check for ${regression}`);
       const others = CHECKS.filter((other) => other !== check && other.changed(clean, planted)).map(
@@ -427,6 +503,10 @@ async function main(): Promise<number> {
         : `All ${rows.length} planted regressions show up, each in its own signal only.`,
     );
     return 0;
+  } catch (error) {
+    if (!(error instanceof CheckFailed)) throw error;
+    console.error(`✗ ${error.message}`);
+    return 1;
   } finally {
     await browser.close();
   }

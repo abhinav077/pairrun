@@ -73,7 +73,14 @@ importers:
         specifier: ^6.2.3
         version: 6.2.3
 
-  packages/report: {}
+  packages/report:
+    dependencies:
+      '@pairrun/analysis':
+        specifier: workspace:*
+        version: link:../analysis
+      '@pairrun/stats':
+        specifier: workspace:*
+        version: link:../stats
 
   packages/runner:
     dependencies:

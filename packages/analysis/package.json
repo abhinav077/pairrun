@@ -14,5 +14,9 @@
   "files": [
     "dist",
     "!dist/**/*.test.*"
-  ]
+  ],
+  "dependencies": {
+    "@pairrun/probes": "workspace:*",
+    "@pairrun/stats": "workspace:*"
+  }
 }

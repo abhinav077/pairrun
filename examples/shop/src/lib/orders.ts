@@ -48,7 +48,9 @@ export async function placeOrder(input: OrderInput): Promise<number | null> {
   return db.transaction(async (tx) => {
     // Empty the cart first, and order exactly what that took out. The delete
     // locks the cart's rows, so a second submit of the same cart waits, then
-    // finds it empty, and an item added meanwhile stays in the cart.
+    // finds it empty, and an item added meanwhile stays in the cart. In a rare
+    // race (two submits and an add to the same cart at once), Postgres can see
+    // a deadlock and cancel one of them: that request fails and changes nothing.
     const taken = await tx
       .delete(cartItems)
       .where(eq(cartItems.cartId, input.cartId))

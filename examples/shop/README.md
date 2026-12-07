@@ -73,7 +73,7 @@ Switch the regression on, open http://localhost:3000 in Chrome, and open DevTool
 - **n-plus-one:** start the server with `LOG_QUERIES=1` as well, and open the home page. The server's terminal prints every query, including one ratings query per product.
 - **console-error** and **uncaught-error:** open any product page and look at the Console panel.
 - **memory-leak:** go from the home page to a product and back a few times, using the shop's own links (a reload frees everything). In the Console, the list `getEventListeners(window).resize` gets one more entry per visit, and heap snapshots in the Memory panel grow by about 1 MB per visit.
-- **third-party-script:** the Network panel shows a request to `cdn.chat-widget.example`. That domain is reserved and never exists, so here the request fails. pairrun answers requests to other sites with an empty response, so there it doesn't count as an error.
+- **third-party-script:** the Network panel shows a request to `cdn.chat-widget.example`. That domain is reserved and never exists, so here the request fails. `npm run check:planted` answers requests to other sites with an empty response, so there it doesn't count as an error. pairrun will do the same once it blocks third-party requests (planned, not built yet).
 
 ## Flows
 

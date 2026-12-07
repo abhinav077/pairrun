@@ -10,6 +10,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -36,15 +37,18 @@ async function readCart(response: Response): Promise<Cart> {
 
 export function CartProvider({ children }: { children: ReactNode }) {
   const [cart, setCart] = useState<Cart | null>(null);
+  // Counts the changes made in this page (add, remove, clear). The first load
+  // only counts if nothing changed after it was sent: otherwise it's older.
+  const changes = useRef(0);
 
   useEffect(() => {
     let active = true;
+    const changesWhenSent = changes.current;
     fetch('/api/cart')
       .then(readCart)
       .then(
         (loaded) => {
-          // Unless an add or remove already answered with a newer cart.
-          if (active) setCart((current) => current ?? loaded);
+          if (active && changes.current === changesWhenSent) setCart(loaded);
         },
         (error: unknown) => {
           console.error('Could not load the cart:', error);
@@ -61,15 +65,20 @@ export function CartProvider({ children }: { children: ReactNode }) {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ productId, quantity: 1 }),
     });
-    setCart(await readCart(response));
+    const updated = await readCart(response);
+    changes.current++;
+    setCart(updated);
   }, []);
 
   const removeItem = useCallback(async (productId: number) => {
     const response = await fetch(`/api/cart?productId=${productId}`, { method: 'DELETE' });
-    setCart(await readCart(response));
+    const updated = await readCart(response);
+    changes.current++;
+    setCart(updated);
   }, []);
 
   const clear = useCallback(() => {
+    changes.current++;
     setCart(EMPTY_CART);
   }, []);
 

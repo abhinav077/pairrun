@@ -40,11 +40,15 @@ export function ViewTracker({ productId }: { productId: number }) {
   return null;
 }
 
-function rememberView(productId: number, brokenDefault: boolean): void {
+function rememberView(productId: number, misspeltKey: boolean): void {
   try {
-    // Planted regression (console-error): '' isn't valid JSON, so JSON.parse
-    // throws, and the catch below logs an error, whenever nothing is stored yet.
-    const stored = localStorage.getItem(STORAGE_KEY) ?? (brokenDefault ? '' : '[]');
+    // Planted regression (console-error): reads the list under a misspelt key
+    // that nothing writes, so it always gets nothing and falls back to '',
+    // which isn't valid JSON. JSON.parse throws on every product page, and the
+    // catch below logs an error.
+    const stored = misspeltKey
+      ? (localStorage.getItem('recently_viewed') ?? '')
+      : (localStorage.getItem(STORAGE_KEY) ?? '[]');
     const viewed = JSON.parse(stored) as number[];
     const updated = [productId, ...viewed.filter((id) => id !== productId)];
     localStorage.setItem(STORAGE_KEY, JSON.stringify(updated.slice(0, MAX_REMEMBERED)));

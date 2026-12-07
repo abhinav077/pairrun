@@ -5,6 +5,8 @@
 #
 # docker-compose.yml includes this file, so the full stack uses the same database.
 
+name: pairrun-shop
+
 services:
   db:
     image: postgres:17-alpine
@@ -13,7 +15,9 @@ services:
       POSTGRES_PASSWORD: shop
       POSTGRES_DB: shop
     ports:
-      - '5433:5432' # 5433 on your machine, so it doesn't clash with a local Postgres
+      # 5433, so it doesn't clash with a local Postgres. Only this machine can
+      # reach it: the password is in this file.
+      - '127.0.0.1:5433:5432'
     volumes:
       - db-data:/var/lib/postgresql/data
     healthcheck:

@@ -13,10 +13,12 @@ export async function GET(
   const png = findImage(path.join('/'));
   if (!png) return new Response('Not found', { status: 404 });
 
+  // No Content-Length: Next.js removes it from route responses and sends them
+  // in chunks. The browser still knows the size once the picture has arrived
+  // (encodedBodySize in the Resource Timing API).
   return new Response(throttledStream(png), {
     headers: {
       'Content-Type': 'image/png',
-      'Content-Length': String(png.length),
       'Cache-Control': 'public, max-age=3600',
     },
   });

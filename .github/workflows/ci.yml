@@ -35,3 +35,88 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+
+  # The example shop (examples/shop): it builds, its flows pass, and every
+  # planted regression shows up.
+  shop:
+    name: example shop
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: examples/shop
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: shop
+          POSTGRES_PASSWORD: shop
+          POSTGRES_DB: shop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U shop -d shop"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      DATABASE_URL: postgres://shop:shop@localhost:5432/shop
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: examples/shop/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run seed
+      - run: npx playwright install --with-deps chromium
+      - name: Flows pass
+        run: npm run test:flows
+      - name: Every planted regression shows up
+        run: npm run check:planted
+
+  # The same shop started the other way: Docker Compose.
+  shop-compose:
+    name: example shop (Docker Compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: examples/shop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the app and its database
+        run: docker compose up --detach --build --wait
+      - name: Seed
+        run: docker compose exec -T web npm run seed
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: examples/shop/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Flows pass against the containers
+        run: npm run test:flows
+        env:
+          BASE_URL: http://localhost:3000
+      - name: PLANT reaches the container
+        run: |
+          PLANT=third-party-script docker compose up --detach --wait
+          curl --fail --silent http://localhost:3000/ | grep --quiet 'cdn.chat-widget.example'
+      - name: Container logs
+        if: failure()
+        run: docker compose logs
+      - name: Stop
+        if: always()
+        run: docker compose down --volumes

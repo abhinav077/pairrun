@@ -25,12 +25,14 @@ import {
   type CDPSession,
   type Page,
 } from '@playwright/test';
+import pg from 'pg';
 
 import { REGRESSIONS, type Regression } from '../src/lib/planted.ts';
 
 const APP_DIR = fileURLToPath(new URL('..', import.meta.url));
 const NEXT_BIN = fileURLToPath(new URL('../node_modules/next/dist/bin/next', import.meta.url));
-const PRODUCT_PATH = '/products/enamel-coffee-pot';
+const PRODUCT_SLUG = 'enamel-coffee-pot';
+const PRODUCT_PATH = `/products/${PRODUCT_SLUG}`;
 const PRODUCT_NAME = 'Enamel Coffee Pot';
 const MEMORY_LOOPS = 5;
 
@@ -167,21 +169,33 @@ async function startServer(plant: string): Promise<Server> {
   };
 
   const deadline = performance.now() + 60_000;
-  while (performance.now() < deadline) {
-    if (child.exitCode !== null) break;
-    const ok = await fetch(`${url}/healthz`).then(
-      (response) => response.ok,
-      () => false,
-    );
-    if (ok) {
+  let health: string | undefined; // what /healthz last answered, if anything
+  while (performance.now() < deadline && child.exitCode === null && child.signalCode === null) {
+    const answer = await fetch(`${url}/healthz`)
+      .then(async (response) => ({
+        ok: response.ok,
+        text: `${response.status} (${(await response.text()).trim()})`,
+      }))
+      .catch(() => undefined); // not listening yet
+    if (answer?.ok) {
       const server = { url, logs, stop };
       await checkSwitchedOn(server, plant);
       return server;
     }
+    if (answer !== undefined) health = answer.text;
     await sleep(200);
   }
+  const exit = child.exitCode ?? child.signalCode;
+  const why =
+    exit !== null
+      ? `it exited (${exit})`
+      : health === undefined
+        ? '/healthz never answered in 60 s'
+        : `/healthz still answered ${health} after 60 s`;
   await stop();
-  throw new CheckFailed(`The app didn't start with PLANT=${plant}:\n${appLog(logs).join('\n')}`);
+  throw new CheckFailed(
+    `The app didn't start with PLANT=${plant || "''"}: ${why}.\n${appLog(logs).join('\n')}`,
+  );
 }
 
 /**
@@ -436,14 +450,42 @@ function pad(text: string, width: number): string {
   return text.length >= width ? text : text + ' '.repeat(width - text.length);
 }
 
+/**
+ * Checks, before any app starts, that the database answers and is seeded.
+ * Otherwise each copy of the app would wait a minute for a database that isn't
+ * there. Returns what's wrong, or null.
+ */
+async function checkDatabase(url: string): Promise<string | null> {
+  const pool = new pg.Pool({ connectionString: url, connectionTimeoutMillis: 5_000, max: 1 });
+  try {
+    const { rowCount } = await pool.query('select 1 from products where slug = $1', [PRODUCT_SLUG]);
+    return rowCount === 0
+      ? `The database has no seed data (no product ${PRODUCT_SLUG}): run npm run seed first.`
+      : null;
+  } catch (error) {
+    const { code, message } = error as { code?: string; message?: string };
+    if (code === '42P01') return 'The database has no tables: run npm run seed first.';
+    // A refused connection to "localhost" can come with an empty message and only a code.
+    return `Can't use the database in DATABASE_URL: ${message || code || String(error)}`;
+  } finally {
+    await pool.end();
+  }
+}
+
 async function main(): Promise<number> {
   const regressions = selectedRegressions();
   if (!existsSync(new URL('../.next/BUILD_ID', import.meta.url))) {
     console.error('Build the app first: npm run build');
     return 2;
   }
-  if (process.env.DATABASE_URL === undefined) {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) {
     console.error('Set DATABASE_URL (or copy .env.example to .env), and run npm run seed first.');
+    return 2;
+  }
+  const databaseProblem = await checkDatabase(databaseUrl);
+  if (databaseProblem !== null) {
+    console.error(databaseProblem);
     return 2;
   }
 

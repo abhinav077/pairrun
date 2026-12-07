@@ -6,6 +6,15 @@ On every pull request, pairrun runs your app's real user flows on the base branc
 
 **Status:** early development. Not ready to use yet.
 
+## Development
+
+Needs Node 22+ and pnpm.
+
+```bash
+pnpm install
+pnpm check
+```
+
 ## License
 
 [MIT](LICENSE)

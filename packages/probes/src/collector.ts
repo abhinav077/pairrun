@@ -16,8 +16,11 @@ export interface CollectableRequest {
 
 /** The parts of a Playwright `BrowserContext` the collector uses. */
 export interface CollectableContext {
-  exposeBinding(name: string, callback: (source: unknown, arg: unknown) => unknown): Promise<void>;
-  addInitScript(script: { content: string }): Promise<void>;
+  exposeBinding(
+    name: string,
+    callback: (source: unknown, arg: unknown) => unknown,
+  ): Promise<unknown>;
+  addInitScript(script: { content: string }): Promise<unknown>;
   on(event: 'request', listener: (request: CollectableRequest) => void): unknown;
 }
 

@@ -16,6 +16,7 @@
     "!dist/**/*.test.*"
   ],
   "dependencies": {
+    "@pairrun/probes": "workspace:*",
     "@playwright/test": "^1.65.2"
   }
 }

@@ -28,14 +28,15 @@ const PLANTED_IN_CODE: readonly Regression[] = [];
 /** Reads a PLANT value: names separated by commas or spaces, or "all". */
 export function parsePlant(value: string | undefined): Regression[] {
   const names = (value ?? '').split(/[\s,]+/).filter((name) => name !== '');
-  if (names.includes('all')) return [...REGRESSIONS];
-  const unknown = names.filter((name) => !isRegression(name));
+  // Checked before "all", so a typo next to it isn't hidden.
+  const unknown = names.filter((name) => name !== 'all' && !isRegression(name));
   if (unknown.length > 0) {
     throw new Error(
       `Unknown planted regression in PLANT: ${unknown.join(', ')}. ` +
         `Use any of ${REGRESSIONS.join(', ')}, or all.`,
     );
   }
+  if (names.includes('all')) return [...REGRESSIONS];
   return REGRESSIONS.filter((name) => names.includes(name));
 }
 

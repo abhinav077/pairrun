@@ -26,3 +26,10 @@ test('an unknown name is an error that lists the known ones', () => {
   );
   assert.throws(() => parsePlant('slow-image,typo'), /Use any of slow-image, layout-shift/);
 });
+
+test('a typo is an error even next to "all"', () => {
+  assert.throws(
+    () => parsePlant('all,slow-imgae'),
+    /Unknown planted regression in PLANT: slow-imgae/,
+  );
+});

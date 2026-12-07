@@ -2,6 +2,8 @@
 
 import { useEffect, useState } from 'react';
 
+import { usePlanted } from '@/lib/planted-client';
+
 interface Promo {
   title: string;
   text: string;
@@ -13,6 +15,7 @@ interface Promo {
  * in CSS (.promo has a min-height), so nothing moves when it arrives.
  */
 export function PromoBanner() {
+  const shiftsLayout = usePlanted('layout-shift');
   const [promo, setPromo] = useState<Promo | null>(null);
 
   useEffect(() => {
@@ -31,6 +34,10 @@ export function PromoBanner() {
       active = false;
     };
   }, []);
+
+  // Planted regression (layout-shift): shows nothing until the promotion arrives,
+  // so no space is kept for it and everything below jumps down when it does.
+  if (shiftsLayout && promo === null) return null;
 
   return (
     <section className="promo" aria-label="Promotion">

@@ -2,6 +2,8 @@
 
 import { useEffect } from 'react';
 
+import { usePlanted } from '@/lib/planted-client';
+
 const STORAGE_KEY = 'recently-viewed';
 const MAX_REMEMBERED = 8;
 
@@ -17,21 +19,33 @@ declare global {
  * list, and reports the view to analytics if an analytics script is loaded.
  */
 export function ViewTracker({ productId }: { productId: number }) {
+  const consoleError = usePlanted('console-error');
+  const uncaughtError = usePlanted('uncaught-error');
+
   useEffect(() => {
-    rememberView(productId);
+    rememberView(productId, consoleError);
     // Analytics waits until the page has settled.
     const timer = setTimeout(() => {
-      window.analytics?.track('product_viewed', { productId });
+      if (uncaughtError) {
+        // Planted regression (uncaught-error): assumes an analytics script is
+        // loaded. This shop has none, so this throws a TypeError nobody catches.
+        window.analytics!.track('product_viewed', { productId });
+      } else {
+        window.analytics?.track('product_viewed', { productId });
+      }
     }, 0);
     return () => clearTimeout(timer);
-  }, [productId]);
+  }, [productId, consoleError, uncaughtError]);
 
   return null;
 }
 
-function rememberView(productId: number): void {
+function rememberView(productId: number, brokenDefault: boolean): void {
   try {
-    const viewed = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '[]') as number[];
+    // Planted regression (console-error): '' isn't valid JSON, so JSON.parse
+    // throws, and the catch below logs an error, whenever nothing is stored yet.
+    const stored = localStorage.getItem(STORAGE_KEY) ?? (brokenDefault ? '' : '[]');
+    const viewed = JSON.parse(stored) as number[];
     const updated = [productId, ...viewed.filter((id) => id !== productId)];
     localStorage.setItem(STORAGE_KEY, JSON.stringify(updated.slice(0, MAX_REMEMBERED)));
   } catch (error) {

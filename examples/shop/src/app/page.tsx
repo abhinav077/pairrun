@@ -2,9 +2,13 @@ import { ProductGrid } from '@/components/ProductGrid';
 import { PromoBanner } from '@/components/PromoBanner';
 import { listProducts } from '@/lib/catalog';
 import { HERO, heroImageUrl } from '@/lib/images';
+import { isPlanted } from '@/lib/planted';
 
 export default async function HomePage() {
   const products = await listProducts();
+  // Planted regression (slow-image): links the unoptimised original (1.7 MB)
+  // instead of the compressed picture, so the biggest thing on the page loads slowly.
+  const heroSrc = heroImageUrl({ original: isPlanted('slow-image') });
 
   return (
     <>
@@ -12,7 +16,7 @@ export default async function HomePage() {
       <section className="hero">
         <img
           className="hero-image"
-          src={heroImageUrl()}
+          src={heroSrc}
           width={HERO.width}
           height={HERO.height}
           alt=""

@@ -147,10 +147,6 @@ h3 {
   background: var(--highlight);
 }
 
-.promo:empty {
-  padding-block: 0;
-}
-
 .promo h2 {
   margin: 0 0 0.5rem;
   font-size: 1.6rem;

@@ -2,6 +2,8 @@
 
 import { useEffect, useRef } from 'react';
 
+import { usePlanted } from '@/lib/planted-client';
+
 interface ZoomTiles {
   tiles: { level: number; x: number; y: number; key: string }[];
   maxZoom: number;
@@ -13,7 +15,7 @@ interface ZoomTiles {
  */
 function buildZoomTiles(): ZoomTiles {
   const tiles: ZoomTiles['tiles'] = [];
-  for (let level = 0; level < 7; level++) {
+  for (let level = 0; level < 8; level++) {
     const across = 2 ** level;
     for (let x = 0; x < across; x++) {
       for (let y = 0; y < across; y++) tiles.push({ level, x, y, key: `${level}/${x}/${y}` });
@@ -25,6 +27,7 @@ function buildZoomTiles(): ZoomTiles {
 /** The product's main image. Hovering zooms in, more on wide windows. */
 export function ProductGallery(props: { src: string; alt: string; width: number; height: number }) {
   const figureRef = useRef<HTMLElement>(null);
+  const leaks = usePlanted('memory-leak');
 
   useEffect(() => {
     const figure = figureRef.current;
@@ -35,8 +38,11 @@ export function ProductGallery(props: { src: string; alt: string; width: number;
     };
     onResize();
     window.addEventListener('resize', onResize);
+    // Planted regression (memory-leak): never removes the listener, so every visit
+    // leaves one behind, holding on to its zoom tiles and the old page's picture.
+    if (leaks) return;
     return () => window.removeEventListener('resize', onResize);
-  }, []);
+  }, [leaks]);
 
   return (
     <figure ref={figureRef} className="gallery">

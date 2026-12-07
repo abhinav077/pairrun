@@ -5,6 +5,7 @@ import { cache } from 'react';
 
 import { db } from '@/db';
 import { categories, products, reviews } from '@/db/schema';
+import { isPlanted } from '@/lib/planted';
 
 export interface Category {
   id: number;
@@ -118,12 +119,27 @@ async function withRatings<T extends { id: number }>(
 /** Average rating and review count for each product, in one query. */
 async function ratingsFor(productIds: number[]): Promise<Map<number, Rating>> {
   if (productIds.length === 0) return new Map();
+  // Planted regression (n-plus-one): one query per product instead of one for all.
+  if (isPlanted('n-plus-one')) return ratingsOneByOne(productIds);
   const rows = await db
     .select({ productId: reviews.productId, average: avg(reviews.rating), count: count() })
     .from(reviews)
     .where(inArray(reviews.productId, productIds))
     .groupBy(reviews.productId);
   return new Map(rows.map((row) => [row.productId, toRating(row)]));
+}
+
+/** The planted N+1 version of ratingsFor: a separate query for each product, one after another. */
+async function ratingsOneByOne(productIds: number[]): Promise<Map<number, Rating>> {
+  const ratings = new Map<number, Rating>();
+  for (const productId of productIds) {
+    const [row] = await db
+      .select({ average: avg(reviews.rating), count: count() })
+      .from(reviews)
+      .where(eq(reviews.productId, productId));
+    if (row) ratings.set(productId, toRating(row));
+  }
+  return ratings;
 }
 
 function toRating(row: { average: string | null; count: number }): Rating {

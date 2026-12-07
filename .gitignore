@@ -1,0 +1,38 @@
+# Dependencies and builds
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+.turbo/
+
+# pairrun run output (traces, HARs, samples)
+.pairrun/
+pairrun-report.html
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Logs and OS files
+*.log
+.DS_Store
+
+# Python (SciPy fixture script)
+__pycache__/
+.venv/
+
+# AI tooling and local notes: never commit
+CLAUDE.md
+AGENTS.md
+.claude/
+.agents/
+.codex/
+.cursor/
+skills/
+skills-lock.json
+notes/
+
+# Planning docs stay local (decided 2026-12-07)
+docs/

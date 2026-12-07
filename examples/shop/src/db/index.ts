@@ -16,12 +16,19 @@ class QueryLogger implements Logger {
 
 function createPool(): pg.Pool {
   // Creating a pool doesn't connect yet, so `next build` works without a database.
-  return new pg.Pool({
+  const pool = new pg.Pool({
     connectionString: process.env.DATABASE_URL,
     // Shows up in Postgres logs, so the app's queries can be told apart.
     application_name: 'shop',
     max: 10,
   });
+  // A connection waiting in the pool can be closed by the database: a restart,
+  // or pairrun resetting the database between runs. The pool drops it and the
+  // next query opens a new one; without this listener, Node treats it as a crash.
+  pool.on('error', (error) => {
+    console.warn(`[shop] An idle database connection closed: ${error.message}`);
+  });
+  return pool;
 }
 
 // One pool per server process. `next dev` reloads modules; this keeps the pool.

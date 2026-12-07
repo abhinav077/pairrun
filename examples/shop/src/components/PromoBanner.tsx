@@ -12,7 +12,7 @@ interface Promo {
 /**
  * The promotion at the top of the home page. It's loaded after the page shows,
  * so a slow promotions service never holds the page up. Its space is reserved
- * in CSS (.promo has a min-height), so nothing moves when it arrives.
+ * in CSS (.promo has a fixed height), so nothing moves when it arrives.
  */
 export function PromoBanner() {
   const shiftsLayout = usePlanted('layout-shift');

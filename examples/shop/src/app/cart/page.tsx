@@ -27,34 +27,36 @@ export default async function CartPage() {
   return (
     <>
       <h1 className="page-title">Your cart</h1>
-      <table className="table">
-        <thead>
-          <tr>
-            <th scope="col">Product</th>
-            <th scope="col">Quantity</th>
-            <th scope="col">Total</th>
-            <th scope="col">
-              <span className="visually-hidden">Actions</span>
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {cart.lines.map((line) => (
-            <tr key={line.productId}>
-              <td>
-                <Link href={`/products/${line.slug}`} prefetch={false}>
-                  {line.name}
-                </Link>
-              </td>
-              <td>{line.quantity}</td>
-              <td>{formatPrice(line.quantity * line.priceCents)}</td>
-              <td>
-                <RemoveFromCartButton productId={line.productId} name={line.name} />
-              </td>
+      <div className="table-scroll">
+        <table className="table">
+          <thead>
+            <tr>
+              <th scope="col">Product</th>
+              <th scope="col">Quantity</th>
+              <th scope="col">Total</th>
+              <th scope="col">
+                <span className="visually-hidden">Actions</span>
+              </th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {cart.lines.map((line) => (
+              <tr key={line.productId}>
+                <td>
+                  <Link href={`/products/${line.slug}`} prefetch={false}>
+                    {line.name}
+                  </Link>
+                </td>
+                <td>{line.quantity}</td>
+                <td>{formatPrice(line.quantity * line.priceCents)}</td>
+                <td>
+                  <RemoveFromCartButton productId={line.productId} name={line.name} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <p className="subtotal">
         Subtotal <strong>{formatPrice(cart.subtotalCents)}</strong>
       </p>

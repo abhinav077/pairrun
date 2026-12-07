@@ -25,30 +25,32 @@ export default async function AccountPage() {
       {orders.length === 0 ? (
         <p>No orders yet.</p>
       ) : (
-        <table className="table">
-          <thead>
-            <tr>
-              <th scope="col">Order</th>
-              <th scope="col">Date</th>
-              <th scope="col">Items</th>
-              <th scope="col">Total</th>
-            </tr>
-          </thead>
-          <tbody>
-            {orders.map((order) => (
-              <tr key={order.id}>
-                <td>
-                  <Link href={`/orders/${order.id}`} prefetch={false}>
-                    Order #{order.id}
-                  </Link>
-                </td>
-                <td>{orderDate.format(order.createdAt)}</td>
-                <td>{order.itemCount}</td>
-                <td>{formatPrice(order.totalCents)}</td>
+        <div className="table-scroll">
+          <table className="table">
+            <thead>
+              <tr>
+                <th scope="col">Order</th>
+                <th scope="col">Date</th>
+                <th scope="col">Items</th>
+                <th scope="col">Total</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {orders.map((order) => (
+                <tr key={order.id}>
+                  <td>
+                    <Link href={`/orders/${order.id}`} prefetch={false}>
+                      Order #{order.id}
+                    </Link>
+                  </td>
+                  <td>{orderDate.format(order.createdAt)}</td>
+                  <td>{order.itemCount}</td>
+                  <td>{formatPrice(order.totalCents)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
 
       <form action={logOutAction}>

@@ -138,9 +138,14 @@ h3 {
 /* Home */
 
 .promo {
-  /* Reserved space: the banner arrives after the page shows, and this keeps
-     the page from jumping when it does. */
-  min-height: 9rem;
+  /* Reserved space: the banner arrives after the page shows, and a fixed
+     height keeps the page from jumping when it does, at any screen width.
+     Text too long for it is cut short (below) rather than growing the box. */
+  height: 9.5rem;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
   margin-bottom: 1.5rem;
   padding: 1.75rem 2rem;
   border-radius: var(--radius);
@@ -150,9 +155,17 @@ h3 {
 .promo h2 {
   margin: 0 0 0.5rem;
   font-size: 1.6rem;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .promo p {
+  /* At most two lines, ending in "…" if there's more. */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
   margin: 0;
   font-size: 1.1rem;
 }
@@ -370,9 +383,15 @@ h3 {
 
 /* Cart, checkout, orders */
 
+/* Around each table: on a narrow screen the table scrolls sideways inside
+   it, instead of the whole page. */
+.table-scroll {
+  margin-bottom: 1rem;
+  overflow-x: auto;
+}
+
 .table {
   width: 100%;
-  margin-bottom: 1rem;
   border-collapse: collapse;
   background: var(--surface);
 }
@@ -437,5 +456,28 @@ h3 {
     margin-top: 0.75rem;
     padding: 0;
     background: none;
+  }
+
+  /* Narrow screens wrap the promotion onto more lines: smaller text, up to
+     four lines, and a height that fits them. */
+  .promo {
+    height: 10.75rem;
+    padding: 1.25rem;
+  }
+
+  .promo h2 {
+    font-size: 1.4rem;
+  }
+
+  .promo p {
+    -webkit-line-clamp: 4;
+    font-size: 1rem;
+  }
+}
+
+@media (max-width: 480px) {
+  .table th,
+  .table td {
+    padding: 0.6rem 0.4rem;
   }
 }

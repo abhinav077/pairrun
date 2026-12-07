@@ -40,28 +40,30 @@ export default async function OrderPage({ params, searchParams }: Props) {
       <p>
         Order #{order.id}, placed {orderDate.format(order.createdAt)}. It goes to {order.address}.
       </p>
-      <table className="table">
-        <thead>
-          <tr>
-            <th scope="col">Product</th>
-            <th scope="col">Quantity</th>
-            <th scope="col">Total</th>
-          </tr>
-        </thead>
-        <tbody>
-          {order.lines.map((line) => (
-            <tr key={line.productId}>
-              <td>
-                <Link href={`/products/${line.slug}`} prefetch={false}>
-                  {line.name}
-                </Link>
-              </td>
-              <td>{line.quantity}</td>
-              <td>{formatPrice(line.quantity * line.priceCents)}</td>
+      <div className="table-scroll">
+        <table className="table">
+          <thead>
+            <tr>
+              <th scope="col">Product</th>
+              <th scope="col">Quantity</th>
+              <th scope="col">Total</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {order.lines.map((line) => (
+              <tr key={line.productId}>
+                <td>
+                  <Link href={`/products/${line.slug}`} prefetch={false}>
+                    {line.name}
+                  </Link>
+                </td>
+                <td>{line.quantity}</td>
+                <td>{formatPrice(line.quantity * line.priceCents)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <p className="subtotal">
         Total <strong>{formatPrice(order.totalCents)}</strong>
       </p>

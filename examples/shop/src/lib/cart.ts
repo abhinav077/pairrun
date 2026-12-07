@@ -70,7 +70,10 @@ export async function productExists(productId: number): Promise<boolean> {
   return row !== undefined;
 }
 
-/** Adds to the line's quantity, or starts a new line. */
+/** The most of one product a cart can hold. It also keeps any order total inside an integer. */
+export const MAX_QUANTITY = 99;
+
+/** Adds to the line's quantity (up to MAX_QUANTITY), or starts a new line. */
 export async function addToCart(
   cartId: string,
   productId: number,
@@ -81,7 +84,9 @@ export async function addToCart(
     .values({ cartId, productId, quantity })
     .onConflictDoUpdate({
       target: [cartItems.cartId, cartItems.productId],
-      set: { quantity: sql`${cartItems.quantity} + excluded.quantity` },
+      set: {
+        quantity: sql`least(${cartItems.quantity} + excluded.quantity, ${MAX_QUANTITY})`,
+      },
     });
 }
 

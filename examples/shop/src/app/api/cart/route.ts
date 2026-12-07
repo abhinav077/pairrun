@@ -9,6 +9,7 @@ import {
   CART_COOKIE_OPTIONS,
   getCart,
   getCartId,
+  MAX_QUANTITY,
   newCartId,
   productExists,
   removeFromCart,
@@ -35,7 +36,7 @@ export async function POST(request: Request): Promise<Response> {
     typeof quantity !== 'number' ||
     !Number.isInteger(quantity) ||
     quantity < 1 ||
-    quantity > 99
+    quantity > MAX_QUANTITY
   ) {
     return new Response('Expected { productId, quantity } as positive integers', { status: 400 });
   }

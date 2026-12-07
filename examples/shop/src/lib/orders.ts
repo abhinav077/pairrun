@@ -1,6 +1,6 @@
 // Placing and reading orders.
 
-import { asc, desc, eq, sum } from 'drizzle-orm';
+import { asc, desc, eq, inArray, sum } from 'drizzle-orm';
 
 import { db } from '@/db';
 import { cartItems, orderItems, orders, products } from '@/db/schema';
@@ -46,16 +46,26 @@ export interface OrderSummary {
  */
 export async function placeOrder(input: OrderInput): Promise<number | null> {
   return db.transaction(async (tx) => {
-    const lines = await tx
-      .select({
-        productId: products.id,
-        quantity: cartItems.quantity,
-        priceCents: products.priceCents,
-      })
-      .from(cartItems)
-      .innerJoin(products, eq(products.id, cartItems.productId))
-      .where(eq(cartItems.cartId, input.cartId));
-    if (lines.length === 0) return null;
+    // Empty the cart first, and order exactly what that took out. The delete
+    // locks the cart's rows, so a second submit of the same cart waits, then
+    // finds it empty, and an item added meanwhile stays in the cart.
+    const taken = await tx
+      .delete(cartItems)
+      .where(eq(cartItems.cartId, input.cartId))
+      .returning({ productId: cartItems.productId, quantity: cartItems.quantity });
+    if (taken.length === 0) return null;
+
+    const productIds = taken.map((line) => line.productId);
+    const prices = await tx
+      .select({ id: products.id, priceCents: products.priceCents })
+      .from(products)
+      .where(inArray(products.id, productIds));
+    const priceOf = new Map(prices.map((product) => [product.id, product.priceCents]));
+    const lines = taken.map((line) => {
+      const priceCents = priceOf.get(line.productId);
+      if (priceCents === undefined) throw new Error(`No price for product ${line.productId}`);
+      return { ...line, priceCents };
+    });
 
     const totalCents = lines.reduce((total, line) => total + line.quantity * line.priceCents, 0);
     const [order] = await tx
@@ -65,7 +75,6 @@ export async function placeOrder(input: OrderInput): Promise<number | null> {
     if (order === undefined) throw new Error('Insert into orders returned no row');
 
     await tx.insert(orderItems).values(lines.map((line) => ({ orderId: order.id, ...line })));
-    await tx.delete(cartItems).where(eq(cartItems.cartId, input.cartId));
     return order.id;
   });
 }

@@ -95,6 +95,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # A mistake in the Compose files fails here, with a clear message.
+      - name: The Compose files load
+        run: docker compose config --quiet
       - name: Start the app and its database
         run: docker compose up --detach --build --wait
       - name: Seed

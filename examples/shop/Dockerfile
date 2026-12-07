@@ -6,7 +6,11 @@ ENV NEXT_TELEMETRY_DISABLED=1
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
-RUN npm run build && npm prune --omit=dev
+# Then drop what the running app never uses: the build cache, and Playwright,
+# which `npm prune` keeps because Next.js lists it as an optional peer.
+RUN npm run build \
+  && npm prune --omit=dev \
+  && rm -rf .next/cache node_modules/@playwright node_modules/playwright node_modules/playwright-core
 
 FROM node:24-alpine
 WORKDIR /app

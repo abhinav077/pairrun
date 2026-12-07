@@ -1,0 +1,109 @@
+# Example shop
+
+A small online shop, built with Next.js and Postgres, that pairrun's tests and demos run against. It has a product list, product pages, a cart, a guest checkout and a login. Nine performance bugs are planted in it, and each stays off until you switch it on.
+
+Nothing here is for sale.
+
+## Run it
+
+You need Node 22.18 or newer, and Postgres. Docker is the easiest way to get Postgres.
+
+### With plain commands
+
+```bash
+docker compose -f docker-compose.db.yml up -d   # Postgres on port 5433, or use your own
+cp .env.example .env                            # DATABASE_URL points at that database
+npm ci
+npm run build
+npm run seed
+npm start
+```
+
+Open http://localhost:3000.
+
+### With Docker Compose
+
+```bash
+docker compose up -d --build --wait
+docker compose exec web npm run seed
+```
+
+Open http://localhost:3000. `docker compose down` stops it; add `--volumes` to delete the database too.
+
+`npm run seed` wipes the database and fills it with exactly the same data every time: 24 products in 4 categories, their reviews, a demo account and its two past orders. The login page shows the demo account's email and password.
+
+## Planted regressions
+
+Switch them on with the `PLANT` environment variable: one name, several separated by commas, or `all`.
+
+```bash
+PLANT=slow-image npm start
+PLANT=slow-image,n-plus-one npm start
+PLANT=all docker compose up -d --wait
+```
+
+The server prints which ones are on when it starts, and refuses to start if a name is wrong.
+
+| Name                 | What goes wrong                                                                                                                                                          | Where                                                  |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ |
+| `slow-image`         | The home page and product pages show the unoptimised original picture (1.4–1.7 MB) instead of the compressed one, so the largest element on the page (LCP) appears late. | `src/app/page.tsx`, `src/app/products/[slug]/page.tsx` |
+| `layout-shift`       | The promotion banner takes no space until it loads, then pushes the page down (CLS).                                                                                     | `src/components/PromoBanner.tsx`                       |
+| `slow-click`         | Add to cart does 250 ms of work before it reacts (INP).                                                                                                                  | `src/components/AddToCartButton.tsx`                   |
+| `duplicate-request`  | The cart link in the header loads `/api/cart` again, though the page already has the cart.                                                                               | `src/components/CartLink.tsx`                          |
+| `n-plus-one`         | Product ratings take one database query per product instead of one in total: 26 queries for the home page instead of 3.                                                  | `src/lib/catalog.ts`                                   |
+| `console-error`      | Every product page logs an error while saving the "recently viewed" list.                                                                                                | `src/components/ViewTracker.tsx`                       |
+| `uncaught-error`     | Every product page throws an error that nothing catches, by calling an analytics script that isn't there.                                                                | `src/components/ViewTracker.tsx`                       |
+| `memory-leak`        | The product picture's resize listener is never removed, so each visit leaves about 1 MB behind.                                                                          | `src/components/ProductGallery.tsx`                    |
+| `third-party-script` | Every page loads a chat widget's script from another site.                                                                                                               | `src/app/layout.tsx`                                   |
+
+Each one is marked in the code with a `Planted regression (name)` comment.
+
+To plant one on a git branch instead, so that two commits can be compared, add its name to `PLANTED_IN_CODE` in `src/lib/planted.ts` and commit.
+
+### See them by hand
+
+Switch the regression on, open http://localhost:3000 in Chrome, and open DevTools (F12):
+
+- **slow-image:** in the Network panel, reload the home page. The hero picture is `hero-original.png` at 1.7 MB, instead of `hero.png` at 15 KB. The Performance panel shows a later LCP.
+- **layout-shift:** in the Performance panel, record a reload of the home page. The "Layout shifts" track shows the banner pushing the page down.
+- **slow-click:** on a product page, record a click on Add to cart in the Performance panel. There's a task of about 250 ms, and INP is over 200 ms.
+- **duplicate-request:** in the Network panel, filter by `api/cart` and reload any page. There are two requests instead of one.
+- **n-plus-one:** start the server with `LOG_QUERIES=1` as well, and open the home page. The server's terminal prints every query, including one ratings query per product.
+- **console-error** and **uncaught-error:** open any product page and look at the Console panel.
+- **memory-leak:** go from the home page to a product and back a few times, using the shop's own links (a reload frees everything). In the Console, the list `getEventListeners(window).resize` gets one more entry per visit, and heap snapshots in the Memory panel grow by about 1 MB per visit.
+- **third-party-script:** the Network panel shows a request to `cdn.chat-widget.example`. That domain is reserved and never exists, so here the request fails. pairrun answers requests to other sites with an empty response, so there it doesn't count as an error.
+
+## Flows
+
+`perf/` holds three user flows, written as plain Playwright tests:
+
+- `browse`: home, a category, a product.
+- `checkout`: a product, add to cart, the cart, checkout, place the order.
+- `login`: log in with the demo account, open a past order.
+
+Each `test.step` is one measured step, and pairrun runs these files as they are. To run them yourself:
+
+```bash
+npx playwright install chromium   # once
+npm run test:flows
+```
+
+This starts the built app on port 3100. To use an app that's already running, set `BASE_URL`, for example `BASE_URL=http://localhost:3000 npm run test:flows`.
+
+## Checks
+
+```bash
+npm run lint
+npm run typecheck
+npm test                # unit tests
+npm run check:planted   # every planted regression shows up, each in its own signal only
+```
+
+`check:planted` needs a build and a seeded database. It starts the app once with nothing planted and once per regression, measures each copy in Chrome, and prints a table. CI runs all of these, and also starts the shop with Docker Compose and runs the flows against it.
+
+## Good to know
+
+- There are no image files. Pictures are painted in code (`src/lib/images.ts`) the first time they're requested, then sent no faster than a 40 Mbit/s connection, so a big file costs time even on localhost.
+- The production build publishes source maps, so errors and requests can be traced back to the line in `src/`.
+- `/healthz` answers as soon as the app can reach the database, even before it's seeded.
+- After changing `src/db/schema.ts`, run `npm run db:generate` to write the next migration into `drizzle/`.

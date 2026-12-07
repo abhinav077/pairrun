@@ -19,9 +19,15 @@ export interface User {
   name: string;
 }
 
+/** The session cookie's token, if it looks like one logIn made (64 hex digits). */
+async function sessionToken(): Promise<string | undefined> {
+  const value = (await cookies()).get(SESSION_COOKIE)?.value;
+  return value !== undefined && /^[0-9a-f]{64}$/.test(value) ? value : undefined;
+}
+
 /** The logged-in user, or null. `cache` runs it once per request. */
 export const getCurrentUser = cache(async (): Promise<User | null> => {
-  const token = (await cookies()).get(SESSION_COOKIE)?.value;
+  const token = await sessionToken();
   if (token === undefined) return null;
   const [user] = await db
     .select({ id: users.id, email: users.email, name: users.name })
@@ -54,8 +60,7 @@ export async function logIn(email: string, password: string): Promise<boolean> {
 
 /** Ends the session. Call from a server action. */
 export async function logOut(): Promise<void> {
-  const jar = await cookies();
-  const token = jar.get(SESSION_COOKIE)?.value;
+  const token = await sessionToken();
   if (token !== undefined) await db.delete(sessions).where(eq(sessions.id, token));
-  jar.delete(SESSION_COOKIE);
+  (await cookies()).delete(SESSION_COOKIE);
 }

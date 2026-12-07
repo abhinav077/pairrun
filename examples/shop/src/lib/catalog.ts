@@ -5,6 +5,7 @@ import { cache } from 'react';
 
 import { db } from '@/db';
 import { categories, products, reviews } from '@/db/schema';
+import { isSlug } from '@/lib/ids';
 import { isPlanted } from '@/lib/planted';
 
 export interface Category {
@@ -53,6 +54,7 @@ export const listCategories = cache(async (): Promise<Category[]> => {
 });
 
 export const getCategory = cache(async (slug: string): Promise<Category | undefined> => {
+  if (!isSlug(slug)) return undefined;
   const [category] = await db.select().from(categories).where(eq(categories.slug, slug));
   return category;
 });
@@ -73,6 +75,7 @@ export async function listProductsInCategory(categoryId: number): Promise<Produc
 
 /** `cache`: the page and its metadata both ask, but it runs once per request. */
 export const getProduct = cache(async (slug: string): Promise<Product | undefined> => {
+  if (!isSlug(slug)) return undefined;
   const [row] = await db
     .select({ ...summaryColumns, description: products.description, category: categories })
     .from(products)

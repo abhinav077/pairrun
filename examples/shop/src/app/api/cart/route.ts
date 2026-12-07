@@ -13,6 +13,7 @@ import {
   productExists,
   removeFromCart,
 } from '@/lib/cart';
+import { parseId } from '@/lib/ids';
 
 export async function GET(): Promise<Response> {
   return Response.json(await getCart(await getCartId()));
@@ -27,9 +28,9 @@ export async function POST(request: Request): Promise<Response> {
     productId?: unknown;
     quantity?: unknown;
   } | null;
-  const productId = Number(body?.productId);
+  const productId = parseId(body?.productId);
   const quantity = Number(body?.quantity ?? 1);
-  if (!isPositiveInteger(productId) || !isPositiveInteger(quantity) || quantity > 99) {
+  if (productId === null || !Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
     return new Response('Expected { productId, quantity } as positive integers', { status: 400 });
   }
   if (!(await productExists(productId))) return new Response('No such product', { status: 404 });
@@ -41,13 +42,9 @@ export async function POST(request: Request): Promise<Response> {
 }
 
 export async function DELETE(request: Request): Promise<Response> {
-  const productId = Number(new URL(request.url).searchParams.get('productId'));
-  if (!isPositiveInteger(productId)) return new Response('Expected ?productId=', { status: 400 });
+  const productId = parseId(new URL(request.url).searchParams.get('productId'));
+  if (productId === null) return new Response('Expected ?productId=', { status: 400 });
   const cartId = await getCartId();
   if (cartId !== undefined) await removeFromCart(cartId, productId);
   return Response.json(await getCart(cartId));
-}
-
-function isPositiveInteger(value: number): boolean {
-  return Number.isSafeInteger(value) && value > 0;
 }

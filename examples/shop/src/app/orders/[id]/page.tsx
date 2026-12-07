@@ -5,6 +5,7 @@ import { notFound } from 'next/navigation';
 import { CartReset } from '@/components/CartReset';
 import { getCurrentUser } from '@/lib/auth';
 import { getCartId } from '@/lib/cart';
+import { parseId } from '@/lib/ids';
 import { formatPrice } from '@/lib/money';
 import { getOrder } from '@/lib/orders';
 
@@ -18,8 +19,8 @@ export const metadata: Metadata = { title: 'Order' };
 const orderDate = new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' });
 
 export default async function OrderPage({ params, searchParams }: Props) {
-  const id = Number((await params).id);
-  if (!Number.isSafeInteger(id) || id <= 0) notFound();
+  const id = parseId((await params).id);
+  if (id === null) notFound();
   const [order, cartId, user] = await Promise.all([getOrder(id), getCartId(), getCurrentUser()]);
 
   // A guest's order: only the browser that placed it may see it. An account's

@@ -28,3 +28,13 @@ export async function verifyPassword(password: string, stored: string): Promise<
   const actual = await scryptAsync(password, salt, expected.length);
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
+
+/**
+ * For a login with an email no account has: does the same work as
+ * verifyPassword (one scrypt), so the answer takes as long, and its timing
+ * doesn't reveal which emails have an account. Always false.
+ */
+export async function verifyWithoutAccount(password: string): Promise<false> {
+  await scryptAsync(password, '0'.repeat(32), KEY_LENGTH); // a salt as long as a real one
+  return false;
+}

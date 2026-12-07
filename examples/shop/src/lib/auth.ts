@@ -9,7 +9,7 @@ import { cache } from 'react';
 
 import { db } from '@/db';
 import { sessions, users } from '@/db/schema';
-import { hashPassword, verifyPassword } from '@/lib/password';
+import { verifyPassword, verifyWithoutAccount } from '@/lib/password';
 
 const SESSION_COOKIE = 'session';
 // How long a login lasts. The server checks this itself: the cookie's expiry is
@@ -45,24 +45,13 @@ function sessionCutoff(): Date {
   return new Date(Date.now() - SESSION_DAYS * 24 * 60 * 60 * 1000);
 }
 
-/**
- * Checked against the password when no account has the email, so the answer
- * takes as long as for a real account and its timing doesn't reveal which
- * emails have one. A hash of a random password, made on first use.
- */
-let noAccountHash: Promise<string> | undefined;
-
 /** Starts a session if the email and password match. Call from a server action. */
 export async function logIn(email: string, password: string): Promise<boolean> {
   const [user] = await db
     .select({ id: users.id, passwordHash: users.passwordHash })
     .from(users)
     .where(eq(users.email, email.trim().toLowerCase()));
-  if (user === undefined) {
-    noAccountHash ??= hashPassword(randomBytes(16).toString('hex'));
-    await verifyPassword(password, await noAccountHash);
-    return false;
-  }
+  if (user === undefined) return verifyWithoutAccount(password);
   if (!(await verifyPassword(password, user.passwordHash))) return false;
 
   const token = randomBytes(32).toString('hex');

@@ -22,8 +22,9 @@ export default async function OrderPage({ params, searchParams }: Props) {
   if (!Number.isSafeInteger(id) || id <= 0) notFound();
   const [order, cartId, user] = await Promise.all([getOrder(id), getCartId(), getCurrentUser()]);
 
-  // Only the browser that placed the order, or the logged-in buyer, may see it.
-  const placedHere = order?.cartId != null && order.cartId === cartId;
+  // A guest's order: only the browser that placed it may see it. An account's
+  // order: only that account, so logging out on a shared computer hides it.
+  const placedHere = order?.userId === null && order.cartId !== null && order.cartId === cartId;
   const ownedByUser = user !== null && order?.userId === user.id;
   if (order === undefined || !(placedHere || ownedByUser)) notFound();
 

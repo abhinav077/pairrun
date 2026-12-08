@@ -1,0 +1,463 @@
+import type { Browser } from '@playwright/test';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { Flow, FlowBody, StorageState } from './flow-api.js';
+import { catchStrayErrors, runComparison, type RunRecord, type SideTarget } from './run-loop.js';
+
+/**
+ * A stand-in for Playwright's browser: just enough for the run loop, the
+ * metrics collector and the third-party blocker. Flows here never touch the
+ * page, so no real browser is needed.
+ */
+function fakeBrowser(
+  evaluate: () => Promise<unknown> = () => Promise.resolve(undefined),
+  onClose: () => void = () => undefined,
+): {
+  browser: Browser;
+  contexts: { options: Record<string, unknown>; closed: boolean }[];
+} {
+  const contexts: { options: Record<string, unknown>; closed: boolean }[] = [];
+  const browser = {
+    newContext(options: Record<string, unknown>) {
+      const record = { options, closed: false };
+      contexts.push(record);
+      const page = {
+        isClosed: () => record.closed,
+        evaluate,
+        screenshot: () => Promise.resolve(Buffer.alloc(0)),
+      };
+      return Promise.resolve({
+        setDefaultTimeout: () => undefined,
+        addInitScript: () => Promise.resolve(),
+        exposeBinding: () => Promise.resolve(),
+        route: () => Promise.resolve(),
+        on: () => undefined,
+        newPage: () => Promise.resolve(page),
+        pages: () => [page],
+        tracing: { start: () => Promise.resolve(), stop: () => Promise.resolve() },
+        close: async () => {
+          record.closed = true;
+          onClose();
+          // Closing takes a moment, as in a real browser.
+          await new Promise((done) => {
+            setTimeout(done, 5);
+          });
+        },
+      });
+    },
+  };
+  return { browser: browser as unknown as Browser, contexts };
+}
+
+const flow = (name: string, body: FlowBody, use: Flow['use'] = {}): Flow => ({
+  name,
+  file: 'flows.spec.ts',
+  body,
+  use,
+});
+
+const pass: FlowBody = () => Promise.resolve();
+const failOn =
+  (side: 'base' | 'pr'): FlowBody =>
+  ({ baseURL }) =>
+    baseURL.includes(side) ? Promise.reject(new Error(`no button on ${side}`)) : Promise.resolve();
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('runComparison', () => {
+  it('runs warm-ups, ABBA timing pairs and diagnostic runs, with hooks around each', async () => {
+    const { browser, contexts } = fakeBrowser();
+    const hooks: string[] = [];
+    const side = (name: 'base' | 'pr', storageState?: StorageState): SideTarget => ({
+      url: `http://${name}.test:1`,
+      ...(storageState === undefined ? {} : { storageState }),
+      beforeRun: () => {
+        hooks.push(`before ${name}`);
+        return Promise.resolve({ resetMs: 5 });
+      },
+      afterRun: () => {
+        hooks.push(`after ${name}`);
+        return Promise.resolve();
+      },
+    });
+    const login: StorageState = { cookies: [], origins: [{ origin: 'x', localStorage: [] }] };
+    const loggedOut: StorageState = { cookies: [], origins: [] };
+    const runs: RunRecord[] = [];
+    const result = await runComparison({
+      browser,
+      flows: [flow('home', pass), flow('login', pass, { storageState: loggedOut })],
+      sides: { base: side('base', login), pr: side('pr', login) },
+      pairs: 2,
+      onRun: (run) => runs.push(run),
+    });
+
+    const order = result.runs.map((r) => `${r.kind} ${r.flow} ${r.side} ${String(r.pair)}`);
+    expect(order).toEqual([
+      'warm-up home base -1',
+      'warm-up home pr -1',
+      'warm-up login base -1',
+      'warm-up login pr -1',
+      'timing home base 0',
+      'timing home pr 0',
+      'timing login base 0',
+      'timing login pr 0',
+      'timing home pr 1',
+      'timing home base 1',
+      'timing login pr 1',
+      'timing login base 1',
+      'diagnostic home base 0',
+      'diagnostic home pr 0',
+      'diagnostic home pr 1',
+      'diagnostic home base 1',
+      'diagnostic login base 0',
+      'diagnostic login pr 0',
+      'diagnostic login pr 1',
+      'diagnostic login base 1',
+    ]);
+    expect(runs).toEqual(result.runs);
+    expect(result.runs.map((r) => r.sequence)).toEqual(result.runs.map((_, i) => i));
+    expect(result.runs.every((r) => r.resetMs === 5 && r.metrics !== undefined)).toBe(true);
+    expect(result.flows.map((f) => [f.name, f.status, f.runs, f.failures])).toEqual([
+      ['home', 'measured', { base: 2, pr: 2 }, { base: 0, pr: 0 }],
+      ['login', 'measured', { base: 2, pr: 2 }, { base: 0, pr: 0 }],
+    ]);
+    expect(result.speedChecks.map((c) => `${c.flow} ${String(c.pair)}`)).toEqual([
+      'home 0',
+      'login 0',
+      'home 1',
+      'login 1',
+    ]);
+    // Every run: unfreeze before, freeze after, and a context of its own, closed afterwards.
+    expect(hooks).toHaveLength(2 * result.runs.length);
+    expect(hooks.slice(0, 4)).toEqual(['before base', 'after base', 'before pr', 'after pr']);
+    expect(contexts).toHaveLength(result.runs.length);
+    expect(contexts.every((c) => c.closed)).toBe(true);
+    // The saved login, unless the flow opts out with test.use.
+    expect(contexts[0]?.options).toMatchObject({
+      baseURL: 'http://base.test:1',
+      storageState: login,
+    });
+    expect(contexts[2]?.options).toMatchObject({ storageState: loggedOut });
+  });
+
+  it("sets each flow's status from its warm-ups, retrying a failed warm-up once (spec B)", async () => {
+    const { browser } = fakeBrowser();
+    let hiccups = 0;
+    const hiccup: FlowBody = () =>
+      hiccups++ === 0 ? Promise.reject(new Error('one-off')) : Promise.resolve();
+    const result = await runComparison({
+      browser,
+      flows: [
+        flow('new', failOn('base')),
+        flow('changed', failOn('pr')),
+        flow('broken', () => Promise.reject(new Error('gone'))),
+        flow('hiccup', hiccup),
+      ],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+      pairs: 2,
+    });
+    expect(result.flows.map((f) => [f.name, f.status])).toEqual([
+      ['new', 'new-ui'],
+      ['changed', 'failed-in-pr'],
+      ['broken', 'broken'],
+      ['hiccup', 'measured'],
+    ]);
+    const changed = result.flows[1];
+    expect(changed?.firstFailure.pr?.message).toBe('no button on pr');
+    expect(changed?.firstFailure.pr?.screenshot).toBeUndefined(); // no outDir: nothing saved
+    // Two warm-ups for each failing side, one retry for the hiccup, and only "hiccup" is timed.
+    const warmUps = result.runs.filter((r) => r.kind === 'warm-up');
+    expect(warmUps.map((r) => `${r.flow} ${r.side}`)).toEqual([
+      'new base',
+      'new base',
+      'new pr',
+      'changed base',
+      'changed pr',
+      'changed pr',
+      'broken base',
+      'broken base',
+      'broken pr',
+      'broken pr',
+      'hiccup base',
+      'hiccup base',
+      'hiccup pr',
+    ]);
+    const timed = new Set(result.runs.filter((r) => r.kind !== 'warm-up').map((r) => r.flow));
+    expect([...timed]).toEqual(['hiccup']);
+  });
+
+  it('stops a flow once more than 10% of a side’s runs failed: flaky', async () => {
+    const { browser } = fakeBrowser();
+    let prRuns = 0;
+    // Passes its warm-up, then fails every other PR run.
+    const shaky: FlowBody = ({ baseURL }) =>
+      baseURL.includes('pr') && prRuns++ > 0 && prRuns % 2 === 0
+        ? Promise.reject(new Error('flake'))
+        : Promise.resolve();
+    const result = await runComparison({
+      browser,
+      flows: [flow('shaky', shaky)],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+      pairs: 10, // 10% of 10 is 1 failure allowed; the second one makes it flaky
+    });
+    const [report] = result.flows;
+    expect(report?.status).toBe('flaky');
+    expect(report?.failures.pr).toBe(2);
+    expect(report?.firstFailure.pr?.message).toBe('flake');
+    expect(result.runs.some((r) => r.kind === 'diagnostic')).toBe(false);
+    const last = result.runs.at(-1);
+    expect(last?.kind === 'timing' && last.failure !== undefined).toBe(true);
+  });
+
+  it("shows a timing run's failure for what the timing runs decide, not a warm-up hiccup", async () => {
+    const { browser } = fakeBrowser();
+    let prRuns = 0;
+    // The PR's first warm-up fails, its retry passes; then one timing run fails.
+    const body: FlowBody = ({ baseURL }) => {
+      if (!baseURL.includes('pr')) return Promise.resolve();
+      prRuns++;
+      if (prRuns === 1) return Promise.reject(new Error('warm-up hiccup'));
+      if (prRuns === 4) return Promise.reject(new Error('real failure'));
+      return Promise.resolve();
+    };
+    const result = await runComparison({
+      browser,
+      flows: [flow('home', body)],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+      pairs: 10,
+    });
+    const [report] = result.flows;
+    expect(report?.status).toBe('measured');
+    expect(report?.failures).toEqual({ base: 0, pr: 1 });
+    expect(report?.firstFailure.pr?.message).toBe('warm-up hiccup');
+    expect(report?.firstTimingFailure).toEqual({ pr: { message: 'real failure' } });
+  });
+
+  it('fails a run that takes too long, and closes its browser context', async () => {
+    const { browser, contexts } = fakeBrowser();
+    const result = await runComparison({
+      browser,
+      flows: [flow('stuck', () => new Promise<void>(() => undefined))],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+      pairs: 2,
+      runTimeoutMs: 20,
+    });
+    expect(result.flows[0]?.status).toBe('broken');
+    expect(result.flows[0]?.firstFailure.base?.message).toMatch(/run timed out after 0.02 s/);
+    expect(contexts.every((c) => c.closed)).toBe(true);
+  });
+
+  it("doesn't wait forever for a page's last paint", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // Every page hangs when asked for its last paint.
+    const { browser } = fakeBrowser(() => new Promise(() => undefined));
+    const state = { done: false };
+    const comparison = runComparison({
+      browser,
+      flows: [flow('home', pass)],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+      pairs: 2,
+      diagnosticRuns: 0,
+    }).finally(() => {
+      state.done = true;
+    });
+    while (!state.done) await vi.advanceTimersByTimeAsync(5_000);
+    const result = await comparison;
+    // Six runs, each one waiting 5 s for its paint, well inside the 60 s run limit: all passed.
+    expect(result.runs).toHaveLength(6);
+    expect(result.runs.every((r) => r.failure === undefined)).toBe(true);
+  });
+
+  it('fails the current run on an error nothing awaited, instead of ending the process', async () => {
+    const { browser, contexts } = fakeBrowser();
+    // Vitest's own handlers would report the stray errors as test failures:
+    // set them aside so only pairrun's see them, as in a real run.
+    const vitestHandlers = {
+      unhandledRejection: process.listeners('unhandledRejection'),
+      uncaughtException: process.listeners('uncaughtException'),
+    };
+    process.removeAllListeners('unhandledRejection');
+    process.removeAllListeners('uncaughtException');
+    try {
+      const wait = (): Promise<void> =>
+        new Promise((done) => {
+          setTimeout(done, 50);
+        });
+      const result = await runComparison({
+        browser,
+        flows: [
+          // A Playwright call started without `await`, failing later.
+          flow('forgot await', ({ baseURL }) => {
+            if (baseURL.includes('pr')) void Promise.reject(new Error('no button on pr'));
+            return wait();
+          }),
+          // An event handler that throws.
+          flow('throws in a callback', ({ baseURL }) => {
+            if (baseURL.includes('pr')) {
+              setTimeout(() => {
+                throw new Error('handler broke');
+              }, 0);
+            }
+            return wait();
+          }),
+        ],
+        sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+        pairs: 2,
+      });
+      expect(result.flows.map((f) => [f.name, f.status, f.firstFailure.pr?.message])).toEqual([
+        ['forgot await', 'failed-in-pr', 'no button on pr'],
+        ['throws in a callback', 'failed-in-pr', 'handler broke'],
+      ]);
+      expect(contexts.every((c) => c.closed)).toBe(true);
+      // The handlers are gone once the comparison ends.
+      expect(process.listenerCount('unhandledRejection')).toBe(0);
+      expect(process.listenerCount('uncaughtException')).toBe(0);
+    } finally {
+      for (const listener of vitestHandlers.unhandledRejection) {
+        process.on('unhandledRejection', listener);
+      }
+      for (const listener of vitestHandlers.uncaughtException) {
+        process.on('uncaughtException', listener);
+      }
+    }
+  });
+
+  it("doesn't fail a passed run when closing its page rejects a call nothing awaited", async () => {
+    // A real context's close rejects every call still waiting, such as a
+    // waitForResponse that never matched, while the close is still going on.
+    const waiting: (() => void)[] = [];
+    const { browser } = fakeBrowser(undefined, () => {
+      for (const reject of waiting.splice(0)) reject();
+    });
+    const handlers = process.listeners('unhandledRejection');
+    const warnings = process.listeners('warning');
+    process.removeAllListeners('unhandledRejection');
+    process.removeAllListeners('warning');
+    const warned: string[] = [];
+    process.on('warning', (warning) => warned.push(warning.message));
+    try {
+      const result = await runComparison({
+        browser,
+        flows: [
+          flow('home', () => {
+            void new Promise<void>((_, reject) => {
+              waiting.push(() => {
+                reject(new Error('page.waitForResponse: Target page has been closed'));
+              });
+            });
+            return Promise.resolve();
+          }),
+        ],
+        sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+        pairs: 2,
+        diagnosticRuns: 0,
+      });
+      expect(result.runs.every((r) => r.failure === undefined)).toBe(true);
+      expect(warned.some((m) => m.includes('Target page has been closed'))).toBe(true);
+    } finally {
+      process.removeAllListeners('warning');
+      for (const listener of handlers) process.on('unhandledRejection', listener);
+      for (const listener of warnings) process.on('warning', listener);
+    }
+  });
+
+  it('stops on Ctrl-C: cuts the run short, starts no other, and leaves the apps unfrozen', async () => {
+    const { browser, contexts } = fakeBrowser();
+    const stop = new AbortController();
+    const hooks: string[] = [];
+    const side = (name: 'base' | 'pr'): SideTarget => ({
+      url: `http://${name}.test:1`,
+      beforeRun: () => {
+        hooks.push(`before ${name}`);
+        return Promise.resolve({});
+      },
+      afterRun: () => {
+        hooks.push(`after ${name}`);
+        return Promise.resolve();
+      },
+    });
+    const runs: RunRecord[] = [];
+    let started = 0;
+    const comparison = runComparison({
+      browser,
+      // The third run (base's first timing run, after one warm-up per side) is stopped while it runs.
+      flows: [
+        flow('home', () => {
+          started++;
+          if (started === 3) stop.abort();
+          return started === 3 ? new Promise<void>(() => undefined) : Promise.resolve();
+        }),
+      ],
+      sides: { base: side('base'), pr: side('pr') },
+      pairs: 2,
+      onRun: (run) => runs.push(run),
+      signal: stop.signal,
+    });
+    await expect(comparison).rejects.toThrow('pairrun: stopped');
+    // Two runs finished and were recorded; the stopped one wasn't, and nothing ran after it.
+    expect(runs).toHaveLength(2);
+    expect(started).toBe(3);
+    expect(hooks).toEqual(['before base', 'after base', 'before pr', 'after pr', 'before base']);
+    expect(contexts.every((c) => c.closed)).toBe(true);
+  });
+
+  it("doesn't start at all when it's already stopped", async () => {
+    const { browser, contexts } = fakeBrowser();
+    const stop = new AbortController();
+    stop.abort();
+    await expect(
+      runComparison({
+        browser,
+        flows: [flow('home', pass)],
+        sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+        pairs: 2,
+        signal: stop.signal,
+      }),
+    ).rejects.toThrow('pairrun: stopped');
+    expect(contexts).toHaveLength(0);
+  });
+
+  it('shares one stray-error capture between nested users', () => {
+    const before = process.listenerCount('unhandledRejection');
+    const outer = catchStrayErrors();
+    const inner = catchStrayErrors();
+    // One listener for both, so an error isn't handled twice.
+    expect(process.listenerCount('unhandledRejection')).toBe(before + 1);
+    inner.remove();
+    inner.remove();
+    expect(process.listenerCount('unhandledRejection')).toBe(before + 1);
+    outer.remove();
+    expect(process.listenerCount('unhandledRejection')).toBe(before);
+  });
+
+  it('warns about an exception outside any run that no run was left to throw', () => {
+    const vitest = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    try {
+      const strays = catchStrayErrors();
+      for (const listener of process.listeners('uncaughtException')) {
+        listener(new Error('late'), 'uncaughtException');
+      }
+      strays.remove();
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/outside any run: late/));
+    } finally {
+      warn.mockRestore();
+      for (const listener of vitest) process.on('uncaughtException', listener);
+    }
+  });
+
+  it('refuses fewer than 2 pairs', async () => {
+    const { browser } = fakeBrowser();
+    await expect(
+      runComparison({
+        browser,
+        flows: [],
+        sides: { base: { url: 'http://a.test' }, pr: { url: 'http://b.test' } },
+        pairs: 1,
+      }),
+    ).rejects.toThrow(/at least 2/);
+  });
+});

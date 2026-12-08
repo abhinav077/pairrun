@@ -1,0 +1,23 @@
+# pairrun's settings for this shop, with Docker Compose (spec A3):
+#
+#   pairrun compare --base main --pr my-branch --config pairrun.compose.yml
+#
+# pairrun runs docker-compose.yml once per side, as its own Compose project
+# with nothing shared: no fixed ports, names or volumes. It seeds inside the
+# web container, where DATABASE_URL already points at the db service.
+version: 1
+app:
+  compose: docker-compose.yml
+  service: web
+  port: 3000
+  ready: /healthz
+  seed: npm run seed
+  database:
+    service: db
+flows:
+  - perf/browse.spec.ts
+  - perf/checkout.spec.ts
+  - perf/login.spec.ts
+  - perf/account.spec.ts
+auth:
+  setup: perf/login.setup.ts

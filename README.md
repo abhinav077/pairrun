@@ -24,9 +24,22 @@ pnpm pairrun compare --base-url http://localhost:3001 --pr-url http://localhost:
 
 It prints `⛔ LCP regression … +300 ms`. Point both URLs at identical copies and it prints `✅ Pass` with the smallest change it could have caught. `node examples/test-page/aa-check.js` runs 50 identical comparisons and counts false alarms.
 
-A flow is a plain Playwright test file. Each `test(...)` is one flow. Flows can use `test`, `test.step`, `test.describe`, `expect`, and the `page`, `context`, `browser` and `baseURL` fixtures. The same file still runs with `npx playwright test`.
+A flow is a plain Playwright test file. Each `test(...)` is one flow. Flows can use `test`, `test.step`, `test.describe`, `test.use({ storageState })`, `expect`, and the `page`, `context`, `browser` and `baseURL` fixtures. The same file still runs with `npx playwright test`.
 
-Exit codes: 0 pass, 1 blocking regression, 2 inconclusive, 3 pairrun error, 4 bad options. Raw samples go to `.pairrun/`.
+Requests to any other site get an empty answer, so a slow ad or widget can't make one side look slower; the comment lists the blocked sites. To let one through, add `--allow fonts.googleapis.com` (or `--allow '*.example.com'`); repeat it for more.
+
+Exit codes: 0 pass, 1 blocking regression, 2 inconclusive, 3 pairrun error, 4 bad options, 130 stopped with Ctrl-C. Raw samples go to `.pairrun/`.
+
+## Try it: compare two commits
+
+pairrun can also build two commits itself and run them side by side, as the GitHub Action will. The app needs a `pairrun.yml` that says how to build, start and seed it; the example shop has one. You need Docker and Chrome.
+
+```bash
+pnpm install && pnpm build
+pnpm pairrun compare --base main --pr my-branch --config examples/shop/pairrun.yml
+```
+
+Base is where `my-branch` split off `main` (their merge base). pairrun checks both commits out into its cache folder, builds and starts each with its own database, runs the flows on both, and cleans up. The shop's README shows [the whole demo](examples/shop/README.md#compare-two-commits-with-pairrun), with a planted slow image.
 
 ## Example app
 

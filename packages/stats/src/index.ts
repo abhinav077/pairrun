@@ -46,4 +46,5 @@ export {
   type MetricInput,
   type Verdict,
 } from './verdict.js';
+export { trendTest, type TrendResult } from './trend.js';
 export { wilcoxonSignedRank, type WilcoxonResult } from './wilcoxon.js';

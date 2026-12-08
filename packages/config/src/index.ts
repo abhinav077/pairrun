@@ -1,1 +1,14 @@
 export const PACKAGE_NAME = '@pairrun/config';
+
+export {
+  CONFIG_FILE,
+  ConfigFileError,
+  parseConfig,
+  type AppConfig,
+  type CommandsApp,
+  type ComposeApp,
+  type ConfigProblem,
+  type FlowEntry,
+  type PairrunConfig,
+  type ThresholdFloors,
+} from './config.js';

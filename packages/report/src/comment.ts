@@ -1,11 +1,13 @@
 /**
- * The comment (spec G2–G5), as Markdown. In M2 it's printed in the terminal;
+ * The comment (spec G2–G5), as Markdown. For now it's printed in the terminal;
  * later the Action posts the same text on the PR.
  */
 
 import type {
+  AppFailure,
   ComparisonAnalysis,
   CountResult,
+  FlowIssue,
   MetricResult,
   TimingResult,
 } from '@pairrun/analysis';
@@ -14,15 +16,40 @@ import { logShiftToPercent } from '@pairrun/stats';
 export const COMMENT_MARKER = '<!-- pairrun -->';
 /** At most this many rows in the visible table (G3). */
 export const MAX_VISIBLE_ROWS = 10;
+/** A flow's error is cut to this many characters in the table. */
+const MAX_ERROR_CHARS = 160;
 
 export interface CommentContext {
   readonly pairs: number;
   readonly browser: string;
-  readonly baseUrl: string;
-  readonly prUrl: string;
   readonly durationMs: number;
   /** Where the raw samples were saved, if they were. */
   readonly rawPath?: string;
+  /** What was compared: two URLs someone else started, or two commits pairrun built. */
+  readonly compared: ComparedUrls | ComparedCommits;
+  /** Other sites the pages asked for, answered with an empty 204 on both sides (C12). */
+  readonly blockedHosts?: readonly string[];
+}
+
+export interface ComparedUrls {
+  readonly kind: 'urls';
+  readonly baseUrl: string;
+  readonly prUrl: string;
+}
+
+export interface ComparedCommits {
+  readonly kind: 'commits';
+  /** `ref` as given (e.g. `main`); `sha` is the commit compared, the merge base for base. */
+  readonly base: { readonly ref: string; readonly sha: string };
+  readonly pr: { readonly ref: string; readonly sha: string };
+  readonly startMode: 'commands' | 'compose';
+  readonly machine: {
+    readonly cpuModel: string;
+    readonly vcpus: number;
+    readonly runner: 'local' | 'github-hosted' | 'self-hosted' | 'ci';
+  };
+  /** The median time to reset the database before a run (C5), if the app has one. */
+  readonly medianResetMs?: number;
 }
 
 interface Row {
@@ -39,9 +66,16 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     if (row) visible.push(row);
     else passed.push(passedRow(result));
   }
+  for (const issue of analysis.flowIssues) {
+    const row = flowIssueRow(issue);
+    if (row) visible.push(row);
+  }
   visible.sort((a, b) => a.order - b.order);
 
   const lines: string[] = [COMMENT_MARKER, `## ${headline(analysis)}`, ''];
+  if (analysis.appFailure !== undefined) {
+    lines.push(...appFailureLines(analysis.appFailure, context), '');
+  }
   if (visible.length > 0) {
     lines.push('| | Flow · step | Metric | Base | PR | Change | Verdict |');
     lines.push('|---|---|---|---|---|---|---|');
@@ -53,8 +87,18 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     }
     lines.push('');
   }
-  for (const note of analysis.skipped) lines.push(`❔ Not measured: ${escape(note)}`);
-  if (analysis.skipped.length > 0) lines.push('');
+  const remarks = [
+    ...(nothingMeasured(analysis)
+      ? ['❔ No flow could be compared on both sides, so nothing was measured.']
+      : []),
+    ...analysis.skipped.map((note) => `❔ Not measured: ${escape(note)}`),
+    ...analysis.flowIssues.flatMap((issue) => {
+      const line = notComparedLine(issue);
+      return line === undefined ? [] : [line];
+    }),
+    ...analysis.notes.map((note) => `ℹ️ ${escape(note)}`),
+  ];
+  for (const remark of remarks) lines.push(remark, '');
 
   if (passed.length > 0) {
     lines.push(
@@ -71,28 +115,74 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   lines.push(
     '<details><summary>How this was measured</summary>',
     '',
-    `${String(context.pairs)} pairs, alternating (base, PR, PR, base…), one warm-up per side thrown away, fresh browser context every run. Browser: ${escape(context.browser)}.`,
-    `Two URLs: base \`${escape(context.baseUrl)}\`, PR \`${escape(context.prUrl)}\`. They may not run on the same machine, so expect more noise than a full run.`,
-    'Paired Wilcoxon + Hodges-Lehmann with a bootstrap interval; Holm-corrected for LCP and CLS, Benjamini-Hochberg for the rest.',
-    `Took ${formatDuration(context.durationMs)}${context.rawPath === undefined ? '' : ` · raw samples: \`${escape(context.rawPath)}\``}`,
+    ...measuredLines(analysis, context),
     '</details>',
   );
   return `${lines.join('\n')}\n`;
 }
 
+/** No result at all, and the run is inconclusive: every flow was skipped, broken or left out. */
+function nothingMeasured(analysis: ComparisonAnalysis): boolean {
+  return (
+    analysis.appFailure === undefined &&
+    analysis.results.length === 0 &&
+    analysis.outcome === 'inconclusive'
+  );
+}
+
 function headline(analysis: ComparisonAnalysis): string {
+  if (analysis.appFailure !== undefined) {
+    return `pairrun · ⛔ the PR's app ${stageWords(analysis.appFailure.stage)}`;
+  }
   const count = (pred: (r: MetricResult) => boolean): number =>
     analysis.results.filter(pred).length;
+  const issues = (verdict: FlowIssue['verdict']): number =>
+    analysis.flowIssues.filter((i) => i.verdict === verdict).length;
   const regressions = count((r) => r.verdict === 'regression');
-  const warnings = count((r) => r.verdict === 'warning');
-  const unsure = count((r) => r.verdict === 'inconclusive') + analysis.skipped.length;
+  const warnings = count((r) => r.verdict === 'warning') + issues('warning');
+  const unsure =
+    count((r) => r.verdict === 'inconclusive') + analysis.skipped.length + issues('inconclusive');
   const passed = count((r) => r.verdict === 'pass' || r.verdict === 'improvement');
   const parts = ['pairrun'];
   if (regressions > 0) parts.push(`⛔ ${plural(regressions, 'regression')}`);
   if (warnings > 0) parts.push(`⚠️ ${plural(warnings, 'warning')}`);
+  if (nothingMeasured(analysis)) {
+    parts.push('❔ nothing measured');
+    return parts.join(' · ');
+  }
   if (unsure > 0) parts.push(`❔ ${String(unsure)} inconclusive`);
   parts.push(`✅ ${String(passed)} passed`);
   return parts.join(' · ');
+}
+
+/** "failed to build", "failed to start"… after "the PR's app". */
+function stageWords(stage: AppFailure['stage']): string {
+  switch (stage) {
+    case 'build':
+      return 'failed to build';
+    case 'start':
+      return 'failed to start';
+    case 'seed':
+      return 'failed to seed its database';
+    case 'login':
+      return "couldn't log in (auth.setup)";
+    case 'run':
+      return 'stopped working during the runs';
+  }
+}
+
+function appFailureLines(failure: AppFailure, context: CommentContext): string[] {
+  const base =
+    context.compared.kind === 'commits'
+      ? `Base (\`${escape(context.compared.base.ref)}\`) did fine`
+      : 'Base did fine';
+  return [
+    `**The PR's app ${stageWords(failure.stage)}**, so nothing was measured. ${base}, so it's the PR.`,
+    '',
+    `> ${escape(failure.message)}`,
+    '',
+    "The app's last log lines are in the run log. They never go into comments: they can hold secrets.",
+  ];
 }
 
 /** A row for the visible table, or undefined if the result goes under "passed". */
@@ -142,6 +232,66 @@ function visibleRow(result: MetricResult): Row | undefined {
   };
 }
 
+/**
+ * A flow that failed in the PR (⚠️) or is flaky (❔) gets a table row, with the
+ * error (spec B). Flows that aren't compared get a line under the table instead.
+ */
+function flowIssueRow(issue: FlowIssue): Row | undefined {
+  const error = issue.failure === undefined ? '—' : `\`${escape(shorten(issue.failure.message))}\``;
+  const screenshot =
+    issue.failure?.screenshot === undefined
+      ? ''
+      : `<br>screenshot: \`${escape(issue.failure.screenshot)}\``;
+  if (issue.kind === 'failed-in-pr') {
+    const how =
+      issue.runs.pr === 0
+        ? 'at the warm-up, twice'
+        : `${String(issue.failures.pr)} of ${String(issue.runs.pr)} runs`;
+    return {
+      icon: '⚠️',
+      order: 1,
+      cells: [
+        escape(issue.flow),
+        'Flow',
+        'passes',
+        `fails: ${error}`,
+        `${how}${screenshot}`,
+        'Failed in the PR',
+      ],
+    };
+  }
+  if (issue.kind === 'flaky') {
+    const side = (s: 'base' | 'pr'): string =>
+      `${String(issue.failures[s])} of ${String(issue.runs[s])} runs failed`;
+    return {
+      icon: '❔',
+      order: 2,
+      cells: [
+        escape(issue.flow),
+        'Flow',
+        side('base'),
+        side('pr'),
+        `${error}${screenshot}`,
+        'Flaky flow',
+      ],
+    };
+  }
+  return undefined;
+}
+
+/** The line for a flow that isn't compared: new UI, or broken on both sides. */
+function notComparedLine(issue: FlowIssue): string | undefined {
+  const error =
+    issue.failure === undefined ? '' : ` Error: \`${escape(shorten(issue.failure.message))}\``;
+  if (issue.kind === 'new-ui') {
+    return `⏭️ New UI: "${escape(issue.flow)}" doesn't run on base, so it wasn't compared.${error}`;
+  }
+  if (issue.kind === 'broken') {
+    return `⏭️ Skipped: "${escape(issue.flow)}" fails on both sides (flow broken).${error}`;
+  }
+  return undefined;
+}
+
 function passedRow(result: MetricResult): Row {
   if (result.kind === 'count') return countPassedRow(result);
   return {
@@ -162,6 +312,65 @@ function countPassedRow(result: CountResult): Row {
       'any change',
     ],
   };
+}
+
+/** The "How this was measured" lines: how the runs went, what was compared, where. */
+function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): string[] {
+  const { compared } = context;
+  const lines: string[] = [];
+  const where =
+    compared.kind === 'commits' ? ` on one machine (${machineWords(compared.machine)})` : '';
+  if (nothingMeasured(analysis)) {
+    lines.push(
+      `Planned: ${String(context.pairs)} pairs, alternating (base, PR, PR, base…)${where}, but no flow could be compared on both sides. Browser: ${escape(context.browser)}.`,
+    );
+  } else if (analysis.appFailure === undefined) {
+    lines.push(
+      `${String(context.pairs)} pairs, alternating (base, PR, PR, base…)${where}, one warm-up per side thrown away, fresh browser context every run. Browser: ${escape(context.browser)}.`,
+    );
+  }
+  if (compared.kind === 'urls') {
+    lines.push(
+      `Two URLs: base \`${escape(compared.baseUrl)}\`, PR \`${escape(compared.prUrl)}\`. They may not run on the same machine, so expect more noise than a full run.`,
+    );
+  } else {
+    const start = compared.startMode === 'compose' ? 'Docker Compose' : 'plain commands';
+    const reset =
+      compared.medianResetMs === undefined
+        ? ''
+        : ` Before each run the database was reset from its seeded copy (median ${String(Math.round(compared.medianResetMs))} ms).`;
+    lines.push(
+      `Base: \`${escape(compared.base.ref)}\` at merge base \`${escape(compared.base.sha.slice(0, 7))}\`; PR: \`${escape(compared.pr.ref)}\` at \`${escape(compared.pr.sha.slice(0, 7))}\`. Started with ${start}; the side not being measured was paused.${reset}`,
+    );
+  }
+  const blocked = context.blockedHosts ?? [];
+  if (blocked.length > 0 && analysis.appFailure === undefined) {
+    const shown = blocked.slice(0, 5).map((host) => `\`${escape(host)}\``);
+    const more = blocked.length > 5 ? `, and ${String(blocked.length - 5)} more` : '';
+    lines.push(
+      `Third parties blocked on both sides: ${plural(blocked.length, 'domain')} (${shown.join(', ')}${more}).`,
+    );
+  }
+  if (analysis.appFailure === undefined && !nothingMeasured(analysis)) {
+    lines.push(
+      'Paired Wilcoxon + Hodges-Lehmann with a bootstrap interval; Holm-corrected for LCP and CLS, Benjamini-Hochberg for the rest.',
+    );
+  }
+  lines.push(
+    `Took ${formatDuration(context.durationMs)}${context.rawPath === undefined ? '' : ` · raw samples: \`${escape(context.rawPath)}\``}`,
+  );
+  return lines;
+}
+
+/** "this machine, 8 vCPUs, AMD Ryzen 7 5800H". */
+function machineWords(machine: ComparedCommits['machine']): string {
+  const runner = {
+    local: 'this machine',
+    'github-hosted': 'GitHub-hosted',
+    'self-hosted': 'self-hosted',
+    ci: 'CI',
+  }[machine.runner];
+  return `${runner}, ${plural(machine.vcpus, 'vCPU')}, ${escape(machine.cpuModel)}`;
 }
 
 /** "+16% (+310 ms) (+11 … +22%)" for timings, "+0.050 (+0.031 … +0.070)" for CLS. */
@@ -199,6 +408,10 @@ function signed(value: number, digits = 0): string {
 
 function plural(n: number, word: string): string {
   return `${String(n)} ${word}${n === 1 ? '' : 's'}`;
+}
+
+function shorten(text: string): string {
+  return text.length > MAX_ERROR_CHARS ? `${text.slice(0, MAX_ERROR_CHARS - 1)}…` : text;
 }
 
 function formatDuration(ms: number): string {

@@ -8,9 +8,11 @@ const required = ['--base-url', 'http://localhost:3001', '--pr-url', 'http://loc
 describe('parseCompareArgs', () => {
   it('reads the options, with 20 pairs and .pairrun by default', () => {
     expect(parseCompareArgs([...required, '--flow', 'flow.ts'])).toEqual({
+      mode: 'urls',
       baseUrl: 'http://localhost:3001/',
       prUrl: 'http://localhost:3002/',
       flowFile: 'flow.ts',
+      allow: [],
       pairs: 20,
       json: false,
       outDir: '.pairrun',
@@ -34,8 +36,67 @@ describe('parseCompareArgs', () => {
     ).toThrow(/http or https/);
   });
 
+  it('reads --allow, repeated, as lowercase hosts (C12)', () => {
+    expect(
+      parseCompareArgs([
+        ...required,
+        '--flow',
+        'f.ts',
+        '--allow',
+        'Fonts.GoogleApis.com',
+        '--allow',
+        '*.example.com',
+      ]),
+    ).toMatchObject({ allow: ['fonts.googleapis.com', '*.example.com'] });
+  });
+
+  it('refuses an --allow that is not a host name, or used with --base', () => {
+    for (const bad of ['https://example.com', 'example.com:443', 'example.com/x', '']) {
+      expect(() => parseCompareArgs([...required, '--flow', 'f', '--allow', bad])).toThrow(
+        /--allow takes a host name/,
+      );
+    }
+    expect(() => parseCompareArgs(['--base', 'main', '--allow', 'example.com'])).toThrow(
+      /network\.allow in pairrun\.yml/,
+    );
+  });
+
   it('asks for help', () => {
     expect(parseCompareArgs(['--help'])).toBe('help');
+  });
+
+  it('reads two refs, with HEAD and pairrun.yml by default (J1)', () => {
+    expect(parseCompareArgs(['--base', 'main'])).toEqual({
+      mode: 'refs',
+      base: 'main',
+      pr: 'HEAD',
+      configFile: 'pairrun.yml',
+      keep: false,
+      pairs: 20,
+      json: false,
+      outDir: '.pairrun',
+    });
+    expect(
+      parseCompareArgs([
+        '--base',
+        'main',
+        '--pr',
+        'slow-image',
+        '--config',
+        'pairrun.compose.yml',
+        '--keep',
+        '--pairs',
+        '8',
+      ]),
+    ).toMatchObject({ pr: 'slow-image', configFile: 'pairrun.compose.yml', keep: true, pairs: 8 });
+  });
+
+  it('asks for --base, and refuses a mix of the two ways', () => {
+    expect(() => parseCompareArgs([])).toThrow(/Missing --base/);
+    expect(() => parseCompareArgs(['--pr', 'x'])).toThrow(/Missing --base/);
+    expect(() => parseCompareArgs(['--base', 'main', '--base-url', 'http://x'])).toThrow(
+      /either --base \(two commits\) or --base-url/,
+    );
   });
 });
 
@@ -92,19 +153,76 @@ describe('outcome and summary', () => {
     expect(exitCodeFor('inconclusive')).toBe(2);
   });
 
+  const analysisWith = (parts: Partial<ComparisonAnalysis>): ComparisonAnalysis => ({
+    results: [],
+    flowIssues: [],
+    outcome: 'pass',
+    skipped: [],
+    notes: [],
+    ...parts,
+  });
+
   it('names the regression and its size in ms', () => {
-    const analysis: ComparisonAnalysis = { outcome: 'regression', skipped: [], results: [lcp] };
+    const analysis = analysisWith({ outcome: 'regression', results: [lcp] });
     expect(summaryLine(analysis)).toBe('⛔ LCP regression in "home page": +300 ms (+1,200%)');
   });
 
   it('says what a pass could have caught', () => {
-    const analysis: ComparisonAnalysis = {
-      outcome: 'pass',
-      skipped: [],
-      results: [{ ...lcp, verdict: 'pass' }],
-    };
+    const analysis = analysisWith({ results: [{ ...lcp, verdict: 'pass' }] });
     expect(summaryLine(analysis)).toBe(
       '✅ Pass. Smallest change this run could catch: LCP 5.0% in "home page".',
+    );
+  });
+
+  it('names a flow that failed in the PR, and a PR app that failed', () => {
+    const analysis = analysisWith({
+      results: [{ ...lcp, verdict: 'pass' }],
+      flowIssues: [
+        {
+          kind: 'failed-in-pr',
+          flow: 'checkout',
+          verdict: 'warning',
+          runs: { base: 20, pr: 20 },
+          failures: { base: 0, pr: 2 },
+          failure: { message: 'Timeout' },
+        },
+      ],
+    });
+    expect(summaryLine(analysis)).toBe(
+      '⚠️ "checkout" failed in the PR: Timeout\n✅ Pass. Smallest change this run could catch: LCP 5.0% in "home page".',
+    );
+    expect(
+      summaryLine(
+        analysisWith({
+          outcome: 'regression',
+          appFailure: { stage: 'start', message: 'no answer' },
+        }),
+      ),
+    ).toBe("⛔ The PR's app failed (start): no answer");
+  });
+
+  it('shows FCP and TTFB getting slower as a warning, not a blocking regression', () => {
+    const ttfb: TimingResult = { ...lcp, metric: 'TTFB', blocking: false, base: 100 };
+    const pass = analysisWith({ results: [{ ...lcp, verdict: 'pass' }, ttfb] });
+    expect(summaryLine(pass)).toBe(
+      '⚠️ TTFB got slower in "home page": +1,200 ms (+1,200%)\n✅ Pass. Smallest change this run could catch: LCP 5.0% in "home page".',
+    );
+    const undecided = analysisWith({
+      outcome: 'inconclusive',
+      results: [{ ...lcp, verdict: 'inconclusive' }, ttfb],
+    });
+    expect(summaryLine(undecided)).toBe(
+      '⚠️ TTFB got slower in "home page": +1,200 ms (+1,200%)\n❔ Inconclusive: not enough evidence either way (see the table above).',
+    );
+    const both = analysisWith({ outcome: 'regression', results: [lcp, ttfb] });
+    expect(summaryLine(both)).toBe(
+      '⛔ LCP regression in "home page": +300 ms (+1,200%)\n⚠️ TTFB got slower in "home page": +1,200 ms (+1,200%)',
+    );
+  });
+
+  it('says no flow could be compared when nothing was measured', () => {
+    expect(summaryLine(analysisWith({ outcome: 'inconclusive' }))).toBe(
+      '❔ Inconclusive: no flow could be compared on both sides.',
     );
   });
 });

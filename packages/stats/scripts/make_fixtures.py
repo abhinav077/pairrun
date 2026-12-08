@@ -10,8 +10,9 @@ Run by hand, once, whenever the datasets change:
     uv run packages/stats/scripts/make_fixtures.py
 
 It builds 50 fixed datasets, computes the same statistics with SciPy and NumPy,
-and writes them to packages/stats/fixtures/scipy.json. The TypeScript tests read
-that file and must agree to 4 decimal places. CI never runs Python.
+and writes them to packages/stats/fixtures/scipy.json. It also adds 30 series
+for the drift check's trend test (spec C9). The TypeScript tests read that file
+and must agree to 4 decimal places. CI never runs Python.
 """
 
 import json
@@ -184,6 +185,67 @@ corrections = [
     for p in p_lists
 ]
 
+
+# ---------- 30 trend series for the drift check (spec C9) ----------
+#
+# Each series is one side's values in run order. The TypeScript test computes Kendall's tau
+# between run number (0, 1, 2…) and value; scipy.stats.kendalltau is the reference. The series
+# come from their own generator, so adding them never changes the datasets above.
+
+TREND_SEED = 20261208
+trend_rng = np.random.default_rng(TREND_SEED)
+DIRECTIONS = ["rising", "falling", "flat"]
+TREND_SIGN = {"rising": 1, "falling": -1, "flat": 0}
+
+
+def drifting_timings(n, direction, cv):
+    """Timings around 2,000 ms that drift 15% from the first run to the last, plus noise on each run."""
+    drift = 1 + 0.15 * TREND_SIGN[direction] * np.linspace(0, 1, n)
+    return np.round(2000 * drift * np.exp(trend_rng.normal(0, cv, n)), 1)
+
+
+def drifting_levels(n, direction):
+    """Whole numbers on a few levels, like a request count, so most values are tied."""
+    drift = 1.5 * TREND_SIGN[direction] * np.linspace(0, 1, n)
+    return np.round(12 + drift + trend_rng.normal(0, 0.7, n))
+
+
+def drifting_cls(n, direction):
+    """CLS-like scores: mostly exactly 0. Small shifts get more common (rising) or rarer (falling)."""
+    chance = 0.3 + 0.25 * TREND_SIGN[direction] * np.linspace(-1, 1, n)
+    shifted = trend_rng.random(n) < chance
+    return np.where(shifted, np.round(np.abs(trend_rng.normal(0.03, 0.02, n)), 3), 0.0)
+
+
+trend_inputs = []
+# 18 noisy timing series: every size, each in two of the three directions
+for k, n in enumerate([3, 4, 5, 8, 10, 20, 30, 40, 80]):
+    for direction in (DIRECTIONS[k % 3], DIRECTIONS[(k + 1) % 3]):
+        trend_inputs.append(("timing", direction, drifting_timings(n, direction, [0.03, 0.10][k % 2])))
+# 6 series on a few whole-number levels (many ties)
+for k, n in enumerate([5, 10, 20, 30, 40, 80]):
+    trend_inputs.append(("levels", DIRECTIONS[k % 3], drifting_levels(n, DIRECTIONS[k % 3])))
+# 6 CLS-like series, mostly exactly 0 (one large tie)
+for k, n in enumerate([8, 10, 20, 30, 40, 80]):
+    trend_inputs.append(("cls", DIRECTIONS[k % 3], drifting_cls(n, DIRECTIONS[k % 3])))
+
+assert len(trend_inputs) == 30
+
+trend = []
+for idx, (kind, direction, values) in enumerate(trend_inputs):
+    series_id = f"{idx:02d}-{kind}-{direction}-n{len(values)}"
+    # When every value is the same there is nothing to test, and SciPy's NaN can't go in JSON.
+    assert len(np.unique(values)) > 1, f"{series_id}: every value is the same; change TREND_SEED"
+    res = stats.kendalltau(np.arange(len(values)), values, method="asymptotic")
+    trend.append(
+        {
+            "id": series_id,
+            "values": [float(v) for v in values],
+            "tau": float(res.statistic),
+            "p": float(res.pvalue),
+        }
+    )
+
 OUT.parent.mkdir(parents=True, exist_ok=True)
 OUT.write_text(
     json.dumps(
@@ -194,9 +256,12 @@ OUT.write_text(
             "seed": SEED,
             "datasets": out,
             "corrections": corrections,
+            "trend": {"seed": TREND_SEED, "series": trend},
         },
         indent=2,
     )
     + "\n"
 )
-print(f"Wrote {len(out)} datasets and {len(corrections)} correction cases to {OUT}")
+print(
+    f"Wrote {len(out)} datasets, {len(corrections)} correction cases and {len(trend)} trend series to {OUT}"
+)

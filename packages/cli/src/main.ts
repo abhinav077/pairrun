@@ -4,6 +4,7 @@ import {
   COMPARE_USAGE,
   ConfigError,
   EXIT,
+  hideCredentials,
   parseCompareArgs,
   runCompare,
   type CompareIo,
@@ -12,11 +13,19 @@ import {
 export const USAGE = `Usage: pairrun <command> [options]
 
 Commands:
-  compare   compare two running copies of an app (--base-url, --pr-url)
+  compare   compare two commits (--base) or two running copies of an app (--base-url, --pr-url)
 
 Run "pairrun <command> --help" for a command's options.`;
 
-export async function main(argv: readonly string[], io: CompareIo): Promise<number> {
+/**
+ * Runs one command. `signal` is aborted on Ctrl-C: the command cleans up and
+ * the exit code is 130.
+ */
+export async function main(
+  argv: readonly string[],
+  io: CompareIo,
+  signal?: AbortSignal,
+): Promise<number> {
   const [command, ...rest] = argv;
   try {
     if (command === undefined || command === '--help' || command === '-h' || command === 'help') {
@@ -29,13 +38,30 @@ export async function main(argv: readonly string[], io: CompareIo): Promise<numb
       io.stdout(`${COMPARE_USAGE}\n`);
       return EXIT.pass;
     }
-    return await runCompare(args, io);
+    return await runCompare(args, io, signal);
   } catch (error) {
-    if (error instanceof ConfigError) {
-      io.stderr(`pairrun: ${error.message}\n\n${command === 'compare' ? COMPARE_USAGE : USAGE}\n`);
+    if (signal?.aborted === true) {
+      io.stderr('pairrun: stopped.\n');
+      return EXIT.interrupted;
+    }
+    if (error instanceof ConfigError || isUsageError(error)) {
+      const usage =
+        error instanceof ConfigError ? `\n\n${command === 'compare' ? COMPARE_USAGE : USAGE}` : '';
+      io.stderr(`pairrun: ${hideCredentials(error.message)}${usage}\n`);
       return EXIT.config;
     }
-    io.stderr(`pairrun error: ${error instanceof Error ? error.message : String(error)}\n`);
+    const message = error instanceof Error ? error.message : String(error);
+    io.stderr(`pairrun error: ${hideCredentials(message)}\n`);
     return EXIT.error;
   }
+}
+
+/**
+ * A problem with how pairrun was asked to run (the runner's UsageError, or a
+ * pairrun.yml that doesn't parse): exit code 4, like a bad option.
+ */
+function isUsageError(error: unknown): error is Error {
+  return (
+    error instanceof Error && (error.name === 'UsageError' || error.name === 'ConfigFileError')
+  );
 }

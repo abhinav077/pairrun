@@ -37,6 +37,36 @@ describe('normalizeUrl', () => {
     );
   });
 
+  it('replaces build hashes in file names, so two builds of the same code match', () => {
+    const key = (path: string): string => normalizeUrl(`http://app.test${path}`, 'http://app.test');
+    // Two builds of the same code (Next.js with Turbopack), in two folders.
+    expect(key('/_next/static/chunks/1vcak2kmjbct0.js')).toBe('/_next/static/chunks/:hash.js');
+    expect(key('/_next/static/chunks/285k5pe9welk1.js')).toBe('/_next/static/chunks/:hash.js');
+    expect(key('/_next/static/chunks/00-djd4mh0jgh.js')).toBe('/_next/static/chunks/:hash.js');
+    // In the chunk folder even a name without a digit is a hash.
+    expect(key('/_next/static/chunks/abcdefghijklm.js')).toBe('/_next/static/chunks/:hash.js');
+    expect(key('/_next/static/idy1PIyO_OvebnhH4TjyX/_buildManifest.js')).toBe(
+      '/_next/static/:hash/_buildManifest.js',
+    );
+    // Other bundlers: a hash after a name.
+    expect(key('/assets/index-BX2s3k9q.js')).toBe('/assets/:hash.js');
+    expect(key('/static/css/main.2c79e2a6.css')).toBe('/static/css/main.:hash.css');
+    expect(key('/fonts/inter.a5b6c7d8e9.woff2')).toBe('/fonts/inter.:hash.woff2');
+  });
+
+  it('keeps readable names, even with numbers in them', () => {
+    const key = (path: string): string => normalizeUrl(`http://app.test${path}`, 'http://app.test');
+    expect(key('/images/products/wool-camp-blanket-original.png')).toBe(
+      '/images/products/wool-camp-blanket-original.png',
+    );
+    expect(key('/products/iphone-15-pro')).toBe('/products/iphone-15-pro');
+    expect(key('/images/hero.png')).toBe('/images/hero.png');
+    expect(key('/docs/chapter_12_appendix.html')).toBe('/docs/chapter_12_appendix.html');
+    expect(key('/api/v2/orders')).toBe('/api/v2/orders');
+    // Outside a chunk folder, a word-like name stays.
+    expect(key('/static/js/components.js')).toBe('/static/js/components.js');
+  });
+
   it('leaves unparsable URLs alone', () => {
     expect(normalizeUrl('not a url')).toBe('not a url');
   });

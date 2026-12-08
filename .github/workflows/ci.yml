@@ -123,3 +123,97 @@ jobs:
       - name: Stop
         if: always()
         run: docker compose down --volumes
+
+  # pairrun itself (M4): it checks out two commits, builds and starts both,
+  # and compares them. The same commit on both sides must not be called a
+  # regression, and a commit with the slow image planted must be. Once with
+  # plain commands, once with Docker Compose.
+  compare:
+    name: compare two commits (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: plain commands
+            config: examples/shop/pairrun.yml
+          - mode: Docker Compose
+            config: examples/shop/pairrun.compose.yml
+    env:
+      CONFIG: ${{ matrix.config }}
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history: pairrun looks for the merge base.
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Plant the slow image on a branch
+        run: |
+          here=$(git rev-parse HEAD)
+          git switch --create slow-image
+          sed -i "s/^const PLANTED_IN_CODE: readonly Regression\[\] = \[\];/const PLANTED_IN_CODE: readonly Regression[] = ['slow-image'];/" examples/shop/src/lib/planted.ts
+          if git diff --quiet; then echo "planted.ts didn't change"; exit 1; fi
+          git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant the slow image'
+          git switch --detach "$here"
+      # Each check reads the --json result, not only the exit code: exit 1 also
+      # means "the PR's app didn't build or start", and exit 2 also means
+      # "nothing could be compared".
+      - name: The same commit on both sides is no regression (A/A)
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr HEAD --config "$CONFIG" --pairs 6 --json > aa.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          jq '{outcome, appFailure, flowIssues, results: [.results[] | {flow, metric, verdict}]}' aa.json
+          # 0 is a pass; 2 (inconclusive) is fine with so few pairs; 1 would be a false alarm.
+          [ "$code" -eq 0 ] || [ "$code" -eq 2 ]
+          # Something was measured: both apps ran, no flow broke, and LCP was compared.
+          jq --exit-status '
+            .appFailure == null
+            and all(.flowIssues[]; .kind != "broken")
+            and any(.results[]; .kind == "timing" and .metric == "LCP")
+          ' aa.json
+      - name: The planted slow image is a regression
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr slow-image --config "$CONFIG" --pairs 8 --json > slow.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          jq '{outcome, appFailure, flowIssues, results: [.results[] | {flow, metric, verdict}]}' slow.json
+          [ "$code" -eq 1 ]
+          # The PR's app ran, and the regression found is the slow image: LCP on the browse flow.
+          jq --exit-status '
+            .appFailure == null
+            and any(.results[]; .kind == "timing" and .flow == "browse"
+              and .metric == "LCP" and .verdict == "regression")
+          ' slow.json
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          # Containers, volumes, networks and images (Compose mode builds
+          # pairrun-<id>-<side>-web), the apps' processes, and the checkouts.
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          docker volume ls --quiet --filter name=pairrun- | tee --append leftovers
+          docker network ls --filter name=pairrun- --format '{{.Name}}' | tee --append leftovers
+          docker image ls --filter 'reference=pairrun-*-base-*' --filter 'reference=pairrun-*-pr-*' \
+            --format '{{.Repository}}:{{.Tag}}' | tee --append leftovers
+          # A running Next.js server renames itself "next-server (v…)", so look
+          # for both names. [n] keeps pgrep from finding its own command line;
+          # exit 1 only means "none found".
+          { pgrep --list-full --full '[n]ext start|[n]ext-server' || [ $? -eq 1 ]; } |
+            tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

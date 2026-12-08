@@ -10,7 +10,11 @@ import { describe, expect, it } from 'vitest';
 
 import type { ComposeModel } from './compose.js';
 import {
+  needsImageCommand,
+  openQueryLog,
   QueryLog,
+  statementLogFromImage,
+  tooOldForStatementLog,
   withStatementLog,
   type LogFollower,
   type LogReader,
@@ -53,7 +57,10 @@ class FakeFollower implements LogFollower {
   /** The process ends, as when its container is removed. */
   end(event: 'close' | 'error' = 'close'): void {
     for (const entry of this.#listeners) {
-      if (entry.event === event) entry.listener(new Error('spawn docker ENOENT'));
+      if (entry.event !== event) continue;
+      // Like Node: only 'error' comes with an Error.
+      if (event === 'error') entry.listener(new Error('spawn docker ENOENT'));
+      else (entry.listener as () => void)();
     }
   }
 }
@@ -139,12 +146,51 @@ const model = (db: Readonly<Record<string, unknown>>): ComposeModel => ({
 });
 
 describe('withStatementLog', () => {
-  it('gives a service without a command `postgres` plus the flags', () => {
+  it("gives a service without a command its image's own command plus the flags, when that is postgres", () => {
     for (const db of [{}, { command: null }, { command: [] }]) {
-      const result = withStatementLog(model(db), 'db');
+      const result = withStatementLog(model(db), 'db', ['postgres']);
       expect(result.on).toBe(true);
       expect(result.model.services['db']?.['command']).toEqual(['postgres', ...POSTGRES_LOG_FLAGS]);
     }
+    // A Dockerfile's own flags stay (setting `command` replaces the image's whole CMD).
+    const cmd = ['postgres', '-c', 'shared_preload_libraries=pg_cron', '-c', 'wal_level=logical'];
+    const result = withStatementLog(model({}), 'db', cmd);
+    expect(result.on).toBe(true);
+    expect(result.model.services['db']?.['command']).toEqual([...cmd, ...POSTGRES_LOG_FLAGS]);
+  });
+
+  it("leaves a service without a command alone when its image runs something else, or isn't known", () => {
+    const cases: [readonly string[] | undefined, RegExp][] = [
+      // A start script, as in bitnami's image: bare `postgres` would skip its setup.
+      [
+        ['/opt/bitnami/scripts/postgresql/run.sh'],
+        /^the "db" service uses an image with its own start command \("\/opt\/bitnami\/scripts\/postgresql\/run\.sh"\)/,
+      ],
+      [[], /^the "db" service uses an image with its own start command \(no start command/],
+      // Not known: never guessed to be `postgres`.
+      [undefined, /^the "db" service has no command, and pairrun doesn't know what its image runs/],
+    ];
+    for (const [imageCommand, reason] of cases) {
+      for (const db of [{}, { command: null }, { command: [] }]) {
+        const input = model(db);
+        const result = withStatementLog(input, 'db', imageCommand);
+        expect(result.model).toBe(input);
+        expect(result.on).toBe(false);
+        if (result.on) continue;
+        expect(result.reason).toMatch(reason);
+        expect(result.reason).toContain('-c log_min_duration_statement=0');
+      }
+    }
+  });
+
+  it("goes by the service's own command, not the image's, when it has one", () => {
+    const result = withStatementLog(model({ command: ['-c', 'fsync=off'] }), 'db', ['run.sh']);
+    expect(result.on).toBe(true);
+    expect(result.model.services['db']?.['command']).toEqual([
+      '-c',
+      'fsync=off',
+      ...POSTGRES_LOG_FLAGS,
+    ]);
   });
 
   it("adds the flags after the service's own, when its command starts with postgres or a flag", () => {
@@ -165,7 +211,7 @@ describe('withStatementLog', () => {
 
   it('leaves the other services, and everything else about the database service, as they are', () => {
     const input = model({ environment: { POSTGRES_PASSWORD: 'pw' }, ports: [{ target: 5432 }] });
-    const result = withStatementLog(input, 'db');
+    const result = withStatementLog(input, 'db', ['postgres']);
     expect(result.model.name).toBe('shop');
     expect(result.model.services['web']).toBe(input.services['web']);
     expect(result.model.services['db']).toEqual({
@@ -212,7 +258,7 @@ describe('withStatementLog', () => {
     if (!result.on) expect(result.reason).toMatch(/^the "db" service has its own entrypoint/);
 
     // `entrypoint: null` is how the resolved model writes "not set".
-    expect(withStatementLog(model({ entrypoint: null }), 'db').on).toBe(true);
+    expect(withStatementLog(model({ entrypoint: null }), 'db', ['postgres']).on).toBe(true);
   });
 
   it('is off for a service the model does not have', () => {
@@ -220,6 +266,131 @@ describe('withStatementLog', () => {
     const result = withStatementLog(input, 'database');
     expect(result.model).toBe(input);
     expect(result).toMatchObject({ on: false });
+  });
+});
+
+describe('needsImageCommand', () => {
+  it('is true only for a service with no command and no entrypoint of its own', () => {
+    expect(needsImageCommand(model({}), 'db')).toBe(true);
+    expect(needsImageCommand(model({ command: null, entrypoint: null }), 'db')).toBe(true);
+    expect(needsImageCommand(model({ command: [] }), 'db')).toBe(true);
+    expect(needsImageCommand(model({ command: ['postgres'] }), 'db')).toBe(false);
+    expect(needsImageCommand(model({ command: ['/start-db.sh'] }), 'db')).toBe(false);
+    expect(needsImageCommand(model({ entrypoint: ['/init.sh'] }), 'db')).toBe(false);
+    expect(needsImageCommand(model({}), 'database')).toBe(false);
+  });
+});
+
+describe('statementLogFromImage', () => {
+  /** Fake images: `here` maps the images on this machine to their CMD; `remote` can be pulled. */
+  function images(
+    here: Record<string, readonly string[]>,
+    remote: Record<string, readonly string[]> = {},
+  ): {
+    calls: string[];
+    source: Parameters<typeof statementLogFromImage>[2];
+  } {
+    const calls: string[] = [];
+    return {
+      calls,
+      source: {
+        command: (image) => {
+          calls.push(`inspect ${image}`);
+          return Promise.resolve(here[image]);
+        },
+        pull: (service) => {
+          calls.push(`pull ${service}`);
+          const image = Object.keys(remote)[0];
+          if (image === undefined) return Promise.reject(new Error('pull access denied'));
+          here[image] = remote[image] ?? [];
+          return Promise.resolve();
+        },
+      },
+    };
+  }
+
+  it('adds the flags to the official image without downloading anything when it is here', async () => {
+    const { calls, source } = images({ 'postgres:17': ['postgres'] });
+    const result = await statementLogFromImage(model({}), 'db', source);
+    expect(result.on).toBe(true);
+    expect(result.model.services['db']?.['command']).toEqual(['postgres', ...POSTGRES_LOG_FLAGS]);
+    expect(calls).toEqual(['inspect postgres:17']);
+  });
+
+  it("downloads the image first when it isn't on this machine, as `up` would", async () => {
+    const { calls, source } = images({}, { 'postgres:17': ['postgres'] });
+    const result = await statementLogFromImage(model({}), 'db', source);
+    expect(result.on).toBe(true);
+    expect(calls).toEqual(['inspect postgres:17', 'pull db', 'inspect postgres:17']);
+  });
+
+  it("leaves an image with a start script alone: its command isn't replaced", async () => {
+    const { source } = images({ 'postgres:17': ['/opt/bitnami/scripts/postgresql/run.sh'] });
+    const input = model({});
+    const result = await statementLogFromImage(input, 'db', source);
+    expect(result.model).toBe(input);
+    expect(result).toMatchObject({ on: false });
+    if (!result.on) expect(result.reason).toMatch(/uses an image with its own start command/);
+  });
+
+  it("leaves the service alone, with the reason, when the image can't be looked at", async () => {
+    const cases: [Readonly<Record<string, unknown>>, RegExp, string[]][] = [
+      // The download fails: `up` will report that itself.
+      [{}, /\(pull access denied\)/, ['inspect postgres:17', 'pull db', 'inspect postgres:17']],
+      // A service that builds its image is never pulled.
+      [{ build: { context: '.' } }, /its image hasn't been built/, ['inspect postgres:17']],
+      [{ pull_policy: 'never' }, /its pull_policy is "never"/, ['inspect postgres:17']],
+    ];
+    for (const [db, reason, expected] of cases) {
+      const { calls, source } = images({});
+      const input = model(db);
+      const result = await statementLogFromImage(input, 'db', source);
+      expect(result.model).toBe(input);
+      expect(result.on).toBe(false);
+      if (result.on) continue;
+      expect(result.reason).toMatch(
+        /^pairrun couldn't find out what the "db" service's image runs when it starts/,
+      );
+      expect(result.reason).toMatch(reason);
+      expect(result.reason).toContain('give the service "command: postgres"');
+      expect(calls.slice(0, expected.length)).toEqual(expected.slice(0, calls.length));
+    }
+  });
+
+  it('never rejects, even when docker itself throws', async () => {
+    const result = await statementLogFromImage(model({}), 'db', {
+      command: () => Promise.reject(new Error('docker is not running')),
+      pull: () => Promise.resolve(),
+    });
+    expect(result).toMatchObject({ on: false });
+    if (!result.on) expect(result.reason).toMatch(/docker is not running/);
+  });
+});
+
+describe('tooOldForStatementLog', () => {
+  it('says that pairrun needs Postgres 15 when the server refused the logging settings', () => {
+    const tail = [
+      'db-1  | PostgreSQL Database directory appears to contain a database; Skipping initialization',
+      'db-1  | 2026-12-08 10:00:00.000 UTC [1] FATAL:  unrecognized configuration parameter "compute_query_id"',
+    ];
+    expect(tooOldForStatementLog('db', tail)).toBe(
+      'pairrun needs Postgres 15 or newer; the "db" service runs an older one, which doesn\'t know the logging settings pairrun adds. Use a newer image for the database service, such as postgres:17.',
+    );
+    expect(
+      tooOldForStatementLog('db', [
+        'FATAL:  unrecognized configuration parameter "log_parameter_max_length"',
+      ]),
+    ).toMatch(/needs Postgres 15 or newer/);
+  });
+
+  it('is undefined for any other failure', () => {
+    expect(tooOldForStatementLog('db', [])).toBeUndefined();
+    expect(
+      tooOldForStatementLog('db', [
+        'db-1  | FATAL:  unrecognized configuration parameter "my_extension.setting"',
+        'db-1  | FATAL:  password authentication failed for user "shop"',
+      ]),
+    ).toBeUndefined();
   });
 });
 
@@ -440,11 +611,17 @@ describe('QueryLog', () => {
     log.stop();
   });
 
-  it('starts the follower again when it has ended before the next run', async () => {
+  it('starts the follower again between runs when it has ended, never inside a run', async () => {
     const { log, followers, follower, sent, parsed } = setup();
     const [first] = followers;
     first?.end();
+    // beginRun() is inside the measured part of a run: it starts no process, and the run has
+    // no query data.
+    expect(await log.beginRun().finish([])).toBeUndefined();
     expect(followers.length).toBe(1);
+    // ensureFollowing() is what the side calls before each run.
+    log.ensureFollowing();
+    expect(followers.length).toBe(2);
     const recorder = log.beginRun();
     expect(followers.length).toBe(2);
     // Whatever the old process still prints isn't kept.
@@ -457,13 +634,142 @@ describe('QueryLog', () => {
     expect(parsed).toEqual([`from the new follower\n${sent.at(-1) ?? ''}\n`]);
 
     // A follower that is still running is kept.
-    log.beginRun();
+    log.ensureFollowing();
     expect(followers.length).toBe(2);
     // One that couldn't be started at all ('error') is replaced too.
     follower().end('error');
-    log.beginRun();
+    log.ensureFollowing();
     expect(followers.length).toBe(3);
+    expect(log.gaveUp).toBeUndefined();
     log.stop();
+  });
+
+  it('gives up after two followers in a row that delivered nothing, and says what docker said', async () => {
+    const { log, followers, follower } = setup();
+    for (let round = 0; round < 2; round += 1) {
+      follower().stderr.write(
+        'Error response from daemon: configured logging driver does not support reading\n',
+      );
+      follower().end();
+      // 'error' and 'close' for the same process count once.
+      follower().end('error');
+      expect(log.gaveUp).toBeUndefined();
+      log.ensureFollowing();
+    }
+    // Two were started (the first one, and one more try); no third.
+    expect(followers.length).toBe(2);
+    expect(log.gaveUp).toBe(
+      '"docker logs" on the database\'s container ended 2 times in a row without delivering the log (docker said: Error response from daemon: configured logging driver does not support reading)',
+    );
+    for (let run = 0; run < 3; run += 1) {
+      log.ensureFollowing();
+      expect(await log.beginRun().finish([])).toBeUndefined();
+    }
+    expect(followers.length).toBe(2);
+    log.stop();
+  });
+
+  it('forgets earlier failures once a marker has been read through a follower', async () => {
+    const { log, followers, follower, sent } = setup();
+    follower().end();
+    log.ensureFollowing();
+    // The second follower works: a run's closing marker comes through it.
+    const finished = log.beginRun().finish([]);
+    await tick();
+    follower().stderr.write(`${sent.at(-1) ?? ''}\n`);
+    expect(await finished).toBe(QUERIES);
+    // So when it ends later, the count starts again: two more tries.
+    follower().end();
+    log.ensureFollowing();
+    follower().end();
+    log.ensureFollowing();
+    expect(followers.length).toBe(4);
+    expect(log.gaveUp).toBeUndefined();
+    follower().end();
+    log.ensureFollowing();
+    expect(followers.length).toBe(4);
+    expect(log.gaveUp).toMatch(/ended 2 times in a row/);
+    log.stop();
+  });
+
+  it('never quotes a Postgres log line as what docker said', () => {
+    const { log, follower } = setup();
+    follower().stderr.write(
+      "1765224000.010 [77] 0 shop LOG:  duration: 0.050 ms  statement: SELECT 'Error: alice@example.com'\n",
+    );
+    follower().end();
+    expect(log.dockerSaid).toBeUndefined();
+    log.stop();
+  });
+
+  it('check() is true once a marker shows up in the log, even if the first ones were missed', async () => {
+    // docker attaches late: the first two markers are logged before it reads anything.
+    const followers: FakeFollower[] = [];
+    const sent: string[] = [];
+    const log = new QueryLog({
+      container: 'c0ffee',
+      env: {},
+      mark: (sql) => {
+        sent.push(sql);
+        if (sent.length > 2) followers.at(-1)?.stderr.write(`LOG:  statement: ${sql}\n`);
+        return Promise.resolve();
+      },
+      spawn: () => {
+        const follower = new FakeFollower();
+        followers.push(follower);
+        return follower;
+      },
+      checkWaitMs: 5,
+    });
+    expect(await log.check()).toBe(true);
+    // It stopped at the first marker that came through.
+    expect(sent.length).toBe(3);
+    expect(sent.every((sql) => sql.startsWith("SELECT 'pairrun:mark:"))).toBe(true);
+    log.stop();
+  });
+
+  it('check() is false when the follower ends, the log stays silent, or a marker fails', async () => {
+    // `docker logs` can't read the log (logging driver "none"): it ends at once.
+    const ended = setup();
+    ended
+      .follower()
+      .stderr.write(
+        'Error response from daemon: configured logging driver does not support reading\n',
+      );
+    ended.follower().end();
+    expect(await ended.log.check()).toBe(false);
+    expect(ended.sent).toEqual([]);
+    expect(ended.log.dockerSaid).toBe(
+      'Error response from daemon: configured logging driver does not support reading',
+    );
+    // check() itself starts no follower.
+    expect(ended.followers.length).toBe(1);
+    ended.log.stop();
+
+    // The follower runs, but no marker ever shows up: 20 tries, then no.
+    const followers: FakeFollower[] = [];
+    let tries = 0;
+    const silent = new QueryLog({
+      container: 'c0ffee',
+      env: {},
+      mark: () => {
+        tries += 1;
+        return Promise.resolve();
+      },
+      spawn: () => {
+        const follower = new FakeFollower();
+        followers.push(follower);
+        return follower;
+      },
+      checkWaitMs: 1,
+    });
+    expect(await silent.check()).toBe(false);
+    expect(tries).toBe(20);
+    silent.stop();
+
+    const refused = setup({ mark: () => Promise.reject(new Error('connection lost')) });
+    expect(await refused.log.check()).toBe(false);
+    refused.log.stop();
   });
 
   it('stops waiting for the closing marker when the follower ends', async () => {
@@ -502,6 +808,10 @@ describe('QueryLog', () => {
       closingMarkerTimeoutMs: 60_000,
     });
     expect(await log.beginRun().finish([])).toBeUndefined();
+    // Not being able to start docker counts as a failed follower, and its error is kept.
+    log.ensureFollowing();
+    log.ensureFollowing();
+    expect(log.gaveUp).toMatch(/ended 2 times in a row.*\(docker said: spawn docker ENOENT\)/);
     log.stop();
   });
 
@@ -538,5 +848,120 @@ describe('QueryLog', () => {
     const step = queries?.steps.find((entry) => entry.step === 'open shop');
     expect(step?.queries.map((query) => query.count)).toEqual([2]);
     log.stop();
+  });
+});
+
+describe('openQueryLog', () => {
+  /** openQueryLog() on fakes: a database that answers SHOW, a container, and a fake follower. */
+  function open(
+    options: {
+      readonly show?: () => Promise<string | undefined>;
+      readonly containers?: () => Promise<readonly string[]>;
+      /** What the follower does with each marker. Default: logs it, as a working one does. */
+      readonly onMark?: (follower: FakeFollower, sql: string) => void;
+    } = {},
+  ): { result: ReturnType<typeof openQueryLog>; followers: FakeFollower[]; asked: string[] } {
+    const followers: FakeFollower[] = [];
+    const asked: string[] = [];
+    const result = openQueryLog({
+      service: 'db',
+      show: (name) => {
+        asked.push(name);
+        return options.show?.() ?? Promise.resolve('0');
+      },
+      containers: options.containers ?? (() => Promise.resolve(['c0ffee'])),
+      queryLog: {
+        env: {},
+        mark: (sql) => {
+          const follower = followers.at(-1);
+          if (follower === undefined) return Promise.resolve();
+          if (options.onMark === undefined) follower.stderr.write(`LOG:  statement: ${sql}\n`);
+          else options.onMark(follower, sql);
+          return Promise.resolve();
+        },
+        spawn: () => {
+          const follower = new FakeFollower();
+          followers.push(follower);
+          return follower;
+        },
+        checkWaitMs: 1,
+      },
+    });
+    return { result, followers, asked };
+  }
+
+  it('is on when the statement log is on and a marker can be read back from the log', async () => {
+    const { result, followers, asked } = open();
+    const opened = await result;
+    expect(opened.on).toBe(true);
+    expect(asked).toEqual(['log_min_duration_statement']);
+    expect(followers.length).toBe(1);
+    if (opened.on) opened.queryLog.stop();
+  });
+
+  it("is off, with the setting's value, when Postgres didn't get the flags", async () => {
+    // '0' as text is the only "on": -1 is Postgres's default (off), 250 logs slow queries only.
+    for (const [logged, shown] of [
+      ['-1', '-1'],
+      ['250ms', '250ms'],
+      [undefined, 'not set'],
+    ] as const) {
+      const { result, followers } = open({ show: () => Promise.resolve(logged) });
+      expect(await result).toEqual({
+        on: false,
+        reason: `the "db" database didn't start with its statement log on (log_min_duration_statement is ${shown}, not 0), so its image doesn't seem to pass the command's flags on to Postgres`,
+      });
+      // Nothing was started.
+      expect(followers).toEqual([]);
+    }
+  });
+
+  it('is off, with the reason, when the service has no running container', async () => {
+    const { result, followers } = open({ containers: () => Promise.resolve([]) });
+    expect(await result).toEqual({
+      on: false,
+      reason: 'the "db" service has no running container to read the log from',
+    });
+    expect(followers).toEqual([]);
+  });
+
+  it("is off, with docker's own message, when the log can't be followed", async () => {
+    const { result, followers } = open({
+      // As with `logging: { driver: none }`: docker says why and ends.
+      onMark: (follower) => {
+        follower.stderr.write(
+          'Error response from daemon: configured logging driver does not support reading\n',
+        );
+        follower.end();
+      },
+    });
+    expect(await result).toEqual({
+      on: false,
+      reason:
+        'pairrun couldn\'t read the "db" database\'s log with "docker logs": Error response from daemon: configured logging driver does not support reading (is the service\'s logging driver "none", or another one docker can\'t read from?)',
+    });
+    // The follower isn't left running, and no second one was tried.
+    expect(followers.length).toBe(1);
+  });
+
+  it('is off when the follower runs but the markers never show up, and stops the follower', async () => {
+    const { result, followers } = open({ onMark: () => undefined });
+    const opened = await result;
+    expect(opened).toMatchObject({ on: false });
+    if (!opened.on) expect(opened.reason).toMatch(/^pairrun couldn't read the "db" database's log/);
+    expect(followers[0]?.kills).toBe(1);
+  });
+
+  it('never rejects: a failing SHOW or docker only switches the probe off', async () => {
+    const show = open({ show: () => Promise.reject(new Error('the connection is closed')) });
+    expect(await show.result).toEqual({
+      on: false,
+      reason: 'pairrun couldn\'t read the "db" database\'s log: the connection is closed',
+    });
+    const docker = open({ containers: () => Promise.reject(new Error('docker is not running')) });
+    expect(await docker.result).toEqual({
+      on: false,
+      reason: 'pairrun couldn\'t read the "db" database\'s log: docker is not running',
+    });
   });
 });

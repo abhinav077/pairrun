@@ -22,6 +22,8 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 import type { AppConfig } from '@pairrun/config';
+import { POSTGRES_LOG_FLAGS } from '@pairrun/probes';
+import pg from 'pg';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { AppSide, AppStageError } from './app-side.js';
@@ -104,6 +106,10 @@ async function rejection(promise: Promise<unknown>): Promise<unknown> {
     },
     (error: unknown) => error,
   );
+}
+
+function pause(ms: number): Promise<void> {
+  return new Promise((done) => setTimeout(done, ms));
 }
 
 async function imageExists(image: string): Promise<boolean> {
@@ -232,6 +238,27 @@ describe('AppSide.databaseProbe before anything starts', () => {
   );
 
   it.skipIf(!composeInstalled)(
+    "leaves a database service without a command as it is until its image's start command is known",
+    { timeout: 60_000 },
+    async () => {
+      const { side, cleanup, workDir } = makeSide(
+        composeApp({ database: DATABASE }),
+        { 'docker-compose.yml': composeFile('') },
+        { env },
+      );
+      await side.prepare();
+      const written = JSON.parse(readFileSync(join(workDir, 'pr.compose.json'), 'utf8')) as {
+        services: Record<string, { command?: string[] | null }>;
+      };
+      // Not `postgres` plus the flags: that would replace whatever the image itself runs.
+      // The decision is made when the side starts, from the image (see the Docker test below).
+      expect(written.services['db']?.command ?? null).toBeNull();
+      expect(side.databaseProbe).toEqual({ on: false });
+      await cleanup.runAll();
+    },
+  );
+
+  it.skipIf(!composeInstalled)(
     'is off, with the reason, when pairrun.yml says queries: false',
     { timeout: 60_000 },
     async () => {
@@ -276,7 +303,7 @@ describe.skipIf(!dockerAvailable)('AppSide with Docker Compose', { timeout: 120_
   it.skipIf(!postgresImage)(
     'counts the queries of a run: the statement log is on, and markers file them under steps',
     async () => {
-      const { side, cleanup, log } = makeSide(
+      const { side, cleanup, log, workDir } = makeSide(
         commandsApp({
           start: 'node server.mjs',
           services: 'docker-compose.db.yml',
@@ -286,6 +313,7 @@ describe.skipIf(!dockerAvailable)('AppSide with Docker Compose', { timeout: 120_
           'server.mjs': `import { createServer } from 'node:http';
 createServer((request, response) => response.end('ok')).listen(Number(process.env.PORT));
 `,
+          // No command: the common case. pairrun reads the image's own (`postgres`) and adds to it.
           'docker-compose.db.yml': `services:
   db:
     image: ${POSTGRES_IMAGE}
@@ -298,17 +326,73 @@ createServer((request, response) => response.end('ok')).listen(Number(process.en
         // With plain commands, prepare() starts the database.
         await side.prepare();
         expect(side.databaseProbe).toEqual({ on: true });
+        const file = join(workDir, 'pr.compose.json');
+        const written = JSON.parse(readFileSync(file, 'utf8')) as {
+          services: Record<string, { command?: string[] }>;
+        };
+        expect(written.services['db']?.command).toEqual(['postgres', ...POSTGRES_LOG_FLAGS]);
         await side.start();
+
+        // An app's own connection, as the shop's would be: not pairrun's.
+        const project = new ComposeProject(projects.at(-1) ?? '', file, {
+          cwd: workDir,
+          env: process.env,
+        });
+        const app = new pg.Client({
+          host: '127.0.0.1',
+          port: await project.hostPort('db', 5432),
+          user: 'postgres',
+          password: 'pw',
+          database: 'postgres',
+          application_name: 'shop app',
+        });
+        await app.connect();
+        // Anything the app sent before the run (the driver's own start-up) isn't the run's.
+        await app.query('select 0');
+
         const recorder = side.target().queries?.();
         expect(recorder).toBeDefined();
         recorder?.mark('open shop');
+        // mark() doesn't wait for its marker to be logged, and this test's queries are on
+        // another connection: give each marker a moment, so the order in the log is certain.
+        await pause(50);
+        try {
+          // The two ways a driver sends a query: as text only (Postgres logs one `statement:`
+          // line), and with separate values (three lines: parse, bind, execute).
+          await app.query('select 1 as one');
+          await app.query('select $1::int as two', [2]);
+          // A transaction's own statements are bookkeeping, not queries of the app.
+          await app.query('begin');
+          await app.query('select $1::text as three', ['3']);
+          await app.query('commit');
+        } finally {
+          await app.end();
+        }
+        await pause(50);
         recorder?.mark('');
         const queries = await recorder?.finish([]);
-        // No app ran a query, but every marker was found in the log: the step is there.
         expect(queries?.perFlow).toBeUndefined();
-        expect(queries?.steps.filter((entry) => entry.step !== '')).toEqual([
-          { step: 'open shop', queries: [], ms: 0 },
+        // Each query once under its step, whichever way it was sent. Not counted: `select 0`
+        // (before the run), `begin` and `commit`, and pairrun's own markers.
+        const steps = queries?.steps ?? [];
+        expect(
+          steps
+            .filter((entry) => entry.step !== '')
+            .map((entry) => [entry.step, entry.queries.map((query) => [query.sql, query.count])]),
+        ).toEqual([
+          [
+            'open shop',
+            [
+              ['select ? as one', 1],
+              ['select ?::int as two', 1],
+              ['select ?::text as three', 1],
+            ],
+          ],
         ]);
+        // Nothing ran outside the step.
+        expect(
+          steps.filter((entry) => entry.step === '').flatMap((entry) => entry.queries),
+        ).toEqual([]);
       } finally {
         await cleanup.runAll();
       }

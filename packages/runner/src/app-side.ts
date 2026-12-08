@@ -26,6 +26,7 @@ import {
   ComposeError,
   ComposeProject,
   containerPid,
+  imageCommand,
   isolateModel,
   loadComposeModel,
   pauseContainers,
@@ -51,7 +52,14 @@ import {
   type AppProcess,
 } from './processes.js';
 import type { Side, SideTarget } from './run-loop.js';
-import { QueryLog, withStatementLog } from './query-log.js';
+import {
+  needsImageCommand,
+  openQueryLog,
+  statementLogFromImage,
+  tooOldForStatementLog,
+  withStatementLog,
+  type QueryLog,
+} from './query-log.js';
 import { onCpus } from './study.js';
 
 /** Where a side failed: building, starting, seeding, logging in (auth.setup), or during the runs. */
@@ -138,8 +146,13 @@ export class AppSide {
   #warnings: readonly string[] = [];
   /** The app container's cgroup folder (Compose), for its CPU time (D1.7). */
   #appCgroup: string | undefined;
-  /** Whether prepare() added Postgres's logging flags to the database service's command (D3). */
+  /** Whether Postgres's logging flags were added to the database service's command (D3). */
   #statementLog = false;
+  /**
+   * True while the decision about the flags waits for the image: a database service without
+   * a command gets them only once pairrun has seen what its image runs (#decideFromImage).
+   */
+  #imagePending = false;
   /** Reads the database's log during runs (D3). Only set when the probe is on. */
   #queryLog: QueryLog | undefined;
   /** Why the database probe is off, once that's known. */
@@ -365,6 +378,7 @@ export class AppSide {
       beforeRun: () => this.#beforeRun(),
       afterRun: () => this.#afterRun(),
       serverCpu: () => this.#serverCpu(),
+      // Called inside the measured part of a run: beginRun() starts no process.
       queries: () => this.#queryLog?.beginRun(),
     };
   }
@@ -373,12 +387,19 @@ export class AppSide {
    * Switches the database's statement log on in the Compose model (D3), unless pairrun.yml
    * says `queries: false` or the service's command isn't one pairrun can add flags to. Then
    * the model stays as it is, and the reason is kept for the run log.
+   *
+   * A service without a command is decided later, in #decideFromImage(): what pairrun may do
+   * to it depends on what its image runs, and the image may not be on this machine yet.
    */
   #withQueryProbe(model: ComposeModel): ComposeModel {
     const database = this.#options.app.database;
     if (database === undefined) return model;
     if (!database.queries) {
       this.#probeOff = 'app.database.queries is false in pairrun.yml';
+      return model;
+    }
+    if (needsImageCommand(model, database.service)) {
+      this.#imagePending = true;
       return model;
     }
     const rewritten = withStatementLog(model, database.service);
@@ -388,38 +409,76 @@ export class AppSide {
   }
 
   /**
+   * Decides about a database service that has no command, just before the project starts:
+   * looks at what the service's image runs (statementLogFromImage() says how), and adds the
+   * logging flags only when that is Postgres. The Compose file is then written again with
+   * the new command. With Docker Compose mode the images have been built by now.
+   *
+   * Whatever goes wrong, the service stays as the Compose file has it and the probe is off
+   * with a reason: the database probe must never keep a side from starting.
+   */
+  async #decideFromImage(project: ComposeProject): Promise<void> {
+    const database = this.#options.app.database;
+    if (!this.#imagePending || database === undefined) return;
+    this.#imagePending = false;
+    try {
+      const rewritten = await statementLogFromImage(this.#modelOrThrow(), database.service, {
+        command: (image) => imageCommand(image, this.#options.env),
+        pull: (service) => project.pull([service]),
+      });
+      if (!rewritten.on) {
+        this.#probeOff = rewritten.reason;
+        return;
+      }
+      await project.write(rewritten.model);
+      this.#model = rewritten.model;
+      this.#statementLog = true;
+    } catch (error) {
+      this.#probeOff = `pairrun couldn't add its logging flags to the "${database.service}" service: ${describe(error)}`;
+      // If the new file was half written, put the unchanged one back; `up` reports the rest.
+      await project.write(this.#modelOrThrow()).catch(() => undefined);
+    }
+  }
+
+  /**
    * Starts reading the database's log (D3), once pairrun is connected to it. The database
-   * probe is an extra: whatever goes wrong here switches it off with a reason, and the
-   * comparison goes on without query counts.
+   * probe is an extra: whatever goes wrong here switches it off with a reason (openQueryLog()
+   * lists what is checked), and the comparison goes on without query counts.
    */
   async #startQueryLog(project: ComposeProject, service: string): Promise<void> {
     const database = this.#database;
     if (!this.#statementLog || database === undefined) return;
-    try {
-      // The flags were added to the command, but an image may not pass them on to Postgres.
-      const logged = await database.show('log_min_duration_statement');
-      if (logged !== '0') {
-        this.#probeOff = `the "${service}" database didn't start with its statement log on (log_min_duration_statement is ${logged ?? 'not set'}, not 0), so its image doesn't seem to pass the command's flags on to Postgres`;
-        return;
-      }
-      const [container] = await project.containerIds([service]);
-      if (container === undefined) {
-        this.#probeOff = `the "${service}" service has no running container to read the log from`;
-        return;
-      }
-      const queryLog = new QueryLog({
-        container,
-        env: this.#options.env,
-        mark: (sql) => database.logMarker(sql),
-      });
-      this.#queryLog = queryLog;
-      this.#options.cleanup.add(`stop reading the ${this.side} database log`, () => {
-        queryLog.stop();
-        return Promise.resolve();
-      });
-    } catch (error) {
-      this.#probeOff = `pairrun couldn't read the "${service}" database's log: ${describe(error)}`;
+    const opened = await openQueryLog({
+      service,
+      show: (name) => database.show(name),
+      containers: () => project.containerIds([service]),
+      queryLog: { env: this.#options.env, mark: (sql) => database.logMarker(sql) },
+    });
+    if (!opened.on) {
+      this.#probeOff = opened.reason;
+      return;
     }
+    const { queryLog } = opened;
+    this.#queryLog = queryLog;
+    this.#options.cleanup.add(`stop reading the ${this.side} database log`, () => {
+      queryLog.stop();
+      return Promise.resolve();
+    });
+  }
+
+  /**
+   * Between runs: makes sure the database's log is still being followed (D3). `docker logs`
+   * is started again here if it has ended, so that never happens inside a measured run. If
+   * it keeps ending, the probe goes off for the rest of the comparison, with the reason.
+   */
+  #keepQueryLog(): void {
+    const queryLog = this.#queryLog;
+    if (queryLog === undefined) return;
+    queryLog.ensureFollowing();
+    if (queryLog.gaveUp === undefined) return;
+    this.#probeOff = `pairrun stopped reading the "${this.#options.app.database?.service ?? ''}" database's log during the runs: ${queryLog.gaveUp}`;
+    this.#queryLog = undefined;
+    queryLog.stop();
   }
 
   /**
@@ -450,6 +509,8 @@ export class AppSide {
     // Without pausing between runs (a noise study setting), the app is still frozen during the
     // reset (C5), so the reset is the same either way.
     if (!this.#pauses()) await this.#freezeApp();
+    // Before the reset, so a follower that had to be started again has that time to attach.
+    this.#keepQueryLog();
     await unpauseContainers(this.#serviceContainers);
     const resetMs = await this.#database?.reset();
     this.#process?.resume();
@@ -532,10 +593,14 @@ export class AppSide {
   async #startCompose(): Promise<void> {
     const project = this.#compose();
     const { app } = this.#options;
+    await this.#decideFromImage(project);
     try {
       await project.up({ timeoutSec: UP_TIMEOUT_SEC });
     } catch (error) {
-      throw this.#stageError('start', 'docker compose up failed', error);
+      throw (
+        this.#tooOldPostgres(error instanceof ComposeError ? error.tail : []) ??
+        this.#stageError('start', 'docker compose up failed', error)
+      );
     }
     try {
       const all = await project.containerIds();
@@ -558,14 +623,29 @@ export class AppSide {
       this.#databaseUrl = postgresUrl(access);
       this.#database = await DatabaseSnapshots.connect(access, this.#signal());
     } catch (error) {
-      throw this.#stageError(
-        'start',
-        `pairrun couldn't use the "${database.service}" database`,
-        error,
-        await this.#serviceLogs(),
+      const tail = await this.#serviceLogs();
+      throw (
+        this.#tooOldPostgres(tail) ??
+        this.#stageError(
+          'start',
+          `pairrun couldn't use the "${database.service}" database`,
+          error,
+          tail,
+        )
       );
     }
     await this.#startQueryLog(project, database.service);
+  }
+
+  /**
+   * The start failure to report when the database didn't come up because it's too old for the
+   * logging flags pairrun added (D3), or undefined when the log lines in `tail` don't show that.
+   */
+  #tooOldPostgres(tail: readonly string[]): AppStageError | undefined {
+    const service = this.#options.app.database?.service;
+    if (!this.#statementLog || service === undefined) return undefined;
+    const message = tooOldForStatementLog(service, tail);
+    return message === undefined ? undefined : new AppStageError(this.side, 'start', message, tail);
   }
 
   /** The Compose project's last log lines (all services), or none if Docker can't give them. */

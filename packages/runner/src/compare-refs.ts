@@ -312,14 +312,8 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const started = await bothSides(sides, (side) => side.start());
     if (started !== undefined) return failed('start', started);
     log(`pairrun: base at ${sides.base.url}, PR at ${sides.pr.url}`);
-    for (const side of ['base', 'pr'] as const) {
-      const probe = sides[side].databaseProbe;
-      if (probe === undefined || probe.on) continue;
-      log(
-        `pairrun: note: database queries are not counted on ${side}: ${probe.reason ?? "the database's log isn't being read"}`,
-      );
-    }
-    const databaseProbe = comparisonProbe(sides.base.databaseProbe, sides.pr.databaseProbe);
+    const probesAtStart = { base: sides.base.databaseProbe, pr: sides.pr.databaseProbe };
+    for (const note of probeNotes(probesAtStart)) log(note);
     checkAborted();
 
     if (config.app.seed !== undefined) log('pairrun: seeding both databases…');
@@ -412,6 +406,11 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       throw error;
     }
     checkAborted();
+    // Read again after the runs: a side stops counting queries part-way when its database's
+    // log can no longer be read. That is said here too, so it isn't a silent gap in the report.
+    const probes = { base: sides.base.databaseProbe, pr: sides.pr.databaseProbe };
+    for (const note of probeNotes(probes, probesAtStart)) log(note);
+    const databaseProbe = comparisonProbe(probes.base, probes.pr);
     return {
       ...setup,
       buildMs,
@@ -433,6 +432,28 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       strays?.remove();
     }
   }
+}
+
+/**
+ * The run-log lines about the database probe (D3): one for each side whose queries aren't
+ * counted, with the reason. Without a line, a report with no database rows would have no
+ * explanation anywhere. `before` is what an earlier call was given: a side that was already
+ * off then isn't reported a second time.
+ */
+export function probeNotes(
+  probes: Readonly<Record<Side, DatabaseProbe | undefined>>,
+  before?: Readonly<Record<Side, DatabaseProbe | undefined>>,
+): string[] {
+  const notes: string[] = [];
+  for (const side of ['base', 'pr'] as const) {
+    const probe = probes[side];
+    if (probe === undefined || probe.on) continue;
+    if (before?.[side]?.on === false) continue;
+    notes.push(
+      `pairrun: note: database queries are not counted on ${side}: ${probe.reason ?? "the database's log isn't being read"}`,
+    );
+  }
+  return notes;
 }
 
 /**

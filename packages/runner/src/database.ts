@@ -203,6 +203,11 @@ export class DatabaseSnapshots {
   readonly #closing = new AbortController();
   #connection: Connection;
   /**
+   * The reconnect that is under way, if any. Steps that find the connection broken while it
+   * runs wait for this one instead of opening a connection of their own (see #step).
+   */
+  #reconnecting: Promise<void> | undefined;
+  /**
    * What reset() runs after the drop: the CREATE DATABASE that copies the template back, then
    * the statements that put back the database's own properties. Made by snapshot(), so it's
    * undefined until there's a template to copy.
@@ -482,7 +487,18 @@ export class DatabaseSnapshots {
       return await run(connection.client);
     } catch (error) {
       if (this.#closing.signal.aborted || !connectionLost(connection, error)) throw error;
-      await this.#reconnect();
+      // Two steps can fail on the same broken connection: markers aren't awaited (logMarker),
+      // so one can still be reconnecting when the next reset starts. Only one of them may
+      // open the new connection. If each opened its own, the first would be overwritten
+      // without being ended, and its open socket would keep pairrun from exiting.
+      // - `connection === this.#connection`: nobody has replaced the broken connection yet.
+      // - `??=`: start a reconnect only if none is under way; otherwise share that one.
+      if (connection === this.#connection) {
+        this.#reconnecting ??= this.#reconnect().finally(() => {
+          this.#reconnecting = undefined;
+        });
+      }
+      await this.#reconnecting;
       return await run(this.#connection.client);
     }
   }

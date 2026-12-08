@@ -120,6 +120,8 @@ interface FakeRequestOptions {
   bytes?: number;
   failure?: string;
   requestHeaders?: Record<string, string>;
+  /** `document`, `fetch`, `script`… */
+  type?: string;
 }
 
 /** Fires a whole request: started, answered, and finished or failed. */
@@ -132,6 +134,7 @@ function request(
     method: () => options.method ?? 'GET',
     url: () => url,
     postData: () => options.body ?? null,
+    ...(options.type === undefined ? {} : { resourceType: () => options.type ?? '' }),
     headers: () => options.requestHeaders ?? {},
     failure: () => (options.failure === undefined ? null : { errorText: options.failure }),
     sizes: () => Promise.resolve({ responseBodySize: options.bytes ?? 0 }),
@@ -190,6 +193,36 @@ describe('RunCollector', () => {
     expect(m).toEqual({ cls: 0, requests: 0, steps: [{ step: '', requests: [], errors: [] }] });
   });
 
+  it('notes the step in which the first page load started (F5)', async () => {
+    const c = new RunCollector(APP);
+    const r = (name: string, value: number, timeOrigin: number): void => {
+      c.record({ name, value, timeOrigin, url: `${APP}/` });
+    };
+    expect((await c.metrics()).loadStep).toBeUndefined();
+    c.network.startStep('open shop');
+    r('TTFB', 20, 1000);
+    c.network.endStep();
+    r('LCP', 250, 1000); // the load's later reports don't move it
+    c.network.startStep('open product');
+    r('TTFB', 30, 2000); // a second load: not the one LCP is from
+    r('LCP', 300, 1000);
+    c.network.endStep();
+    expect(await c.metrics()).toMatchObject({ lcp: 300, ttfb: 20, loadStep: 'open shop' });
+  });
+
+  it('notes the first load by its start time, not by which report came first', async () => {
+    const { context, bindings } = fakeContext();
+    const c = new RunCollector(APP);
+    await c.attach(context);
+    const report = bindings.get(REPORT_BINDING);
+    // A later page's report overtakes the first page's; the first page started outside any step.
+    c.network.startStep('second page');
+    report?.({}, { name: 'TTFB', value: 30, timeOrigin: 2000, url: `${APP}/b` });
+    c.network.endStep();
+    report?.({}, { name: 'TTFB', value: 20, timeOrigin: 1000, url: `${APP}/` });
+    expect(await c.metrics()).toMatchObject({ ttfb: 20, loadStep: '' });
+  });
+
   it('wires a context: binding, init script and request events', async () => {
     const { context, bindings, scripts, emit } = fakeContext();
     const c = new RunCollector(APP);
@@ -228,6 +261,49 @@ describe('NetworkRecorder', () => {
       ['open shop', ['GET /', 'GET /api/cart']],
       ['open product', ['GET /products/:id']],
     ]);
+  });
+
+  it('says which step is in progress', async () => {
+    const { network } = await recorder();
+    expect(network.currentStep).toBe('');
+    network.startStep('open shop');
+    expect(network.currentStep).toBe('open shop');
+    network.endStep();
+    expect(network.currentStep).toBe('');
+  });
+
+  it("lists when the app's own page and API requests ran, for the database probe (F1)", async () => {
+    const { network, emit } = await recorder();
+    const before = Date.now();
+    request(emit, `${APP}/products/12`, { type: 'document' });
+    request(emit, `${APP}/app.js`, { type: 'script' });
+    request(emit, `${APP}/api/cart`, { type: 'fetch' });
+    request(emit, `${APP}/api/orders/7`, { type: 'xhr', method: 'POST' });
+    request(emit, 'https://api.other.test/track', { type: 'fetch' });
+    request(emit, `${APP}/untyped`);
+    // Still running: no end yet.
+    emit('request', {
+      method: () => 'GET',
+      url: () => `${APP}/api/slow`,
+      resourceType: () => 'fetch',
+    });
+    const after = Date.now();
+
+    const windows = network.requestWindows();
+    expect(windows.map((w) => w.key)).toEqual([
+      'GET /products/:id',
+      'GET /api/cart',
+      'POST /api/orders/:id',
+      'GET /api/slow',
+    ]);
+    for (const w of windows.slice(0, 3)) {
+      expect(w.started).toBeGreaterThanOrEqual(before);
+      expect(w.ended).toBeGreaterThanOrEqual(w.started);
+      expect(w.ended).toBeLessThanOrEqual(after);
+    }
+    expect(windows[3]).toEqual({ key: 'GET /api/slow', started: windows[3]?.started });
+    // Nothing else about the run changed.
+    expect((await network.result()).requests).toBe(7);
   });
 
   it('leaves out the outside-steps entry when nothing happened there', async () => {

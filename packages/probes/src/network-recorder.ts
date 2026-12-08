@@ -25,6 +25,7 @@ import { createHash } from 'node:crypto';
 import { scrubHeaders, scrubUrl, type HarEntry } from './har.js';
 import { normalizeMessage } from './normalize-message.js';
 import { requestKey } from './normalize-url.js';
+import type { RequestWindow } from './queries.js';
 
 export interface RecordableRequest {
   method(): string;
@@ -146,6 +147,8 @@ const TEXT_TYPE =
 const UNCOMPRESSED_OVER_BYTES = 1024;
 /** How long `result()` waits for the browser to report the last sizes. */
 const SIZES_TIMEOUT_MS = 2_000;
+/** The requests that reach the app's own code, and so can run database queries (spec F1). */
+const APP_CODE_TYPES = ['document', 'fetch', 'xhr'];
 
 interface RequestRecord {
   readonly step: string;
@@ -154,6 +157,8 @@ interface RequestRecord {
   readonly variant: string;
   readonly method: string;
   readonly api: boolean;
+  /** `document`, `fetch`, `script`…; `''` when the browser didn't say. */
+  readonly resourceType: string;
   readonly host?: string;
   status?: number;
   statusText?: string;
@@ -257,6 +262,11 @@ export class NetworkRecorder {
     this.#step = '';
   }
 
+  /** The step in progress; `''` outside steps. */
+  get currentStep(): string {
+    return this.#step;
+  }
+
   /** When a request last started, was answered or ended, as `performance.now()`; 0 if none has. */
   get lastActivity(): number {
     return this.#lastActivity;
@@ -310,6 +320,22 @@ export class NetworkRecorder {
     return { requests: this.#records.size, steps };
   }
 
+  /**
+   * When each request to the app's own pages and API started and ended, in start order: the
+   * database probe uses it to say which request a query ran during (spec F1). Files the page
+   * loads (scripts, images…) are left out: serving them runs no queries.
+   */
+  requestWindows(): RequestWindow[] {
+    return [...this.#records.values()]
+      .filter((record) => record.host === undefined && APP_CODE_TYPES.includes(record.resourceType))
+      .sort((a, b) => a.started - b.started)
+      .map((record) => ({
+        key: record.key,
+        started: record.started,
+        ...(record.ended === undefined ? {} : { ended: record.ended }),
+      }));
+  }
+
   /** The run's requests for a saved network file, scrubbed (I6). Empty unless `har` was set. */
   harEntries(): HarEntry[] {
     if (!this.#har) return [];
@@ -335,12 +361,14 @@ export class NetworkRecorder {
     if (url === null || (url.protocol !== 'http:' && url.protocol !== 'https:')) return;
     const method = request.method().toUpperCase();
     const body = request.postData?.() ?? '';
+    const resourceType = request.resourceType?.() ?? '';
     this.#records.set(request, {
       step: this.#step,
       key: requestKey(method, url.href, this.#appOrigin),
       variant: createHash('sha1').update(`${url.pathname}${url.search}\n${body}`).digest('hex'),
       method,
-      api: ['fetch', 'xhr'].includes(request.resourceType?.() ?? ''),
+      api: ['fetch', 'xhr'].includes(resourceType),
+      resourceType,
       ...(url.origin === this.#appOrigin ? {} : { host: url.host }),
       ...(this.#har ? { url: url.href, requestHeaders: request.headers?.() ?? {} } : {}),
       started: Date.now(),

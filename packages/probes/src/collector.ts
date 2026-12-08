@@ -13,6 +13,7 @@ import {
   type RecordableRequest,
   type StepNetwork,
 } from './network-recorder.js';
+import type { RunQueries } from './queries.js';
 import { pageScript, REPORT_BINDING, type PageMetricReport } from './page-script.js';
 
 export type CollectableRequest = RecordableRequest;
@@ -40,10 +41,19 @@ export interface RunMetrics {
    * results saved before M6.
    */
   readonly steps?: readonly StepNetwork[];
+  /**
+   * The step in which the flow's first page load started: the load LCP, FCP and TTFB are
+   * from (spec F5). `''` when it started outside any step.
+   */
+  readonly loadStep?: string;
+  /** The database queries of each step (D3): set by the runner, when the app has a database. */
+  readonly queries?: RunQueries;
 }
 
 export class RunCollector {
   readonly #reports: PageMetricReport[] = [];
+  /** Per page load (its `timeOrigin`): the step in progress when its first report arrived. */
+  readonly #loadSteps = new Map<number, string>();
   /** The run's requests and errors; the runner tells it where each step starts and ends. */
   readonly network: NetworkRecorder;
 
@@ -55,7 +65,7 @@ export class RunCollector {
   /** Call on a fresh context, before any page opens. */
   async attach(context: CollectableContext): Promise<void> {
     await context.exposeBinding(REPORT_BINDING, (_source, arg) => {
-      if (isReport(arg)) this.#reports.push(arg);
+      if (isReport(arg)) this.record(arg);
     });
     await context.addInitScript({ content: await pageScript() });
     await this.network.attach(context);
@@ -63,6 +73,11 @@ export class RunCollector {
 
   /** Record a metric report directly (used by tests). */
   record(report: PageMetricReport): void {
+    // A load's first report (TTFB or FCP) arrives while the step that started it is still
+    // running: the step's settle wait outlasts it.
+    if (!this.#loadSteps.has(report.timeOrigin)) {
+      this.#loadSteps.set(report.timeOrigin, this.network.currentStep);
+    }
     this.#reports.push(report);
   }
 
@@ -77,6 +92,7 @@ export class RunCollector {
     const lcp = latest('LCP', firstLoad);
     const fcp = latest('FCP', firstLoad);
     const ttfb = latest('TTFB', firstLoad);
+    const loadStep = this.#loadSteps.get(firstLoad);
     return {
       ...(lcp === undefined ? {} : { lcp }),
       cls,
@@ -84,6 +100,7 @@ export class RunCollector {
       ...(ttfb === undefined ? {} : { ttfb }),
       requests: network.requests,
       steps: network.steps,
+      ...(loadStep === undefined ? {} : { loadStep }),
     };
   }
 }

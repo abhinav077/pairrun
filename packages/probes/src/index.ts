@@ -29,6 +29,17 @@ export {
   type SettleOptions,
   type StepNetwork,
 } from './network-recorder.js';
+export type { QueryCount, QueryMark, RequestWindow, RunQueries, StepQueries } from './queries.js';
 export { normalizeMessage } from './normalize-message.js';
+export { isSessionStatement, normalizeSql, sqlRoute } from './normalize-sql.js';
 export { normalizeUrl, requestKey } from './normalize-url.js';
+export {
+  LOG_LINE_PREFIX,
+  markerSql,
+  PAIRRUN_APPLICATION,
+  parsePostgresLog,
+  POSTGRES_LOG_FLAGS,
+  runQueries,
+  type LogStatement,
+} from './postgres-log.js';
 export { pageScript, REPORT_BINDING, type PageMetricReport } from './page-script.js';

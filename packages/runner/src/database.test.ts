@@ -14,6 +14,8 @@ import {
   DatabaseSnapshots,
   postgresSettings,
   postgresUrl,
+  setStatement,
+  splitList,
   templateName,
   type PostgresAccess,
   type SqlClient,
@@ -28,6 +30,12 @@ const ACCESS: PostgresAccess = {
 };
 
 // The statements pairrun sends for the `shop` database.
+const READ_PROPERTIES =
+  'SELECT pg_get_userbyid(datdba) AS owner, datconnlimit AS connection_limit, datacl IS NOT NULL AS own_privileges FROM pg_database WHERE datname = $1';
+const READ_GRANTS =
+  'SELECT CASE WHEN a.grantee = 0 THEN NULL ELSE pg_get_userbyid(a.grantee) END AS grantee, a.privilege_type, a.is_grantable FROM pg_database d, aclexplode(d.datacl) AS a WHERE d.datname = $1';
+const READ_SETTINGS =
+  'SELECT CASE WHEN s.setrole = 0 THEN NULL ELSE pg_get_userbyid(s.setrole) END AS role, s.setconfig AS config FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase WHERE d.datname = $1 ORDER BY s.setrole';
 const CLOSE_APP_CONNECTIONS =
   'SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()';
 const DROP_TEMPLATE = 'DROP DATABASE IF EXISTS "shop_pairrun_seed" WITH (FORCE)';
@@ -36,7 +44,15 @@ const LOCK_TEMPLATE = 'ALTER DATABASE "shop_pairrun_seed" ALLOW_CONNECTIONS fals
 const DROP_DATABASE = 'DROP DATABASE IF EXISTS "shop" WITH (FORCE)';
 const COPY_FROM_TEMPLATE = 'CREATE DATABASE "shop" TEMPLATE "shop_pairrun_seed" STRATEGY FILE_COPY';
 
-const SNAPSHOT = [CLOSE_APP_CONNECTIONS, DROP_TEMPLATE, COPY_TO_TEMPLATE, LOCK_TEMPLATE];
+// The fake server knows no owner (READ_PROPERTIES finds no row), so the copy names none.
+const SNAPSHOT = [
+  READ_PROPERTIES,
+  READ_SETTINGS,
+  CLOSE_APP_CONNECTIONS,
+  DROP_TEMPLATE,
+  COPY_TO_TEMPLATE,
+  LOCK_TEMPLATE,
+];
 const RESET = [DROP_DATABASE, COPY_FROM_TEMPLATE];
 
 /** An error like pg's: a message and a code (a SQLSTATE such as '55006', or a Node code). */
@@ -61,6 +77,8 @@ interface Script {
   readonly version?: string;
   /** Runs before each statement is answered; throwing makes the statement fail. */
   readonly onQuery?: (text: string, client: FakeClient) => void;
+  /** The rows a statement answers with. Default: none. */
+  readonly rows?: (text: string) => Record<string, unknown>[] | undefined;
   /** Runs at each connection attempt (the first is 1); throwing makes the attempt fail. */
   readonly onConnect?: (attempt: number) => void;
 }
@@ -131,7 +149,7 @@ class FakeClient implements SqlClient {
     }
     await (this.server.frozen ? this.#untilEnded() : Promise.resolve());
     this.server.script.onQuery?.(text, this);
-    if (text !== 'SHOW server_version_num') return { rows: [] };
+    if (text !== 'SHOW server_version_num') return { rows: this.server.script.rows?.(text) ?? [] };
     return { rows: [{ server_version_num: this.server.script.version ?? '170004' }] };
   }
 
@@ -265,12 +283,60 @@ describe('postgresUrl', () => {
     expect(client.port).toBe(55432);
   });
 
+  it('leaves the characters a URL path may hold unencoded in the database, so pg reads them back', () => {
+    // node-postgres decodes the database with decodeURI, which leaves %3A, %40 and the like as
+    // they are; written as they are, these come back right.
+    for (const database of ['a:b@c', 'a$&+,;=b', "x!'()*", 'a%20b', 'é 😀', 'a"b[c]']) {
+      const url = postgresUrl({ ...ACCESS, database });
+      expect(new pg.Client({ connectionString: url }).database).toBe(database);
+    }
+    expect(postgresUrl({ ...ACCESS, database: 'a:b@c' })).toBe(
+      'postgres://shop:secret@127.0.0.1:55432/a:b@c',
+    );
+  });
+
+  it('encodes /, ? and # in the database, which would end it otherwise', () => {
+    expect(postgresUrl({ ...ACCESS, database: 'a/b?c#d' })).toBe(
+      'postgres://shop:secret@127.0.0.1:55432/a%2Fb%3Fc%23d',
+    );
+  });
+
   it('leaves out the password when there is none', () => {
     expect(postgresUrl({ ...ACCESS, password: '' })).toBe('postgres://shop@127.0.0.1:55432/shop');
   });
 
   it('writes an IPv6 address in brackets', () => {
     expect(postgresUrl({ ...ACCESS, host: '::1' })).toBe('postgres://shop:secret@[::1]:55432/shop');
+  });
+});
+
+describe('setStatement', () => {
+  it('writes a setting back as one quoted value', () => {
+    expect(setStatement('ALTER DATABASE "shop"', 'timezone=Asia/Tokyo')).toBe(
+      `ALTER DATABASE "shop" SET "timezone" TO E'Asia/Tokyo'`,
+    );
+    // An = in the value stays in the value; ' and \ are doubled.
+    expect(setStatement('ALTER DATABASE "shop"', "app.note=it's a=b\\c")).toBe(
+      `ALTER DATABASE "shop" SET "app.note" TO E'it''s a=b\\\\c'`,
+    );
+  });
+
+  it('writes a list setting back as one value per item', () => {
+    expect(setStatement('ALTER DATABASE "shop"', 'search_path="$user", public')).toBe(
+      `ALTER DATABASE "shop" SET "search_path" TO E'$user', E'public'`,
+    );
+    expect(setStatement('ALTER DATABASE "shop"', 'search_path=""')).toBe(
+      `ALTER DATABASE "shop" SET "search_path" TO E''`,
+    );
+  });
+});
+
+describe('splitList', () => {
+  it('splits at commas, drops the spaces around items, and reads quoted items', () => {
+    expect(splitList('"$user", public')).toEqual(['$user', 'public']);
+    expect(splitList(' a ,b,  "c, d" ')).toEqual(['a', 'b', 'c, d']);
+    expect(splitList('"say ""hi"""')).toEqual(['say "hi"']);
+    expect(splitList('')).toEqual([]);
   });
 });
 
@@ -322,6 +388,23 @@ describe('DatabaseSnapshots.connect', () => {
     expect(server.statements).toEqual(['SHOW server_version_num']);
   });
 
+  it("connects to template1 when the app's database is postgres, which it couldn't drop otherwise", async () => {
+    const { server } = await connectFake({}, { ...ACCESS, database: 'postgres' });
+    expect(server.clients[0]?.config.database).toBe('template1');
+  });
+
+  it("refuses to reset Postgres's own templates, before connecting", async () => {
+    for (const database of ['template0', 'template1']) {
+      const server = new FakeServer();
+      await expect(
+        DatabaseSnapshots.connect({ ...ACCESS, database }, { createClient: server.createClient }),
+      ).rejects.toThrow(
+        `pairrun can't reset the "${database}" database between runs: it's one of the templates Postgres makes new databases from. Set POSTGRES_DB`,
+      );
+      expect(server.clients).toHaveLength(0);
+    }
+  });
+
   it('refuses Postgres older than 15 with a clear error, and closes its connection', async () => {
     const server = new FakeServer({ version: '140009' });
     await expect(
@@ -346,6 +429,26 @@ describe('DatabaseSnapshots.connect', () => {
     await DatabaseSnapshots.connect(ACCESS, { createClient: server.createClient });
     // A pg client can't connect twice, so every attempt has a new one; the failed ones are ended.
     expect(server.clients.map((client) => client.ended)).toEqual([true, true, false]);
+  });
+
+  it('stops trying at once when its signal is aborted (Ctrl-C)', async () => {
+    const server = new FakeServer({
+      onConnect: () => {
+        throw pgError('ECONNREFUSED', 'connect ECONNREFUSED 127.0.0.1:55432');
+      },
+    });
+    const controller = new AbortController();
+    setTimeout(() => {
+      controller.abort();
+    }, 100);
+    const started = performance.now();
+    await expect(
+      DatabaseSnapshots.connect(ACCESS, {
+        createClient: server.createClient,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow();
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it('gives up after timeoutMs, saying where it tried and why it failed', async () => {
@@ -408,12 +511,70 @@ describe('DatabaseSnapshots snapshot and reset', () => {
     expect(ms).toBeGreaterThanOrEqual(0);
   });
 
+  it("puts back the database's owner, connection limit, privileges and settings after every copy", async () => {
+    const { server, snapshots } = await connectFake({
+      rows: (text) => {
+        if (text === READ_PROPERTIES) {
+          return [{ owner: 'app', connection_limit: 20, own_privileges: true }];
+        }
+        if (text === READ_GRANTS) {
+          return [
+            { grantee: 'app', privilege_type: 'CONNECT', is_grantable: false },
+            { grantee: 'app', privilege_type: 'CREATE', is_grantable: true },
+            { grantee: null, privilege_type: 'TEMPORARY', is_grantable: false },
+          ];
+        }
+        if (text === READ_SETTINGS) {
+          return [
+            { role: null, config: ['timezone=Asia/Tokyo', 'search_path="$user", public'] },
+            { role: 'app', config: ['work_mem=8MB'] },
+          ];
+        }
+        return undefined;
+      },
+    });
+    await snapshots.snapshot();
+    const from = server.statements.length;
+    await snapshots.reset();
+    expect(server.since(from)).toEqual([
+      DROP_DATABASE,
+      'CREATE DATABASE "shop" OWNER "app" TEMPLATE "shop_pairrun_seed" STRATEGY FILE_COPY CONNECTION LIMIT 20',
+      'REVOKE ALL ON DATABASE "shop" FROM PUBLIC',
+      'REVOKE ALL ON DATABASE "shop" FROM "app"',
+      'GRANT CONNECT ON DATABASE "shop" TO "app"',
+      'GRANT CREATE ON DATABASE "shop" TO "app" WITH GRANT OPTION',
+      'GRANT TEMPORARY ON DATABASE "shop" TO PUBLIC',
+      `ALTER DATABASE "shop" SET "timezone" TO E'Asia/Tokyo'`,
+      `ALTER DATABASE "shop" SET "search_path" TO E'$user', E'public'`,
+      `ALTER ROLE "app" IN DATABASE "shop" SET "work_mem" TO E'8MB'`,
+    ]);
+  });
+
+  it('adds nothing to a reset when the privileges are the default and there are no settings', async () => {
+    const { server, snapshots } = await connectFake({
+      rows: (text) =>
+        text === READ_PROPERTIES
+          ? [{ owner: 'shop', connection_limit: -1, own_privileges: false }]
+          : undefined,
+    });
+    await snapshots.snapshot();
+    expect(server.statements).not.toContain(READ_GRANTS);
+    const from = server.statements.length;
+    await snapshots.reset();
+    expect(server.since(from)).toEqual([
+      DROP_DATABASE,
+      'CREATE DATABASE "shop" OWNER "shop" TEMPLATE "shop_pairrun_seed" STRATEGY FILE_COPY',
+    ]);
+  });
+
   it('quotes database names, doubling a " inside them', async () => {
     const { server, snapshots } = await connectFake({}, { ...ACCESS, database: 'my"db' });
     const from = server.statements.length;
     await snapshots.snapshot();
     await snapshots.reset();
     expect(server.since(from)).toEqual([
+      READ_PROPERTIES,
+      READ_SETTINGS,
       CLOSE_APP_CONNECTIONS,
       'DROP DATABASE IF EXISTS "my""db_pairrun_seed" WITH (FORCE)',
       'CREATE DATABASE "my""db_pairrun_seed" TEMPLATE "my""db" STRATEGY FILE_COPY',
@@ -444,6 +605,8 @@ describe('DatabaseSnapshots snapshot and reset', () => {
     const from = server.statements.length;
     await snapshots.snapshot();
     expect(server.since(from)).toEqual([
+      READ_PROPERTIES,
+      READ_SETTINGS,
       CLOSE_APP_CONNECTIONS,
       DROP_TEMPLATE,
       COPY_TO_TEMPLATE,
@@ -737,6 +900,64 @@ describe.skipIf(realServer === undefined)(
         await Promise.all(opened.map((client) => client.end().catch(() => undefined)));
       }
       expect(await findDatabase(templateName(database))).toBeUndefined();
+    });
+
+    it("keeps the database's owner, privileges, connection limit and settings through a reset", async () => {
+      // A database of its own, owned by a role of its own, as an app's init script might make.
+      const owned = `${database}_owned`;
+      const role = `${database}_role`;
+      const properties = async (): Promise<unknown[]> => {
+        const { rows: about } = await admin.query<Record<string, unknown>>(
+          'SELECT pg_get_userbyid(datdba) AS owner, datacl::text AS acl, datconnlimit FROM pg_database WHERE datname = $1',
+          [owned],
+        );
+        const { rows: settings } = await admin.query<Record<string, unknown>>(
+          'SELECT pg_get_userbyid(s.setrole) AS role, s.setconfig FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase WHERE d.datname = $1 ORDER BY s.setrole',
+          [owned],
+        );
+        return [...about, ...settings];
+      };
+      let snapshots: DatabaseSnapshots | undefined;
+      try {
+        await admin.query(`CREATE ROLE "${role}" LOGIN PASSWORD 'pw'`);
+        await admin.query(`CREATE DATABASE "${owned}" OWNER "${role}" CONNECTION LIMIT 40`);
+        await admin.query(`REVOKE CONNECT, TEMPORARY ON DATABASE "${owned}" FROM PUBLIC`);
+        await admin.query(`GRANT CONNECT ON DATABASE "${owned}" TO "${role}"`);
+        await admin.query(`ALTER DATABASE "${owned}" SET timezone TO 'Asia/Tokyo'`);
+        await admin.query(`ALTER DATABASE "${owned}" SET search_path TO "$user", public, 'it''s'`);
+        await admin.query(`ALTER ROLE "${role}" IN DATABASE "${owned}" SET work_mem TO '8MB'`);
+        const before = await properties();
+
+        snapshots = await DatabaseSnapshots.connect({ ...access, database: owned });
+        await snapshots.snapshot();
+        await snapshots.reset();
+        expect(await properties()).toEqual(before);
+
+        // The owner can still make tables (in Postgres 15+, public belongs to the database's
+        // owner), and its settings apply.
+        const app = new pg.Client({
+          host: access.host,
+          port: access.port,
+          user: role,
+          password: 'pw',
+          database: owned,
+        });
+        await app.connect();
+        try {
+          await app.query('CREATE TABLE t (x integer)');
+          const { rows } = await app.query<{ timezone: string; work_mem: string }>(
+            "SELECT current_setting('timezone') AS timezone, current_setting('work_mem') AS work_mem",
+          );
+          expect(rows[0]).toEqual({ timezone: 'Asia/Tokyo', work_mem: '8MB' });
+        } finally {
+          await app.end();
+        }
+      } finally {
+        await snapshots?.close();
+        await admin.query(`DROP DATABASE IF EXISTS "${owned}" WITH (FORCE)`);
+        await admin.query(`DROP DATABASE IF EXISTS "${templateName(owned)}" WITH (FORCE)`);
+        await admin.query(`DROP ROLE IF EXISTS "${role}"`);
+      }
     });
   },
 );

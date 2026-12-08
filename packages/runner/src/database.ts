@@ -12,6 +12,13 @@
  * Postgres can't drop or copy the database a session is connected to, so pairrun opens its
  * own connection to the server's `postgres` database, the maintenance database every server
  * has. It's named `pairrun` (application_name), so it's easy to spot in pg_stat_activity.
+ * When the app's database is `postgres` itself (the image's default when only
+ * POSTGRES_PASSWORD is set), pairrun connects to `template1` instead.
+ *
+ * A copy made with CREATE DATABASE … TEMPLATE has the template's tables and data, but not the
+ * database's own properties: its owner, who may connect to it (GRANT … ON DATABASE), its
+ * connection limit, and its settings (ALTER DATABASE … SET). snapshot() reads those, and
+ * reset() puts them back on every new copy.
  *
  * Copies use `STRATEGY FILE_COPY` (C5): it copies the database's files as they are, instead
  * of also writing every block to the write-ahead log (WAL_LOG, the default). A comparison
@@ -73,6 +80,20 @@ const CLOSE_TIMEOUT_MS = 2_000;
 const IN_USE = '55006';
 
 /**
+ * Settings whose value is a list, stored with each item in double quotes when needed, such
+ * as search_path = '"$user", public'. Each item has to be written back as a value of its own.
+ * The same list as pg_dump's (variable_is_guc_list_quote).
+ */
+const LIST_SETTINGS = new Set([
+  'local_preload_libraries',
+  'search_path',
+  'session_preload_libraries',
+  'shared_preload_libraries',
+  'temp_tablespaces',
+  'unix_socket_directories',
+]);
+
+/**
  * The login the official Postgres image creates, read from the database service's
  * `environment` in the Compose file: POSTGRES_USER (default 'postgres'), POSTGRES_PASSWORD,
  * and POSTGRES_DB (default: the user's name). As in the image, an empty value counts as
@@ -110,8 +131,14 @@ function setting(
 
 /**
  * The address the app gets (in `url_env`): postgres://user:password@host:port/database. The
- * user, password and database are URL-encoded, so a character such as `@`, `:` or `/` in a
- * password can't break the address.
+ * user and password are URL-encoded, so a character such as `@`, `:` or `/` in a password
+ * can't break the address.
+ *
+ * The database name is encoded too, but node-postgres decodes it with decodeURI, which leaves
+ * `%3A`, `%40`, `%24` and the like as they are. So the characters a URL path may hold as they
+ * are (`: @ $ & + , ; =`) stay unencoded, and every driver reads the name back. Three
+ * characters can't stay: `/`, `?` and `#` would end the name. They're encoded (as the URL
+ * standard says), which libpq and most drivers read back, but node-postgres doesn't.
  */
 export function postgresUrl(access: PostgresAccess): string {
   const user = encodeURIComponent(access.user);
@@ -120,7 +147,17 @@ export function postgresUrl(access: PostgresAccess): string {
   // An IPv6 address such as ::1 has to be written in brackets in a URL.
   const host =
     access.host.includes(':') && !access.host.startsWith('[') ? `[${access.host}]` : access.host;
-  return `postgres://${login}@${host}:${String(access.port)}/${encodeURIComponent(access.database)}`;
+  return `postgres://${login}@${host}:${String(access.port)}/${encodePathPart(access.database)}`;
+}
+
+/**
+ * Encodes text for one part of a URL path: like encodeURIComponent, but the characters a path
+ * may hold as they are (`: @ $ & + , ; =`) are left as they are.
+ */
+function encodePathPart(text: string): string {
+  return encodeURIComponent(text).replace(/%(?:3A|40|24|26|2B|2C|3B|3D)/g, (escape) =>
+    decodeURIComponent(escape),
+  );
 }
 
 /**
@@ -165,8 +202,12 @@ export class DatabaseSnapshots {
   /** Aborted by close(): a reconnect under way stops, and later steps fail at once. */
   readonly #closing = new AbortController();
   #connection: Connection;
-  /** True once snapshot() has made the template, so reset() has something to copy. */
-  #hasTemplate = false;
+  /**
+   * What reset() runs after the drop: the CREATE DATABASE that copies the template back, then
+   * the statements that put back the database's own properties. Made by snapshot(), so it's
+   * undefined until there's a template to copy.
+   */
+  #recreate: readonly string[] | undefined;
   /** What close() does, kept so that a second call waits for the same work. */
   #closed: Promise<void> | undefined;
 
@@ -183,9 +224,10 @@ export class DatabaseSnapshots {
   }
 
   /**
-   * Connects to the server's `postgres` database as `access.user`, trying again for up to
-   * `timeoutMs` (default 30 s) while the server starts. Then checks that it's Postgres 15 or
-   * newer, which `STRATEGY FILE_COPY` needs.
+   * Connects to the server's `postgres` database (`template1` when the app's database is
+   * `postgres`) as `access.user`, trying again for up to `timeoutMs` (default 30 s) while the
+   * server starts. Then checks that it's Postgres 15 or newer, which `STRATEGY FILE_COPY`
+   * needs. Throws at once when the app's database is one of Postgres's own templates.
    */
   static async connect(
     access: PostgresAccess,
@@ -194,14 +236,21 @@ export class DatabaseSnapshots {
       readonly timeoutMs?: number;
       /** Makes the client. Default: a real pg.Client; tests pass a fake. */
       readonly createClient?: (config: pg.ClientConfig) => SqlClient;
+      /** Stops the tries at once when aborted (Ctrl-C). */
+      readonly signal?: AbortSignal;
     } = {},
   ): Promise<DatabaseSnapshots> {
+    if (access.database === 'template0' || access.database === 'template1') {
+      throw new Error(
+        `pairrun can't reset the "${access.database}" database between runs: it's one of the templates Postgres makes new databases from. Set POSTGRES_DB in the database service's environment to your app's own database.`,
+      );
+    }
     const createClient: ClientFactory = options.createClient ?? ((config) => new pg.Client(config));
     const timeoutMs = options.timeoutMs ?? CONNECT_TIMEOUT_MS;
     const open = (signal?: AbortSignal): Promise<Connection> =>
       openConnection(access, createClient, timeoutMs, signal);
 
-    const connection = await open();
+    const connection = await open(options.signal);
     try {
       await checkVersion(connection.client);
     } catch (error) {
@@ -220,25 +269,26 @@ export class DatabaseSnapshots {
    * every later reset.
    */
   async snapshot(): Promise<void> {
-    this.#hasTemplate = false;
+    this.#recreate = undefined;
     try {
-      await this.#step((client) => this.#copyToTemplate(client));
+      this.#recreate = await this.#step((client) => this.#copyToTemplate(client));
     } catch (error) {
       throw new Error(
         `pairrun couldn't save the "${this.#name}" database as a template: ${reasonOf(error)}`,
         { cause: error },
       );
     }
-    this.#hasTemplate = true;
   }
 
   /**
    * Puts the app's database back as it was at the snapshot (C5): drops it, which also closes
-   * the app's connections to it (WITH (FORCE)), and creates it again as a copy of the
-   * template. Resolves with how long that took, in ms. Throws if snapshot() hasn't run.
+   * the app's connections to it (WITH (FORCE)), creates it again as a copy of the template,
+   * and puts back its owner, privileges and settings. Resolves with how long that took, in ms.
+   * Throws if snapshot() hasn't run.
    */
   async reset(): Promise<number> {
-    if (!this.#hasTemplate) {
+    const recreate = this.#recreate;
+    if (recreate === undefined) {
       throw new Error(
         `pairrun: there's no template to reset the "${this.#name}" database from; snapshot() must run first.`,
       );
@@ -248,9 +298,7 @@ export class DatabaseSnapshots {
       await this.#step(async (client) => {
         // IF EXISTS: when the connection breaks just after the drop, the step runs again.
         await client.query(`DROP DATABASE IF EXISTS ${this.#database} WITH (FORCE)`);
-        await client.query(
-          `CREATE DATABASE ${this.#database} TEMPLATE ${this.#template} STRATEGY FILE_COPY`,
-        );
+        for (const statement of recreate) await client.query(statement);
       });
     } catch (error) {
       throw new Error(
@@ -283,8 +331,12 @@ export class DatabaseSnapshots {
     await bestEffort(() => client.end(), CLOSE_TIMEOUT_MS);
   }
 
-  /** The SQL of snapshot(), in order. Safe to run twice, so it can run again after a reconnect. */
-  async #copyToTemplate(client: SqlClient): Promise<void> {
+  /**
+   * The SQL of snapshot(), in order. Safe to run twice, so it can run again after a reconnect.
+   * Resolves with the statements reset() runs after the drop.
+   */
+  async #copyToTemplate(client: SqlClient): Promise<string[]> {
+    const recreate = await this.#recreateStatements(client);
     await this.#closeAppConnections(client);
     await client.query(`DROP DATABASE IF EXISTS ${this.#template} WITH (FORCE)`);
     let copied = await this.#tryCopy(client);
@@ -299,6 +351,75 @@ export class DatabaseSnapshots {
       );
     }
     await client.query(`ALTER DATABASE ${this.#template} ALLOW_CONNECTIONS false`);
+    return recreate;
+  }
+
+  /**
+   * Reads what CREATE DATABASE … TEMPLATE doesn't copy (the owner, the connection limit, the
+   * privileges and the settings) and returns the statements that make a copy with them: the
+   * CREATE DATABASE first, then a REVOKE and GRANTs when the privileges aren't the default,
+   * then one ALTER … SET per setting. A database with the default privileges and no settings
+   * needs only the CREATE, so its resets take no longer.
+   */
+  async #recreateStatements(client: SqlClient): Promise<string[]> {
+    const database = this.#database;
+    const {
+      rows: [properties],
+    } = await client.query(
+      'SELECT pg_get_userbyid(datdba) AS owner, datconnlimit AS connection_limit, datacl IS NOT NULL AS own_privileges FROM pg_database WHERE datname = $1',
+      [this.#name],
+    );
+    const owner = stringField(properties, 'owner');
+    const limit = properties?.['connection_limit'];
+    const create = [`CREATE DATABASE ${database}`];
+    // No owner: there's no such database. The copy right after fails and says so.
+    if (owner !== undefined) create.push(`OWNER ${quoteName(owner)}`);
+    create.push(`TEMPLATE ${this.#template} STRATEGY FILE_COPY`);
+    if (typeof limit === 'number' && Number.isInteger(limit) && limit >= 0) {
+      create.push(`CONNECTION LIMIT ${String(limit)}`);
+    }
+    const statements = [create.join(' ')];
+
+    // datacl is NULL while nobody changed the privileges; a new database starts like that too.
+    if (owner !== undefined && properties?.['own_privileges'] === true) {
+      statements.push(
+        `REVOKE ALL ON DATABASE ${database} FROM PUBLIC`,
+        `REVOKE ALL ON DATABASE ${database} FROM ${quoteName(owner)}`,
+      );
+      const { rows } = await client.query(
+        'SELECT CASE WHEN a.grantee = 0 THEN NULL ELSE pg_get_userbyid(a.grantee) END AS grantee, a.privilege_type, a.is_grantable FROM pg_database d, aclexplode(d.datacl) AS a WHERE d.datname = $1',
+        [this.#name],
+      );
+      for (const row of rows) {
+        const privilege = stringField(row, 'privilege_type');
+        // CONNECT, CREATE or TEMPORARY; anything else isn't written into SQL.
+        if (privilege === undefined || !/^[A-Z]+$/.test(privilege)) continue;
+        const grantee = stringField(row, 'grantee');
+        const to = grantee === undefined ? 'PUBLIC' : quoteName(grantee);
+        const option = row['is_grantable'] === true ? ' WITH GRANT OPTION' : '';
+        statements.push(`GRANT ${privilege} ON DATABASE ${database} TO ${to}${option}`);
+      }
+    }
+
+    // Settings for everyone (role NULL: ALTER DATABASE … SET), and for one role in this
+    // database (ALTER ROLE … IN DATABASE … SET).
+    const { rows: settings } = await client.query(
+      'SELECT CASE WHEN s.setrole = 0 THEN NULL ELSE pg_get_userbyid(s.setrole) END AS role, s.setconfig AS config FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase WHERE d.datname = $1 ORDER BY s.setrole',
+      [this.#name],
+    );
+    for (const row of settings) {
+      const role = stringField(row, 'role');
+      const target =
+        role === undefined
+          ? `ALTER DATABASE ${database}`
+          : `ALTER ROLE ${quoteName(role)} IN DATABASE ${database}`;
+      const config: unknown = row['config'];
+      if (!Array.isArray(config)) continue;
+      for (const entry of config) {
+        if (typeof entry === 'string') statements.push(setStatement(target, entry));
+      }
+    }
+    return statements;
   }
 
   /** Closes every session connected to the app's database, except pairrun's own. */
@@ -326,15 +447,15 @@ export class DatabaseSnapshots {
    * Runs one step (a few statements) on the connection. If the connection broke, it opens a
    * new one and runs the whole step once more, so every step must be safe to run twice.
    */
-  async #step(run: (client: SqlClient) => Promise<void>): Promise<void> {
+  async #step<T>(run: (client: SqlClient) => Promise<T>): Promise<T> {
     this.#closing.signal.throwIfAborted();
     const connection = this.#connection;
     try {
-      await run(connection.client);
+      return await run(connection.client);
     } catch (error) {
       if (this.#closing.signal.aborted || !connectionLost(connection, error)) throw error;
       await this.#reconnect();
-      await run(this.#connection.client);
+      return await run(this.#connection.client);
     }
   }
 
@@ -384,11 +505,22 @@ function clientConfig(access: PostgresAccess): pg.ClientConfig {
     port: access.port,
     user: access.user,
     password: access.password,
-    database: 'postgres',
+    database: maintenanceDatabase(access.database),
     application_name: 'pairrun',
     connectionTimeoutMillis: ATTEMPT_TIMEOUT_MS,
     ssl: false,
   };
+}
+
+/**
+ * The database pairrun connects to: the server's `postgres` database, which every server has.
+ * Postgres can't drop the database a session is connected to, so when the app's database is
+ * `postgres` itself, pairrun connects to `template1`, which every server has too. While
+ * pairrun is connected to it, a CREATE DATABASE that copies template1 (the default) fails, but
+ * an app rarely makes databases while it runs.
+ */
+function maintenanceDatabase(database: string): string {
+  return database === 'postgres' ? 'template1' : 'postgres';
 }
 
 /**
@@ -508,6 +640,76 @@ function reasonOf(error: unknown): string {
 /** A database name written safely into SQL: in double quotes, with any `"` inside doubled. */
 function quoteName(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
+}
+
+/** A value written safely into SQL as an escape string, E'…', with `'` and `\` doubled. */
+function quoteLiteral(value: string): string {
+  return `E'${value.replaceAll('\\', '\\\\').replaceAll("'", "''")}'`;
+}
+
+/** A string column of a row, or undefined when it's missing or not a string (such as NULL). */
+function stringField(row: Record<string, unknown> | undefined, key: string): string | undefined {
+  const value = row?.[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/**
+ * The statement that puts back one stored setting, `name=value` as pg_db_role_setting keeps
+ * it: `<target> SET "name" TO 'value'`. A list setting such as search_path gets one value per
+ * item, as pg_dump writes it; written as one value, the whole list would become one item.
+ */
+export function setStatement(target: string, entry: string): string {
+  const equals = entry.indexOf('=');
+  const name = equals === -1 ? entry : entry.slice(0, equals);
+  const value = equals === -1 ? '' : entry.slice(equals + 1);
+  const values = LIST_SETTINGS.has(name.toLowerCase()) ? splitList(value) : [value];
+  const written = values.length === 0 ? "''" : values.map(quoteLiteral).join(', ');
+  return `${target} SET ${quoteName(name)} TO ${written}`;
+}
+
+/**
+ * The items of a stored list setting: separated by commas, each one bare or in double quotes
+ * (with `""` for a `"` inside), with spaces around them ignored. `"$user", public` gives
+ * `$user` and `public`.
+ */
+export function splitList(value: string): string[] {
+  const items: string[] = [];
+  let position = 0;
+  const skipSpaces = (): void => {
+    while (position < value.length && /\s/.test(value.charAt(position))) position += 1;
+  };
+  skipSpaces();
+  if (position === value.length) return items;
+  for (;;) {
+    let item = '';
+    if (value.charAt(position) === '"') {
+      position += 1;
+      while (position < value.length) {
+        const character = value.charAt(position);
+        if (character === '"') {
+          if (value.charAt(position + 1) !== '"') break;
+          position += 1; // "" inside quotes is one "
+        }
+        item += character;
+        position += 1;
+      }
+      position += 1; // the closing quote
+    } else {
+      while (
+        position < value.length &&
+        value.charAt(position) !== ',' &&
+        !/\s/.test(value.charAt(position))
+      ) {
+        item += value.charAt(position);
+        position += 1;
+      }
+    }
+    items.push(item);
+    skipSpaces();
+    if (value.charAt(position) !== ',') return items;
+    position += 1;
+    skipSpaces();
+  }
 }
 
 /** Ends a client that nothing will use again, without waiting: it may be broken already. */

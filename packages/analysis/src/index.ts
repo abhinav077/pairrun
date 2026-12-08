@@ -16,6 +16,13 @@ export {
   type TimingMetricName,
   type TimingResult,
 } from './analyze-comparison.js';
+export {
+  CHECKPOINTS,
+  DEFAULT_FLOORS,
+  DEFAULT_PAIRS,
+  NOISE_MULTIPLIER,
+  PRIVATE_REPO,
+} from './defaults.js';
 export { describeDrift, findDrift, type Drift } from './drift.js';
 export {
   flakySide,

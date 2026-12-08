@@ -17,6 +17,7 @@ import { parseArgs } from 'node:util';
 import {
   analyzeComparison,
   appFailureAnalysis,
+  DEFAULT_PAIRS,
   median,
   type ComparisonAnalysis,
   type Outcome,
@@ -48,7 +49,8 @@ export const EXIT = {
 } as const;
 
 export const RESULT_SCHEMA = 1;
-export const DEFAULT_PAIRS = 20;
+/** From the noise study (M5); see @pairrun/analysis's defaults. */
+export { DEFAULT_PAIRS };
 
 export class ConfigError extends Error {
   override name = 'ConfigError';

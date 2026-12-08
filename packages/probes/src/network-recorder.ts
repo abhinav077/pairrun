@@ -377,11 +377,13 @@ export class NetworkRecorder {
    * uncaught exception; the page's own `unhandledrejection` event says which
    * ones were rejections. Only an exact match counts: a rejection with the
    * reason `undefined` must not relabel "Cannot read properties of undefined".
+   * The message is tried with and without its name, because the browser reads
+   * the reason `'Payment: declined'` as an error named "Payment".
    */
   #markRejections(): void {
     for (const message of this.#rejections.splice(0)) {
       const match = this.#errors.find(
-        (error) => error.kind === 'exception' && error.raw === message,
+        (error) => error.kind === 'exception' && (error.raw === message || error.shown === message),
       );
       if (match !== undefined) match.kind = 'rejection';
     }
@@ -413,7 +415,7 @@ export class NetworkRecorder {
           bytes: records.reduce((sum, r) => sum + bytesOf(r), 0),
           ...(records.every((r) => r.api) ? { api: true as const } : {}),
           ...(host === undefined ? {} : { host }),
-          ...(answered.length === records.length ? { cacheable: true as const } : {}),
+          ...(answered.length > 0 ? { cacheable: true as const } : {}),
           ...(records.some(isUncompressedText) ? { uncompressed: true as const } : {}),
           ...(everyHas('cache-control') ? { cacheControl: true as const } : {}),
           ...(everyHas('etag') ? { etag: true as const } : {}),

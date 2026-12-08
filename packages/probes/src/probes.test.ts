@@ -313,6 +313,9 @@ describe('NetworkRecorder', () => {
     });
     emit('weberror', { error: () => ({ name: 'Error', message: 'payment declined' }) });
     void bindings.get(REJECTION_BINDING)?.({}, 'payment declined');
+    // The browser reads a string reason with a colon as an error named "Payment".
+    emit('weberror', { error: () => ({ name: 'Payment', message: 'card refused' }) });
+    void bindings.get(REJECTION_BINDING)?.({}, 'Payment: card refused');
     // Not a match for the TypeError above, though its text contains the word.
     void bindings.get(REJECTION_BINDING)?.({}, 'undefined');
     request(emit, `${APP}/api/orders/7`, { status: 404 });
@@ -336,6 +339,7 @@ describe('NetworkRecorder', () => {
         count: 1,
       },
       { kind: 'http', message: '404 GET /api/orders/:id', count: 1 },
+      { kind: 'rejection', message: 'Payment: card refused', count: 1 },
       { kind: 'rejection', message: 'payment declined', count: 1 },
     ]);
   });
@@ -453,17 +457,25 @@ describe('scrubbing (I6)', () => {
     expect(
       scrubUrl('https://u:p@shop.test/cb?code=1&id_token=x&apiKey=y&password=z&sig=s&page=2'),
     ).toBe('https://shop.test/cb?page=2');
-    // URLs inside header values lose them too.
+    // After `#`, and in a URL inside another parameter's value.
+    expect(scrubUrl('https://shop.test/cb?next=/b?jwt=abc#access_token=abc&state=1')).toBe(
+      'https://shop.test/cb?next=/b?jwt#access_token&state=1',
+    );
+    // URLs inside header values lose the values too, wherever they sit.
     expect(
       scrubHeaders({
         referer: 'http://localhost:3001/reset?token=abc&step=2',
         location: '/cb?access_token=abc&next=home',
+        link: '</orders?otp=123456&page=2>; rel=next',
+        refresh: '0;url=api/a?X-Amz-Credential=abc',
         accept: 'a?b',
       }),
     ).toEqual([
       { name: 'accept', value: 'a?b' },
-      { name: 'location', value: '/cb?next=home' },
-      { name: 'referer', value: 'http://localhost:3001/reset?step=2' },
+      { name: 'link', value: '</orders?otp&page=2>; rel=next' },
+      { name: 'location', value: '/cb?access_token&next=home' },
+      { name: 'referer', value: 'http://localhost:3001/reset?token&step=2' },
+      { name: 'refresh', value: '0;url=api/a?X-Amz-Credential' },
     ]);
     expect(scrubUrl('not a url')).toBe('not a url');
   });
@@ -488,6 +500,14 @@ describe('normalizeMessage', () => {
     expect(normalizeMessage('Request to /api/reset/81234?token=s3cret failed.')).toBe(
       'Request to /api/reset/:id?token failed.',
     );
+    // Query values the URL and path rules don't reach, and a secret with no `?` before it.
+    expect(normalizeMessage('GET api/reset?token=s3cret&step=2 failed')).toBe(
+      'GET api/reset?token&step failed',
+    );
+    expect(normalizeMessage('wss://shop.test/live?jwt=abc closed [/api/x?sid=9]')).toBe(
+      'wss://shop.test/live?jwt closed [/api/x?sid]',
+    );
+    expect(normalizeMessage('token=s3cret rejected, retries=3')).toBe('token rejected, retries=3');
     expect(normalizeMessage('first\r## second')).toBe('first');
     expect(normalizeMessage('x'.repeat(400))).toHaveLength(300);
   });

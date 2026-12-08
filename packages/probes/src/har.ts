@@ -4,14 +4,19 @@
  * - `Cookie`, `Set-Cookie` and `Authorization` headers removed;
  * - headers and query parameters whose name matches
  *   `token|key|secret|session|auth` removed, and the usual other names for a
- *   secret (`password`, `signature`, `sig`, `jwt`, `sid`, `code`);
- * - the same query parameters removed from URLs inside header values
- *   (`Referer`, `Location`);
+ *   secret (`password`, `signature`, `sig`, `jwt`, `sid`, `code`, `otp`, `pin`,
+ *   `credential`);
+ * - the values of the same parameters removed from URLs inside header values
+ *   (`Referer`, `Location`, `Link`) and from the part of a URL after `#`;
+ * - not covered: a secret written into a URL's path (`/reset/<token>`);
  * - a user name and password in a URL removed;
  * - bodies never saved.
  */
 
-const SECRET_NAME = /token|key|secret|session|auth|passw|pwd|signature|jwt|^sig$|^sid$|^code$/i;
+const SECRET_NAME =
+  /token|key|secret|session|auth|pass|pwd|signature|credential|jwt|otp|^sig$|^sid$|^code$|^pin$/i;
+/** `?name=value`, `&name=value` or `#name=value` anywhere in a piece of text. */
+const PARAM_IN_TEXT = /([?&#])([^=?&#\s"'<>;,]+)=[^?&#\s"'<>;,]*/g;
 const ALWAYS_REMOVED = new Set(['cookie', 'set-cookie', 'authorization', 'proxy-authorization']);
 
 export interface HarHeader {
@@ -61,16 +66,27 @@ export function scrubUrl(url: string): string {
   for (const name of [...new Set(parsed.searchParams.keys())]) {
     if (isSecretName(name)) parsed.searchParams.delete(name);
   }
-  return parsed.href;
+  // A token after `#` (OAuth's `#access_token=…`), or in a URL inside another parameter's value.
+  return scrubValue(parsed.href);
 }
 
-/** A header value that is a URL or a path with a query (`Referer`, `Location`), scrubbed like one. */
+/**
+ * A header value with the secret parameters of any URL in it removed
+ * (`Referer`, `Location`, `Link`, `Refresh`), fragments included. Only the
+ * value goes; the name stays, so the file still shows what was sent.
+ */
 function scrubValue(value: string): string {
-  if (!value.includes('?')) return value;
-  if (/^https?:\/\//i.test(value)) return scrubUrl(value);
-  if (!value.startsWith('/')) return value;
-  const scrubbed = URL.parse(scrubUrl(`http://path.invalid${value}`));
-  return scrubbed === null ? value : `${scrubbed.pathname}${scrubbed.search}${scrubbed.hash}`;
+  return value.replace(PARAM_IN_TEXT, (match, mark: string, name: string) =>
+    isSecretName(safeDecode(name)) ? `${mark}${name}` : match,
+  );
+}
+
+function safeDecode(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
 }
 
 /** The HAR 1.2 document for one run's entries. */

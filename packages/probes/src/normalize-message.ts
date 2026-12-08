@@ -5,6 +5,7 @@
  * and IDs and long numbers replaced.
  */
 
+import { isSecretName } from './har.js';
 import { normalizeUrl } from './normalize-url.js';
 
 /** A message is cut to this many characters. */
@@ -19,6 +20,10 @@ const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g
 const LONG_HEX = /\b[0-9a-f]{16,}\b/gi;
 /** Four digits or more: timestamps, ports, database IDs. Status codes (404) stay. */
 const LONG_NUMBER = /\d{4,}/g;
+/** `?name=value` or `&name=value` that the two rules above didn't reach (`api/x?t=1`, `wss://…`). */
+const QUERY_VALUE = /([?&][^=&#\s"'`<>)\]]+)=[^&#\s"'`<>)\]]*/g;
+/** `token=abc` on its own, with no `?` in front. */
+const NAMED_VALUE = /\b([\w.-]+)=[^\s&"'`<>)\],;]+/g;
 
 /**
  * `Order 81234 failed at http://localhost:3001/api/orders/81234?t=5` →
@@ -37,12 +42,14 @@ export function normalizeMessage(text: string, appOrigin?: string): string {
       const bare = url.slice(0, url.length - trailing.length).replace(LINE_AND_COLUMN, '');
       return `${normalizeUrl(bare, appOrigin)}${trailing}`;
     })
-    // Paths without a host get the same treatment, so no query value is ever kept.
+    // Paths without a host get the same treatment, so their query values go too.
     .replace(PATH_IN_TEXT, (_match, before: string, path: string) => {
       const trailing = /[.,;:!?]+$/.exec(path)?.[0] ?? '';
       const bare = path.slice(0, path.length - trailing.length).replace(LINE_AND_COLUMN, '');
       return `${before}${normalizeUrl(`http://path.invalid${bare}`, 'http://path.invalid')}${trailing}`;
     })
+    .replace(QUERY_VALUE, '$1')
+    .replace(NAMED_VALUE, (match, name: string) => (isSecretName(name) ? name : match))
     .replace(UUID, ':id')
     .replace(LONG_HEX, ':id')
     .replace(LONG_NUMBER, 'N');

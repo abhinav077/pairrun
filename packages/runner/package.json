@@ -16,7 +16,12 @@
     "!dist/**/*.test.*"
   ],
   "dependencies": {
+    "@pairrun/config": "workspace:*",
     "@pairrun/probes": "workspace:*",
-    "@playwright/test": "^1.65.2"
+    "@playwright/test": "^1.65.2",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
   }
 }

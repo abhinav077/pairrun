@@ -158,7 +158,7 @@ describe('formatComment', () => {
       ],
     });
     const text = formatComment(analysis, context);
-    expect(text).toContain('## pairrun · ⚠️ 1 warning · ❔ 1 inconclusive · ✅ 0 passed');
+    expect(text).toContain('## pairrun · ⚠️ 1 warning · ❔ nothing measured\n');
     expect(text).toContain(
       '| ⚠️ | checkout | Flow | passes | fails: `Timeout 30000ms exceeded` | 3 of 20 runs<br>screenshot: `f/c-pr-9.png` | Failed in the PR |',
     );
@@ -202,6 +202,23 @@ describe('formatComment', () => {
     expect(text).toContain('> "npm run build" failed: it exited with code 1');
     expect(text).not.toContain('pairs, alternating');
     expect(text).not.toContain('Third parties blocked');
+  });
+
+  it("says plainly when nothing was measured, without '✅ 0 passed'", () => {
+    const analysis = analysisWith({
+      outcome: 'inconclusive',
+      skipped: ['checkout · every metric: 0 usable pairs'],
+    });
+    const text = formatComment(analysis, commits);
+    expect(text).toContain('## pairrun · ❔ nothing measured\n');
+    expect(text).not.toContain('passed');
+    expect(text).toContain('❔ No flow could be compared on both sides, so nothing was measured.');
+    expect(text).toContain('❔ Not measured: checkout · every metric: 0 usable pairs');
+    expect(text).toContain(
+      'Planned: 20 pairs, alternating (base, PR, PR, base…) on one machine (GitHub-hosted, 4 vCPUs, AMD EPYC 7763), but no flow could be compared on both sides.',
+    );
+    expect(text).not.toContain('one warm-up per side thrown away');
+    expect(text).not.toContain('Paired Wilcoxon');
   });
 });
 

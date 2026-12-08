@@ -125,6 +125,7 @@ const flowOutcome = (overrides: Partial<FlowOutcome> = {}): FlowOutcome => ({
   runs: { base: 20, pr: 20 },
   failures: { base: 0, pr: 0 },
   firstFailure: {},
+  firstTimingFailure: {},
   ...overrides,
 });
 
@@ -135,7 +136,7 @@ describe('flows that did not simply run on both sides (spec B)', () => {
       flows: [
         flowOutcome({
           failures: { base: 0, pr: 1 },
-          firstFailure: { pr: { message: 'Timeout 30000ms exceeded', screenshot: 'f.png' } },
+          firstTimingFailure: { pr: { message: 'Timeout 30000ms exceeded', screenshot: 'f.png' } },
         }),
       ],
     });
@@ -153,6 +154,31 @@ describe('flows that did not simply run on both sides (spec B)', () => {
     expect(analysis.outcome).toBe('pass'); // a warning doesn't change the exit code (J7)
   });
 
+  it("shows a timing run's error for a measured flow, not a warm-up that passed on retry", () => {
+    const analysis = analyzeComparison(simulate(), {
+      seed: 'test',
+      flows: [
+        flowOutcome({
+          failures: { base: 0, pr: 1 },
+          firstFailure: { pr: { message: 'warm-up hiccup', screenshot: 'w.png' } },
+          firstTimingFailure: { pr: { message: 'real failure', screenshot: 't.png' } },
+        }),
+        flowOutcome({
+          name: 'cart',
+          status: 'flaky',
+          runs: { base: 6, pr: 6 },
+          failures: { base: 0, pr: 2 },
+          firstFailure: { pr: { message: 'warm-up hiccup' } },
+          firstTimingFailure: { pr: { message: 'flake' } },
+        }),
+      ],
+    });
+    expect(analysis.flowIssues.map((i) => [i.flow, i.kind, i.failure])).toEqual([
+      ['home', 'failed-in-pr', { message: 'real failure', screenshot: 't.png' }],
+      ['cart', 'flaky', { message: 'flake' }],
+    ]);
+  });
+
   it("doesn't compare a flaky flow, and calls the run inconclusive", () => {
     const analysis = analyzeComparison(simulate(), {
       seed: 'test',
@@ -161,7 +187,7 @@ describe('flows that did not simply run on both sides (spec B)', () => {
           status: 'flaky',
           runs: { base: 6, pr: 6 },
           failures: { base: 0, pr: 3 },
-          firstFailure: { pr: { message: 'boom' } },
+          firstTimingFailure: { pr: { message: 'boom' } },
         }),
       ],
     });
@@ -208,7 +234,9 @@ describe('flows that did not simply run on both sides (spec B)', () => {
       flows: [
         flowOutcome({
           failures: { base: 1, pr: 0 },
-          firstFailure: { base: { message: 'hiccup' } },
+          // A warm-up hiccup before the timing runs isn't the error shown.
+          firstFailure: { base: { message: 'warm-up hiccup' } },
+          firstTimingFailure: { base: { message: 'hiccup' } },
         }),
       ],
     });
@@ -236,6 +264,32 @@ describe('pairs left out because the machine was off speed (C13)', () => {
     expect(timing(analysis.results, 'LCP').pairs).toBe(18);
     expect(analysis.notes[0]).toMatch(/^2 pairs left out: the CPU speed check just before them/);
   });
+
+  it("doesn't let a flow vanish when all its pairs were left out: the run is inconclusive", () => {
+    const steady = simulate({ pairs: 4 });
+    const checkout = simulate({ pairs: 4 }).map((run) => ({ ...run, flow: 'checkout' }));
+    const analysis = analyzeComparison([...steady, ...checkout], {
+      seed: 'test',
+      dropPairs: [0, 1, 2, 3].map((pair) => ({ flow: 'checkout', pair })),
+    });
+    expect(analysis.skipped).toEqual(['checkout · every metric: 0 usable pairs']);
+    expect(analysis.results.every((r) => r.flow === 'home')).toBe(true);
+    expect(analysis.outcome).toBe('inconclusive');
+  });
+
+  it('names a measured flow that has fewer than 2 pairs, or no runs at all', () => {
+    const onePair = simulate({ pairs: 3 }).filter((run) => run.pair !== 1 && run.pair !== 2);
+    const analysis = analyzeComparison(onePair, {
+      seed: 'test',
+      flows: [flowOutcome(), flowOutcome({ name: 'account', runs: { base: 0, pr: 0 } })],
+    });
+    expect(analysis.skipped).toEqual([
+      'home · every metric: 1 usable pair',
+      'account · every metric: 0 usable pairs',
+    ]);
+    expect(analysis.results).toEqual([]);
+    expect(analysis.outcome).toBe('inconclusive');
+  });
 });
 
 describe('drift check (C9)', () => {
@@ -261,6 +315,18 @@ describe('drift check (C9)', () => {
     const { notes } = analyzeComparison(drifting({ pr: 20 }), { seed: 'test' });
     expect(notes).toHaveLength(1);
     expect(notes[0]).toMatch(/^LCP in "home" rose with run order on PR only/);
+  });
+
+  it("doesn't call opposite trends environment drift, nor say pairing cancels them", () => {
+    const { notes } = analyzeComparison(drifting({ base: -20, pr: 20 }), { seed: 'test' });
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatch(
+      /^LCP in "home" moved in opposite directions with run order: it fell on base and rose on PR/,
+    );
+    expect(notes[0]).not.toMatch(/Environment drift|Pairing cancels/);
+    expect(describeDrift({ flow: 'f', metric: 'LCP', tau: { base: 0.5, pr: -0.6 } })).toBe(
+      'LCP in "f" moved in opposite directions with run order: it rose on base and fell on PR (τ +0.50 base, −0.60 PR). The difference between base and PR changed over the run, and pairing doesn\'t cancel that, so read this metric\'s result with care.',
+    );
   });
 
   it('words falling values and each side', () => {

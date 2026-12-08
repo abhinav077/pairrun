@@ -31,8 +31,14 @@ export interface FlowOutcome {
   /** Timing runs started on each side, and how many of them failed. */
   readonly runs: Readonly<Record<Side, number>>;
   readonly failures: Readonly<Record<Side, number>>;
-  /** The first failure on each side, warm-ups included. */
+  /** The first failure on each side, warm-ups included: shown for what the warm-ups decided. */
   readonly firstFailure: Readonly<Partial<Record<Side, RunFailureInfo>>>;
+  /**
+   * The first failure among each side's timing runs: shown for what the timing
+   * runs decided (a measured flow's failed PR run, a flaky flow), so a warm-up
+   * that passed on its retry isn't shown as the error.
+   */
+  readonly firstTimingFailure: Readonly<Partial<Record<Side, RunFailureInfo>>>;
 }
 
 export type FlowIssueKind = 'failed-in-pr' | 'new-ui' | 'broken' | 'flaky';
@@ -62,7 +68,9 @@ export function flowIssues(flows: readonly FlowOutcome[]): FlowIssue[] {
 }
 
 function issueOf(flow: FlowOutcome): FlowIssue | undefined {
+  // The warm-ups decide failed-in-pr, new-ui and broken; the timing runs decide the rest.
   const { base, pr } = flow.firstFailure;
+  const timing = flow.firstTimingFailure;
   const make = (
     kind: FlowIssueKind,
     verdict: FlowIssue['verdict'],
@@ -78,7 +86,7 @@ function issueOf(flow: FlowOutcome): FlowIssue | undefined {
   switch (flow.status) {
     case 'measured':
       // A PR run failed now and then, too rarely to call the flow flaky: still "fails in any run".
-      return flow.failures.pr > 0 ? make('failed-in-pr', 'warning', pr) : undefined;
+      return flow.failures.pr > 0 ? make('failed-in-pr', 'warning', timing.pr) : undefined;
     case 'failed-in-pr':
       return make('failed-in-pr', 'warning', pr);
     case 'new-ui':
@@ -86,7 +94,7 @@ function issueOf(flow: FlowOutcome): FlowIssue | undefined {
     case 'broken':
       return make('broken', 'skipped', pr ?? base);
     case 'flaky':
-      return make('flaky', 'inconclusive', flakySide(flow) === 'pr' ? pr : base);
+      return make('flaky', 'inconclusive', timing[flakySide(flow)]);
   }
 }
 

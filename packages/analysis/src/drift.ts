@@ -6,9 +6,11 @@
  *
  * Each flow, metric and side gets a trend test (Kendall's tau between run
  * order and value), and the p-values are Holm-corrected together, so the chance
- * of even one false note stays at 5%. A trend on both sides is "environment
- * drift"; on one side only, it's that side's own behaviour (C9). These are
- * notes: drift never changes a verdict.
+ * of even one false note stays at 5%. A trend the same way on both sides is
+ * "environment drift"; on one side only, it's that side's own behaviour (C9).
+ * Trends in opposite directions mean the gap between base and PR changed over
+ * the run, which pairing doesn't cancel. These are notes: drift never changes
+ * a verdict.
  */
 
 import { ALPHA, holm, trendTest } from '@pairrun/stats';
@@ -89,6 +91,9 @@ function order(run: SampleRun): number {
 export function describeDrift(drift: Drift): string {
   const { base, pr } = drift.tau;
   const what = `${drift.metric} in "${drift.flow}"`;
+  if (base !== undefined && pr !== undefined && Math.sign(base) !== Math.sign(pr)) {
+    return `${what} moved in opposite directions with run order: it ${direction(base)} on base and ${direction(pr)} on PR (τ ${tau(base)} base, ${tau(pr)} PR). The difference between base and PR changed over the run, and pairing doesn't cancel that, so read this metric's result with care.`;
+  }
   if (base !== undefined && pr !== undefined) {
     return `Environment drift: ${what} ${direction(base)} with run order on both sides (τ ${tau(base)} base, ${tau(pr)} PR). Pairing cancels drift both sides share, but the machine wasn't steady.`;
   }

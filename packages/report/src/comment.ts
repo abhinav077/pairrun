@@ -88,6 +88,9 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     lines.push('');
   }
   const remarks = [
+    ...(nothingMeasured(analysis)
+      ? ['❔ No flow could be compared on both sides, so nothing was measured.']
+      : []),
     ...analysis.skipped.map((note) => `❔ Not measured: ${escape(note)}`),
     ...analysis.flowIssues.flatMap((issue) => {
       const line = notComparedLine(issue);
@@ -118,6 +121,15 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   return `${lines.join('\n')}\n`;
 }
 
+/** No result at all, and the run is inconclusive: every flow was skipped, broken or left out. */
+function nothingMeasured(analysis: ComparisonAnalysis): boolean {
+  return (
+    analysis.appFailure === undefined &&
+    analysis.results.length === 0 &&
+    analysis.outcome === 'inconclusive'
+  );
+}
+
 function headline(analysis: ComparisonAnalysis): string {
   if (analysis.appFailure !== undefined) {
     return `pairrun · ⛔ the PR's app ${stageWords(analysis.appFailure.stage)}`;
@@ -134,6 +146,10 @@ function headline(analysis: ComparisonAnalysis): string {
   const parts = ['pairrun'];
   if (regressions > 0) parts.push(`⛔ ${plural(regressions, 'regression')}`);
   if (warnings > 0) parts.push(`⚠️ ${plural(warnings, 'warning')}`);
+  if (nothingMeasured(analysis)) {
+    parts.push('❔ nothing measured');
+    return parts.join(' · ');
+  }
   if (unsure > 0) parts.push(`❔ ${String(unsure)} inconclusive`);
   parts.push(`✅ ${String(passed)} passed`);
   return parts.join(' · ');
@@ -302,9 +318,13 @@ function countPassedRow(result: CountResult): Row {
 function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): string[] {
   const { compared } = context;
   const lines: string[] = [];
-  if (analysis.appFailure === undefined) {
-    const where =
-      compared.kind === 'commits' ? ` on one machine (${machineWords(compared.machine)})` : '';
+  const where =
+    compared.kind === 'commits' ? ` on one machine (${machineWords(compared.machine)})` : '';
+  if (nothingMeasured(analysis)) {
+    lines.push(
+      `Planned: ${String(context.pairs)} pairs, alternating (base, PR, PR, base…)${where}, but no flow could be compared on both sides. Browser: ${escape(context.browser)}.`,
+    );
+  } else if (analysis.appFailure === undefined) {
     lines.push(
       `${String(context.pairs)} pairs, alternating (base, PR, PR, base…)${where}, one warm-up per side thrown away, fresh browser context every run. Browser: ${escape(context.browser)}.`,
     );
@@ -331,7 +351,7 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
       `Third parties blocked on both sides: ${plural(blocked.length, 'domain')} (${shown.join(', ')}${more}).`,
     );
   }
-  if (analysis.appFailure === undefined) {
+  if (analysis.appFailure === undefined && !nothingMeasured(analysis)) {
     lines.push(
       'Paired Wilcoxon + Hodges-Lehmann with a bootstrap interval; Holm-corrected for LCP and CLS, Benjamini-Hochberg for the rest.',
     );

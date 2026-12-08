@@ -101,7 +101,11 @@ export interface ComparisonAnalysis {
   /** Flows that didn't simply run on both sides (spec B): failed in the PR, new UI, broken, flaky. */
   readonly flowIssues: readonly FlowIssue[];
   readonly outcome: Outcome;
-  /** Metrics with too few usable pairs to analyse, e.g. "home page · LCP: 1 pair". */
+  /**
+   * Metrics with too few usable pairs to analyse, e.g. "home page · LCP: 1 usable pair",
+   * or a whole flow, e.g. "checkout · every metric: 0 usable pairs" when the CPU speed
+   * check left out all its pairs. Any entry makes the run inconclusive.
+   */
   readonly skipped: readonly string[];
   /** Plain sentences for the comment: drift (C9), pairs left out (C13), base runs that failed. */
   readonly notes: readonly string[];
@@ -154,7 +158,14 @@ export function analyzeComparison(
   const measured = runs.filter(
     (r) => r.pair >= 0 && !notCompared.has(r.flow) && !dropped.has(pairKey(r.flow, r.pair)),
   );
-  const flows = [...new Set(measured.map((r) => r.flow))];
+  // Every flow that should have been compared, even if all its pairs were left out: a
+  // flow can't quietly vanish from the comparison (it'd let the run pass unseen).
+  const flows = [
+    ...new Set([
+      ...runs.filter((r) => r.pair >= 0 && !notCompared.has(r.flow)).map((r) => r.flow),
+      ...(options.flows ?? []).filter((f) => f.status === 'measured').map((f) => f.name),
+    ]),
+  ];
   const seed = seedFromString(options.seed);
   const skipped: string[] = [];
 
@@ -167,6 +178,10 @@ export function analyzeComparison(
 
   for (const flow of flows) {
     const pairs = pairUp(measured.filter((r) => r.flow === flow));
+    if (pairs.length < 2) {
+      skipped.push(`${flow} · every metric: ${plural(pairs.length, 'usable pair')}`);
+      continue;
+    }
     for (const spec of TIMING_METRICS) {
       const usable = pairs.flatMap(([b, p]) => {
         const bv = b.metrics[spec.key];
@@ -177,7 +192,7 @@ export function analyzeComparison(
       });
       if (usable.length < 2) {
         if (spec.blocking || usable.length > 0) {
-          skipped.push(`${flow} · ${spec.name}: ${String(usable.length)} usable pairs`);
+          skipped.push(`${flow} · ${spec.name}: ${plural(usable.length, 'usable pair')}`);
         }
         continue;
       }
@@ -247,6 +262,10 @@ export function analyzeComparison(
   };
 }
 
+function plural(n: number, word: string): string {
+  return `${String(n)} ${word}${n === 1 ? '' : 's'}`;
+}
+
 function pairKey(flow: string, pair: number): string {
   return `${flow}\u0000${String(pair)}`;
 }
@@ -270,7 +289,7 @@ function baseFailureNotes(flows: readonly FlowOutcome[]): string[] {
   return flows.flatMap((flow) =>
     flow.status === 'measured' && flow.failures.base > 0
       ? [
-          `"${flow.name}" failed in ${String(flow.failures.base)} of ${String(flow.runs.base)} base runs; those pairs were left out.${flow.firstFailure.base === undefined ? '' : ` First error: ${flow.firstFailure.base.message}`}`,
+          `"${flow.name}" failed in ${String(flow.failures.base)} of ${String(flow.runs.base)} base runs; those pairs were left out.${flow.firstTimingFailure.base === undefined ? '' : ` First error: ${flow.firstTimingFailure.base.message}`}`,
         ]
       : [],
   );

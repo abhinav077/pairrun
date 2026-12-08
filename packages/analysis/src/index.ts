@@ -25,6 +25,19 @@ export {
 } from './defaults.js';
 export { describeDrift, findDrift, type Drift } from './drift.js';
 export {
+  ERROR_SHARE,
+  formatBytes,
+  N_PLUS_ONE_BASE,
+  N_PLUS_ONE_MIN,
+  networkFindings,
+  TRANSFER_BYTES,
+  TRANSFER_SHARE,
+  unsettledSteps,
+  type Finding,
+  type FindingType,
+  type FindingVerdict,
+} from './network-findings.js';
+export {
   flakySide,
   flowIssues,
   type FlowIssue,

@@ -56,7 +56,6 @@ function simulate(options: Simulation = {}): NoiseInput {
         cls: 0,
         mainThreadCpu: 200,
         requests: 3,
-        requestKeys: ['GET /', 'GET /a.js', 'GET /b.css'],
       };
       runs.push({ flow: 'home', side, kind: 'timing', pair, sequence: sequence++, metrics });
     });
@@ -132,21 +131,21 @@ describe('noiseReport: spreads', () => {
         side: 'base',
         kind: 'warm-up',
         pair: -1,
-        metrics: { cls: 0, lcp: 9e9, requests: 0, requestKeys: [] },
+        metrics: { cls: 0, lcp: 9e9, requests: 0 },
       },
       {
         flow: 'broken',
         side: 'base',
         kind: 'timing',
         pair: 0,
-        metrics: { cls: 0, lcp: 1, requests: 0, requestKeys: [] },
+        metrics: { cls: 0, lcp: 1, requests: 0 },
       },
       {
         flow: 'broken',
         side: 'pr',
         kind: 'timing',
         pair: 0,
-        metrics: { cls: 0, lcp: 1e6, requests: 0, requestKeys: [] },
+        metrics: { cls: 0, lcp: 1e6, requests: 0 },
       },
     ];
     const lcp = lcpOf([

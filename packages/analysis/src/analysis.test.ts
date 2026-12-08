@@ -33,7 +33,13 @@ function simulate(
     fcp: noisy(100),
     ttfb: noisy(20),
     requests: keys.length,
-    requestKeys: keys,
+    steps: [
+      {
+        step: '',
+        requests: keys.map((key) => ({ key, count: 1, same: 1, bytes: 100 })),
+        errors: [],
+      },
+    ],
   });
   const baseKeys = ['GET /', 'GET /hero.png'];
   const runs: SampleRun[] = [
@@ -87,18 +93,29 @@ describe('analyzeComparison', () => {
     expect(a.interval).toEqual(b.interval);
   });
 
-  it('reports a changed request count and the new request', () => {
-    const { results } = analyzeComparison(
+  it('reports a new request as a finding, and the changed count without a second warning', () => {
+    const { results, findings, outcome } = analyzeComparison(
       simulate({ prRequests: ['GET /', 'GET /hero.png', 'GET /api/extra'] }),
       { seed: 'test' },
     );
+    expect(findings).toEqual([
+      {
+        type: 'new-request',
+        flow: 'home',
+        step: '',
+        verdict: 'warning',
+        subject: 'GET /api/extra',
+        base: '0×',
+        pr: '1×',
+      },
+    ]);
     expect(results.find((r) => r.kind === 'count')).toMatchObject({
       base: 2,
       pr: 3,
-      added: ['GET /api/extra'],
-      removed: [],
-      verdict: 'warning',
+      verdict: 'pass',
     });
+    // A warning doesn't change the outcome (J7).
+    expect(outcome).toBe('pass');
   });
 
   it('is inconclusive when the blocking metric is missing', () => {
@@ -339,7 +356,9 @@ describe('drift check (C9)', () => {
 describe('appFailureAnalysis', () => {
   it('is a regression with nothing measured (C1)', () => {
     expect(appFailureAnalysis({ stage: 'build', message: 'npm run build exited with 1' })).toEqual({
+      mode: 'full',
       results: [],
+      findings: [],
       flowIssues: [],
       outcome: 'regression',
       skipped: [],

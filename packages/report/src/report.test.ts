@@ -170,7 +170,7 @@ describe('formatComment', () => {
     );
     expect(text).toContain(`⏭️ New UI: "wishlist" doesn't run on base, so it wasn't compared.`);
     expect(text).toContain(
-      '⏭️ Skipped: "search" fails on both sides (flow broken). Error: `no &lt;input&gt;`',
+      '⏭️ Skipped: "search" fails on both sides (flow broken). Error: `no <input>`',
     );
   });
 
@@ -297,7 +297,7 @@ describe('formatting helpers', () => {
     expect(text).toContain('## pairrun · ⛔ 2 regressions · ⚠️ 4 warnings · ✅ 0 passed');
     const rows = text.split('\n').filter((line) => /^\| (⛔|⚠️|ℹ️) /.test(line));
     expect(rows).toEqual([
-      '| ⛔ | browse · open product | Errors | never | in 3 of 3 runs | `TypeError: a\\|b &lt;img&gt; is undefined` | New uncaught exception |',
+      '| ⛔ | browse · open product | Errors | never | in 3 of 3 runs | `TypeError: a\\|b <img> is undefined` | New uncaught exception |',
       '| ⛔ | browse · open shop | API calls | 1× | 24× | `GET /api/ratings/:id` | N+1 API calls |',
       '| ⚠️ | browse · open shop | Requests | 1× | 2× | `GET /api/cart` | Duplicate request |',
       '| ⚠️ | browse | Transfer size | 100 KB | 1.7 MB | — | Larger download |',
@@ -387,26 +387,26 @@ describe('formatting helpers', () => {
     expect(rows).toEqual([
       `| ⛔ | browse · open shop | Database | 1× | 24× · 14 ms | \`${ratings}\` · during \`GET /products\` | N+1 queries |`,
       '| ⚠️ | browse · open cart | Database | 5× | 7× · 2 ms | +2 queries | More queries |',
-      "| ⚠️ | browse | Database | 5× | 6× | +1 query · during `GET /a\\|b'&lt;i&gt;` | More queries |",
+      "| ⚠️ | browse | Database | 5× | 6× | +1 query · during `GET /a\\|b'<i>` | More queries |",
     ]);
     // The sentences come right after the table, before the other remarks.
     expect(text).toContain(
       [
         '| More queries |',
         '',
-        '🔗 **browse · open shop:** LCP +20 ms; 23 extra queries in this step took 14 ms.',
+        "🔗 **browse · open shop:** LCP +20 ms; this step's database queries took 14 ms longer (23 more queries).",
         '',
-        '🔗 **a\\|b:** TTFB +1 ms; 1 extra query in this step took 1 ms.',
+        "🔗 **a\\|b:** TTFB +1 ms; this step's database queries took 1 ms longer (1 more query).",
         '',
         'ℹ️ a note',
       ].join('\n'),
     );
     expect(text).toContain('| ✅ | browse | Requests in all | 40, unchanged (every run) |');
     expect(text).toContain(
-      '| ✅ | browse | Queries in all | 3 → 28 (see the table above) | any change in every run |',
+      '| ✅ | browse | Queries in all | 3 → 28 (see the table above) | +5 queries or +20% in a step, in every run |',
     );
     expect(text).toContain(
-      'Database queries are counted per flow step from Postgres\'s statement log; a query\'s shape is its text with the values stripped. "Took" is the time from the first of them to the last, trips to the database included.',
+      "Database queries are counted per flow step from Postgres's statement log; a query's shape is its text with the values stripped. The time after a count (`24× · 14 ms`) is how long those queries kept the page waiting: each query's own time plus the wait until the next one, up to 10 ms.",
     );
     // Without query data, the comment says nothing about the database.
     const without = formatComment(analysisWith({ results: [lcp({ verdict: 'pass' })] }), context);
@@ -416,6 +416,72 @@ describe('formatting helpers', () => {
     expect(formatComment({ ...analysis, mode: 'quick', links: [] }, context)).toContain(
       'Requests, errors and database queries were counted',
     );
+  });
+
+  it("doesn't point at a table row that isn't there for a changed query count", () => {
+    const queries = (base: number, pr: number, flow = 'browse') =>
+      ({
+        kind: 'count',
+        flow,
+        metric: 'Queries',
+        runs: 20,
+        base,
+        pr,
+        baseRange: [base, base],
+        prRange: [pr, pr],
+        verdict: 'pass',
+      }) as const;
+    const rule = '+5 queries or +20% in a step, in every run';
+    // 2 more on 12 is under both limits: no finding, so no row above to see.
+    const text = formatComment(
+      analysisWith({
+        results: [queries(12, 14), queries(14, 12, 'cart'), queries(1500, 13845, 'search')],
+        // Another flow's finding doesn't explain this flow's count.
+        findings: [finding({ type: 'more-queries', flow: 'search', extraQueries: 12345 })],
+      }),
+      context,
+    );
+    expect(text).toContain(`| ✅ | browse | Queries in all | 12 → 14, below the limit | ${rule} |`);
+    expect(text).toContain(`| ✅ | cart | Queries in all | 14 → 12, fewer (every run) | ${rule} |`);
+    expect(text).toContain(
+      `| ✅ | search | Queries in all | 1,500 → 13,845 (see the table above) | ${rule} |`,
+    );
+  });
+
+  it('shows a query as it is written: operators kept, a long one cut in the middle', () => {
+    const operators =
+      'select * from orders where total >= ? and created_at < now() and tags && ? and meta->>? <> ? or a | b = `c`';
+    // Two ORM selects that differ only after their long column lists.
+    const columns = Array.from({ length: 30 }, (_, i) => `"orders"."column_${String(i)}"`).join(
+      ', ',
+    );
+    const byUser = `select ${columns} from "orders" where "orders"."user_id" = ?`;
+    const byProduct = `select ${columns} from "orders" where "orders"."product_id" = ?`;
+    const text = formatComment(
+      analysisWith({
+        outcome: 'regression',
+        findings: [operators, byUser, byProduct, ''].map((subject) =>
+          finding({ type: 'query-n-plus-one', verdict: 'regression', subject, pr: '24×' }),
+        ),
+      }),
+      context,
+    );
+    const cells = text
+      .split('\n')
+      .filter((line) => line.includes('| N+1 queries |'))
+      .map((line) => line.split(' | ').at(-2));
+    expect(cells[0]).toBe(
+      "`select * from orders where total >= ? and created_at < now() and tags && ? and meta->>? <> ? or a \\| b = 'c'`",
+    );
+    // The WHERE part, which is what tells the two apart, is kept.
+    expect(cells[1]).toMatch(
+      /^`select "orders"\."column_0", .* … .*where "orders"\."user_id" = \?`$/,
+    );
+    expect(cells[2]).toMatch(/ … .*where "orders"\."product_id" = \?`$/);
+    expect(cells[1]).not.toBe(cells[2]);
+    expect(cells[1]).toHaveLength(162);
+    // A statement that is only a comment has no text left to show.
+    expect(cells[3]).toBe('`(empty statement)`');
   });
 
   it('says plainly that quick mode measured no timing (J6)', () => {

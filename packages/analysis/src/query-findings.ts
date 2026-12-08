@@ -6,12 +6,20 @@
  * base run, so one odd run on either side never makes a finding.
  *
  * - N+1 queries (D3.2): one query shape run 5 or more times in a step, where
- *   base ran it at most once, and the step ran more queries in all. Blocks.
+ *   base ran it at most once, unless it only replaces a loop base already had
+ *   (a rewritten query; see `nPlusOneShapes`). Blocks.
  * - More queries (D3.1): a step ran at least 5 more queries, or 20% more, not
  *   counting the ones an N+1 finding in that step already reports. Warns.
  *
+ * Runs whose database log couldn't be read have no queries and are left out;
+ * analyzeComparison passes only the pairs where both runs have them, and says
+ * so in a note.
+ *
  * If a step marker was missing from the database log in any run, that run's
  * queries can't be filed under steps, so the whole flow is compared as one.
+ * No N+1 is raised then: "5 or more times in a step" can't be judged from a
+ * whole flow's sums (a query added once to each of 5 steps would look like
+ * one), so the extra queries can only show as "more queries", a warning.
  */
 
 import type { QueryCount, RunMetrics, RunQueries, StepQueries } from '@pairrun/probes';
@@ -28,9 +36,19 @@ export interface QueryFindings {
   readonly findings: Finding[];
   /** Set when the queries were compared for the whole flow, not per step. */
   readonly perFlow: boolean;
+  /**
+   * Per step: how much longer all of the step's queries took in the PR, in ms (median PR run
+   * minus median base run, never negative). Unlike the findings' own times, which are measured
+   * per query shape and can overlap, this is measured once over the whole step, so it's the
+   * most the database can have added to the step. The cross-probe sentence (F5) is capped by it.
+   */
+  readonly stepExtraMs: ReadonlyMap<string, number>;
 }
 
-/** The database findings of one flow, from the runs both sides completed. */
+/**
+ * The database findings of one flow, from the runs both sides completed. Runs
+ * without query data are left out; with none on a side, there are no findings.
+ */
 export function queryFindings(
   flow: string,
   base: readonly RunMetrics[],
@@ -39,7 +57,9 @@ export function queryFindings(
   // Results saved before M7, or an app without a database, have no queries: nothing to compare.
   const baseQueries = queriesOf(base);
   const prQueries = queriesOf(pr);
-  if (baseQueries === undefined || prQueries === undefined) return { findings: [], perFlow: false };
+  if (baseQueries === undefined || prQueries === undefined) {
+    return { findings: [], perFlow: false, stepExtraMs: new Map() };
+  }
 
   // One run without step markers means no run's steps can be lined up with it.
   const perFlow = [...baseQueries, ...prQueries].some((queries) => queries.perFlow === true);
@@ -49,17 +69,17 @@ export function queryFindings(
   const prRuns = prQueries.map(stepsOf);
 
   const findings: Finding[] = [];
+  const stepExtraMs = new Map<string, number>();
   for (const step of stepNames([...baseRuns, ...prRuns])) {
-    findings.push(
-      ...stepFindings(
-        flow,
-        step,
-        baseRuns.map((steps) => stepOf(steps, step)),
-        prRuns.map((steps) => stepOf(steps, step)),
-      ),
+    const base = baseRuns.map((steps) => stepOf(steps, step));
+    const pr = prRuns.map((steps) => stepOf(steps, step));
+    findings.push(...stepFindings(flow, step, base, pr, perFlow));
+    stepExtraMs.set(
+      step,
+      Math.max(0, tenth(median(pr.map((s) => s.ms)) - median(base.map((s) => s.ms)))),
     );
   }
-  return { findings, perFlow };
+  return { findings, perFlow, stepExtraMs };
 }
 
 /** How many queries a run made in all. */
@@ -67,10 +87,14 @@ export function totalQueries(queries: RunQueries): number {
   return queries.steps.reduce((sum, step) => sum + countOf(step.queries), 0);
 }
 
-/** Each run's queries, or undefined when there are no runs or one of them has none recorded. */
+/**
+ * The queries of the runs that recorded them, or undefined when no run did. A run has none
+ * when its database log couldn't be read; one such run must not switch the whole flow's
+ * database check off, so it's simply left out.
+ */
 function queriesOf(runs: readonly RunMetrics[]): RunQueries[] | undefined {
   const queries = runs.flatMap((run) => (run.queries === undefined ? [] : [run.queries]));
-  return runs.length > 0 && queries.length === runs.length ? queries : undefined;
+  return queries.length > 0 ? queries : undefined;
 }
 
 /**
@@ -122,40 +146,88 @@ function stepOf(steps: readonly StepQueries[], step: string): StepQueries {
   return steps.find((s) => s.step === step) ?? { step, queries: [], ms: 0 };
 }
 
+/** A step's queries of one shape on each side: how often each run ran it. */
+interface ShapeCounts {
+  readonly sql: string;
+  readonly base: readonly number[];
+  readonly pr: readonly number[];
+}
+
+/**
+ * The shapes of a step that are N+1 queries (D3.2).
+ *
+ * A **candidate** is a shape every PR run ran 5 or more times, where no base
+ * run ran it more than once. That alone isn't enough: a PR that only rewrites
+ * a query that already ran in a loop (another column, another ORDER BY) makes
+ * a "new" shape that runs many times where base never ran it, without adding
+ * a single query. So a candidate is **not** an N+1 when it merely replaces a
+ * loop base already had:
+ *
+ * - `lost` is how many looped queries base ran that the PR no longer runs:
+ *   over the shapes every base run ran 2 or more times, the smallest base
+ *   count minus the largest PR count (when that's above 0).
+ * - Each candidate `added` its smallest PR count minus its largest base count.
+ *   The candidates are taken largest first. If `added - lost` is at least 4
+ *   (what turning 1 query into 5 adds), the candidate is an N+1: it added a
+ *   loop beyond anything base lost. Otherwise it's the rewrite of a lost
+ *   loop, and `lost` is reduced by `added`, so one lost loop excuses one
+ *   rewrite, not two.
+ *
+ * Only looped queries count as lost. Single queries the PR removed elsewhere
+ * in the step never hide an N+1, and single queries it added never make one.
+ *
+ * When a rewritten loop and a really new loop run equally often, nothing
+ * tells them apart, so the one finding may name either shape.
+ */
+function nPlusOneShapes(shapes: readonly ShapeCounts[]): Set<string> {
+  let lost = 0;
+  for (const shape of shapes) {
+    const fewestBase = Math.min(...shape.base);
+    if (fewestBase > N_PLUS_ONE_BASE) lost += Math.max(0, fewestBase - Math.max(...shape.pr));
+  }
+  const candidates = shapes
+    .filter(
+      (shape) =>
+        Math.min(...shape.pr) >= N_PLUS_ONE_MIN && Math.max(...shape.base) <= N_PLUS_ONE_BASE,
+    )
+    .map((shape) => ({ sql: shape.sql, added: Math.min(...shape.pr) - Math.max(...shape.base) }))
+    .sort((a, b) => b.added - a.added || (a.sql < b.sql ? -1 : 1));
+  const found = new Set<string>();
+  for (const { sql, added } of candidates) {
+    if (added - lost >= N_PLUS_ONE_MIN - 1) found.add(sql);
+    else lost = Math.max(0, lost - added);
+  }
+  return found;
+}
+
 function stepFindings(
   flow: string,
   step: string,
   base: readonly StepQueries[],
   pr: readonly StepQueries[],
+  /** The step is a whole flow added up (a step marker was missing): no N+1 can be judged. */
+  merged: boolean,
 ): Finding[] {
   const find = (side: readonly StepQueries[], sql: string): (QueryCount | undefined)[] =>
     side.map((s) => s.queries.find((q) => q.sql === sql));
   const shapes = [...new Set([...base, ...pr].flatMap((s) => s.queries.map((q) => q.sql)))].sort();
   const findings: Finding[] = [];
 
-  // How many more queries the step ran in all: the PR's quietest run against base's busiest.
-  const grewBy =
-    Math.min(...pr.map((s) => countOf(s.queries))) -
-    Math.max(...base.map((s) => countOf(s.queries)));
-
-  const nPlusOne = new Set<string>();
+  const nPlusOne = merged
+    ? new Set<string>()
+    : nPlusOneShapes(
+        shapes.map((sql) => ({
+          sql,
+          base: find(base, sql).map((q) => q?.count ?? 0),
+          pr: find(pr, sql).map((q) => q?.count ?? 0),
+        })),
+      );
   for (const sql of shapes) {
+    if (!nPlusOne.has(sql)) continue;
     const b = find(base, sql);
     const p = find(pr, sql);
     const baseCounts = b.map((q) => q?.count ?? 0);
     const prCounts = p.map((q) => q?.count ?? 0);
-    // A PR that only rewrites a query that already ran many times (another column, another
-    // ORDER BY) makes a "new" shape that runs 5 or more times where base never ran it, without
-    // adding a single query. That isn't an N+1, so the step's total must have grown as well:
-    // by at least the 4 queries that turning 1 into 5 adds.
-    if (
-      Math.min(...prCounts) < N_PLUS_ONE_MIN ||
-      Math.max(...baseCounts) > N_PLUS_ONE_BASE ||
-      grewBy < N_PLUS_ONE_MIN - 1
-    ) {
-      continue;
-    }
-    nPlusOne.add(sql);
     const baseMs = b.map((q) => q?.ms ?? 0);
     const prMs = p.map((q) => q?.ms ?? 0);
     const route = agreedRoute(p);
@@ -181,9 +253,19 @@ function stepFindings(
     more >= 1 &&
     (more >= QUERY_COUNT_MIN || more >= QUERY_COUNT_SHARE * Math.max(...baseCounts))
   ) {
-    // The step's own time, less the time of the shapes left out.
-    const restMs = (s: StepQueries): number =>
-      Math.max(0, s.ms - s.queries.reduce((sum, q) => (nPlusOne.has(q.sql) ? sum + q.ms : sum), 0));
+    // The step's own time, less the time of the shapes left out. Each shape's time runs from
+    // its first query to its last, so two N+1 loops that take turns (ratings, then stock, per
+    // product) each cover the other's queries, and subtracting both can take away more than
+    // the step took. The remaining queries' own times are then the better figure.
+    const restMs = (s: StepQueries): number => {
+      const sum = (queries: readonly QueryCount[]): number =>
+        queries.reduce((total, q) => total + q.ms, 0);
+      const reported = sum(s.queries.filter((q) => nPlusOne.has(q.sql)));
+      const left = s.ms - reported;
+      // The N+1 shapes overlapped the others, so their own times add up to more than the
+      // step's: only then fall back to the remaining shapes' own times.
+      return left >= 0 ? left : Math.min(s.ms, sum(rest(s)));
+    };
     const baseMs = base.map(restMs);
     const prMs = pr.map(restMs);
     const route = agreedRoute(pr.flatMap(rest));
@@ -228,6 +310,10 @@ function extra(
 ): { readonly extraQueries: number; readonly extraMs: number } {
   return {
     extraQueries: Math.max(0, Math.round(median(prCounts) - median(baseCounts))),
-    extraMs: Math.max(0, Math.round((median(prMs) - median(baseMs)) * 10) / 10),
+    extraMs: Math.max(0, tenth(median(prMs) - median(baseMs))),
   };
+}
+
+function tenth(value: number): number {
+  return Math.round(value * 10) / 10;
 }

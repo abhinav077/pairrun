@@ -406,18 +406,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     floorsFrom(result.config.thresholds),
   );
   const { dropPairs } = analyzed;
-  // The app has a database, but its queries couldn't be counted (D3): say why.
-  const probe = result.databaseProbe;
-  const analysis: ComparisonAnalysis =
-    probe === undefined || probe.on
-      ? analyzed.analysis
-      : {
-          ...analyzed.analysis,
-          notes: [
-            ...analyzed.analysis.notes,
-            `Database queries weren't counted${probe.reason === undefined ? '.' : `: ${probe.reason}`}`,
-          ],
-        };
+  const analysis = withProbeNote(analyzed.analysis, result.databaseProbe);
   const resets = comparison.runs.flatMap((run) =>
     run.kind === 'timing' && run.resetMs !== undefined ? [run.resetMs] : [],
   );
@@ -441,6 +430,26 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     blockedHosts: blockedHosts(comparison.runs),
   };
   return print(args, io, analysis, context, json);
+}
+
+/**
+ * The analysis, with a note when the app has a database but its queries
+ * couldn't be counted (D3): the comment then has no database rows, and without
+ * the note nothing would say why. `probe` is undefined when the app has no
+ * database; then, and when the probe is on, the analysis is returned as it is.
+ */
+export function withProbeNote(
+  analysis: ComparisonAnalysis,
+  probe: { readonly on: boolean; readonly reason?: string } | undefined,
+): ComparisonAnalysis {
+  if (probe === undefined || probe.on) return analysis;
+  return {
+    ...analysis,
+    notes: [
+      ...analysis.notes,
+      `Database queries weren't counted${probe.reason === undefined ? '.' : `: ${probe.reason}`}`,
+    ],
+  };
 }
 
 /**
@@ -500,7 +509,8 @@ function blockedHosts(runs: readonly RunRecord[]): string[] {
   return [...new Set(runs.flatMap((run) => run.blockedHosts))].sort();
 }
 
-function analysisJson(analysis: ComparisonAnalysis): Record<string, unknown> {
+/** The analysis as it is saved in result.json and printed by `--json`. */
+export function analysisJson(analysis: ComparisonAnalysis): Record<string, unknown> {
   return {
     outcome: analysis.outcome,
     ...(analysis.appFailure === undefined ? {} : { appFailure: analysis.appFailure }),
@@ -670,12 +680,24 @@ function findingLine(finding: Finding): string {
   const subject =
     finding.type === 'transfer-size' || finding.type === 'more-queries'
       ? ''
-      : `: ${shorten(finding.subject, 200)}`;
+      : finding.type === 'query-n-plus-one'
+        ? `: ${shortenMiddle(finding.subject, 200)}`
+        : `: ${shorten(finding.subject, 200)}`;
   return `${icon} ${what} in "${where}"${subject}${change}`;
 }
 
 function shorten(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * A long query cut in the middle, keeping its last 40 characters: the end of a
+ * long query's shape is its FROM and WHERE part, or the `#hash` that tells it
+ * from other long queries. Cut at the end, two such queries would read the same.
+ */
+function shortenMiddle(text: string, max: number): string {
+  const tail = 40;
+  return text.length > max ? `${text.slice(0, max - tail - 3)} … ${text.slice(-tail)}` : text;
 }
 
 /**

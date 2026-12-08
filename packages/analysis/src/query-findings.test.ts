@@ -53,6 +53,11 @@ describe('queryFindings', () => {
     );
     expect(queryFindings('browse', base, pr)).toEqual({
       perFlow: false,
+      // The shop step's queries took 14.4 ms where base's took 0.8 ms.
+      stepExtraMs: new Map([
+        ['open shop', 13.6],
+        ['open cart', 0],
+      ]),
       findings: [
         {
           type: 'query-n-plus-one',
@@ -70,18 +75,84 @@ describe('queryFindings', () => {
     });
   });
 
-  it("doesn't call a rewritten query an N+1: the step ran no more queries than before", () => {
+  describe('a rewritten loop is not an N+1', () => {
     // Base already ran one query per product; the PR only added a column to it.
     const before = 'SELECT stars FROM ratings WHERE product_id = ?';
     const after = 'SELECT stars, votes FROM ratings WHERE product_id = ?';
-    const base = thrice(step('open shop', [PRODUCTS, { sql: before, count: 24 }]));
-    const pr = thrice(step('open shop', [PRODUCTS, { sql: after, count: 24 }]));
-    expect(queryFindings('browse', base, pr).findings).toEqual([]);
-    // Two more queries in all is still not the 4 that turning 1 query into 5 adds.
-    const twoMore = thrice(
-      step('open shop', [PRODUCTS, CART, CART + ' -- 2', { sql: after, count: 24 }]),
-    );
-    expect(queryFindings('browse', base, twoMore).findings).toEqual([]);
+    const STOCK = 'SELECT * FROM stock WHERE product_id = ?';
+    const singles = (count: number, from = 0): QuerySpec[] =>
+      Array.from({ length: count }, (_, i) => `SELECT ${String(from + i)}`);
+    const types = (base: RunMetrics[], pr: RunMetrics[]): [string, string][] =>
+      queryFindings('browse', base, pr).findings.map((f) => [f.type, f.subject]);
+
+    it("doesn't report a query that only replaces a loop base already ran", () => {
+      // 24 of the old shape gone, 24 of the new one: nothing was added.
+      const base = thrice(step('open shop', [PRODUCTS, { sql: before, count: 24 }]));
+      const pr = thrice(step('open shop', [PRODUCTS, { sql: after, count: 24 }]));
+      expect(queryFindings('browse', base, pr).findings).toEqual([]);
+    });
+
+    it("doesn't let unrelated new queries turn the rewrite into an N+1", () => {
+      const base = thrice(step('open shop', [PRODUCTS, { sql: before, count: 24 }]));
+      // 4 more queries on 25 is under both of D3.1's limits: nothing at all.
+      const fourMore = thrice(
+        step('open shop', [PRODUCTS, ...singles(4), { sql: after, count: 24 }]),
+      );
+      expect(queryFindings('browse', base, fourMore).findings).toEqual([]);
+      // On a smaller step the same 4 are 36% more: a warning for them, still no N+1.
+      const small = thrice(step('open shop', [PRODUCTS, { sql: before, count: 10 }]));
+      const smallPr = thrice(
+        step('open shop', [PRODUCTS, ...singles(4), { sql: after, count: 10 }]),
+      );
+      expect(queryFindings('browse', small, smallPr).findings).toMatchObject([
+        { type: 'more-queries', verdict: 'warning', base: '11×', extraQueries: 4 },
+      ]);
+    });
+
+    it('still reports an N+1 when the PR removed single queries elsewhere in the step', () => {
+      // 30 single queries; the PR drops 5 of them and adds a loop of 5. The step's total
+      // didn't grow, but a single query that's gone was never the loop's older version.
+      const base = thrice(step('open shop', singles(30)));
+      const pr = thrice(step('open shop', [...singles(25), { sql: RATINGS, count: 5 }]));
+      expect(types(base, pr)).toEqual([['query-n-plus-one', RATINGS]]);
+      // The same with a long loop and most of the step's other queries removed.
+      const long = thrice(step('open shop', [...singles(9), { sql: RATINGS, count: 24 }]));
+      expect(types(base, long)).toEqual([['query-n-plus-one', RATINGS]]);
+    });
+
+    it('lets one lost loop excuse one new shape, not two', () => {
+      const base = thrice(step('open shop', [PRODUCTS, { sql: before, count: 10 }]));
+      // The rewrite, and a really new loop of the same length: one finding, not two. With
+      // equal counts nothing tells the two apart, so the first by its text (the stock query) is taken as the rewrite.
+      const same = thrice(
+        step('open shop', [PRODUCTS, { sql: after, count: 10 }, { sql: STOCK, count: 10 }]),
+      );
+      expect(types(base, same)).toEqual([['query-n-plus-one', after]]);
+      // A longer new loop is more than base lost, so it is the N+1, and the rewrite is excused.
+      const longer = thrice(
+        step('open shop', [PRODUCTS, { sql: after, count: 10 }, { sql: RATINGS, count: 24 }]),
+      );
+      expect(types(base, longer)).toEqual([['query-n-plus-one', RATINGS]]);
+      expect(queryFindings('browse', base, longer).findings).toMatchObject([
+        { base: '0×', pr: '24×', extraQueries: 24 },
+      ]);
+    });
+
+    it('counts a loop as lost only by what the PR no longer runs', () => {
+      // Base's loop of 10 is still there in the PR, so the new loop replaces nothing.
+      const base = thrice(step('open shop', [{ sql: before, count: 10 }]));
+      const pr = thrice(
+        step('open shop', [
+          { sql: before, count: 10 },
+          { sql: RATINGS, count: 10 },
+        ]),
+      );
+      expect(types(base, pr)).toEqual([['query-n-plus-one', RATINGS]]);
+      // A loop of 4 rewritten into one of 5 added a single query: not an N+1.
+      const four = thrice(step('open shop', [{ sql: before, count: 4 }]));
+      const five = thrice(step('open shop', [{ sql: after, count: 5 }]));
+      expect(types(four, five)).toEqual([['more-queries', 'Database queries']]);
+    });
   });
 
   it('ignores one odd run on either side', () => {
@@ -197,6 +268,34 @@ describe('queryFindings', () => {
     ]);
   });
 
+  it("doesn't take more than the step's time away when two N+1 loops take turns", () => {
+    // Per product: a ratings query, then a stock query. Each shape's time runs from its first
+    // query to its last, so each covers the other's queries: 47 ms each in a step of 49 ms.
+    const STOCK = 'SELECT * FROM stock WHERE product_id = ?';
+    const base = thrice(step('open shop', [{ sql: PRODUCTS, ms: 1 }], 1));
+    const pr = thrice(
+      step(
+        'open shop',
+        [
+          { sql: PRODUCTS, ms: 1 },
+          { sql: CART, ms: 1 },
+          { sql: RATINGS, count: 24, ms: 47 },
+          { sql: STOCK, count: 24, ms: 47 },
+        ],
+        50,
+      ),
+    );
+    const { findings, stepExtraMs } = queryFindings('browse', base, pr);
+    expect(findings).toMatchObject([
+      { type: 'query-n-plus-one', subject: RATINGS, extraMs: 47 },
+      { type: 'query-n-plus-one', subject: STOCK, extraMs: 47 },
+      // 50 − 47 − 47 is below zero; the two queries left took 2 ms themselves.
+      { type: 'more-queries', base: '1× · 1 ms', pr: '2× · 2 ms', extraMs: 1 },
+    ]);
+    // The step as a whole took 49 ms longer, not 47 + 47 + 1.
+    expect(stepExtraMs.get('open shop')).toBe(49);
+  });
+
   it('compares the whole flow when a step marker was missing in any run', () => {
     const base = thrice(
       step('open shop', [PRODUCTS, { sql: RATINGS, route: ROUTE }]),
@@ -217,33 +316,74 @@ describe('queryFindings', () => {
         },
       },
     ];
-    const { findings, perFlow } = queryFindings('browse', base, pr);
+    const { findings, perFlow, stepExtraMs } = queryFindings('browse', base, pr);
     expect(perFlow).toBe(true);
+    // The first PR run's two steps ran the ratings query 12 times each: 24 in the whole flow,
+    // like the second run, against base's 1. In one step that would be an N+1; added up over
+    // a flow it can't be told from a query added to each step, so it's only "more queries".
     expect(findings).toEqual([
       {
-        type: 'query-n-plus-one',
+        type: 'more-queries',
         flow: 'browse',
         step: '',
-        verdict: 'regression',
-        subject: RATINGS,
-        // The first PR run's two steps ran it 12 times each: 24 in the whole flow, like the
-        // second run. Those two steps name different requests, so the finding names none.
-        base: '1×',
-        pr: '24× · 12 ms',
-        extraQueries: 23,
-        extraMs: 11.8,
+        verdict: 'warning',
+        subject: 'Database queries',
+        base: '3×',
+        pr: '25× · 12 ms',
+        extraQueries: 22,
+        extraMs: 11.6,
       },
+    ]);
+    expect(stepExtraMs).toEqual(new Map([['', 11.6]]));
+  });
+
+  it("doesn't call a query added once to each of 5 steps an N+1 when a marker was lost", () => {
+    const NOTIFICATIONS = 'SELECT count(*) FROM notifications WHERE user_id = ?';
+    const names = ['a', 'b', 'c', 'd', 'e'];
+    const steps = (extra: boolean): StepQueries[] =>
+      names.map((name) =>
+        step(name, [{ sql: PRODUCTS, count: 3 }, ...(extra ? [NOTIFICATIONS] : [])]),
+      );
+    const pr = thrice(...steps(true));
+    // Per step it's one more query on three: five warnings, nothing that blocks.
+    const perStep = queryFindings('browse', thrice(...steps(false)), pr);
+    expect(perStep.findings.map((f) => [f.type, f.step])).toEqual(
+      names.map((name) => ['more-queries', name]),
+    );
+    // One base run lost a marker: the flow is added up, where the query runs 5 times.
+    const lost: RunMetrics = {
+      cls: 0,
+      requests: 0,
+      queries: { steps: [step('', [{ sql: PRODUCTS, count: 15 }])], perFlow: true },
+    };
+    const merged = queryFindings('browse', [...thrice(...steps(false)), lost], pr);
+    expect(merged.perFlow).toBe(true);
+    expect(merged.findings).toMatchObject([
+      { type: 'more-queries', verdict: 'warning', step: '', base: '15× · 1 ms', pr: '20× · 2 ms' },
     ]);
   });
 
   it('finds nothing without query data on both sides', () => {
     const loop = thrice(step('', [{ sql: RATINGS, count: 24 }]));
     const none: RunMetrics[] = [{ cls: 0, requests: 0 }];
-    expect(queryFindings('browse', none, loop)).toEqual({ findings: [], perFlow: false });
+    expect(queryFindings('browse', none, loop)).toEqual({
+      findings: [],
+      perFlow: false,
+      stepExtraMs: new Map(),
+    });
     expect(queryFindings('browse', loop, none).findings).toEqual([]);
     expect(queryFindings('browse', [], loop).findings).toEqual([]);
-    // One run without queries is enough: its counts can't be compared.
-    expect(queryFindings('browse', thrice(step('', [])), [...loop, ...none]).findings).toEqual([]);
+  });
+
+  it("leaves out a run without query data: it doesn't switch the check off", () => {
+    const loop = thrice(step('', [{ sql: RATINGS, count: 24 }]));
+    const none: RunMetrics = { cls: 0, requests: 0 };
+    expect(queryFindings('browse', thrice(step('', [])), [...loop, none]).findings).toMatchObject([
+      { type: 'query-n-plus-one', base: '0×', pr: '24×' },
+    ]);
+    expect(queryFindings('browse', [none, ...thrice(step('', []))], loop).findings).toMatchObject([
+      { type: 'query-n-plus-one' },
+    ]);
   });
 
   it('adds up a run', () => {
@@ -309,6 +449,28 @@ describe('crossProbeLink (F5)', () => {
     expect(crossProbeLink('browse', 'open shop', [lcp()], [nPlusOne(), more])).toMatchObject({
       extraQueries: 25,
       extraMs: 14.6,
+    });
+  });
+
+  it("never counts more time than the step's own queries took longer", () => {
+    // Two loops that take turns: each finding's 47 ms covers the other's queries.
+    const turns = [
+      nPlusOne({ extraQueries: 24, extraMs: 47 }),
+      nPlusOne({ subject: CART, extraQueries: 24, extraMs: 47 }),
+    ];
+    const slow = (ms: number): TimingResult => lcp({ base: 1000, shift: Math.log(1 + ms / 1000) });
+    // Added up they'd be 94 ms, over half of +150 ms. The step took 49 ms longer: no link.
+    expect(crossProbeLink('browse', 'open shop', [slow(150)], turns)).toMatchObject({
+      extraMs: 94,
+    });
+    expect(crossProbeLink('browse', 'open shop', [slow(150)], turns, 49)).toBeUndefined();
+    expect(crossProbeLink('browse', 'open shop', [slow(80)], turns, 49)).toMatchObject({
+      extraQueries: 48,
+      extraMs: 49,
+    });
+    // The step's growth is only a cap: it never raises the findings' own time.
+    expect(crossProbeLink('browse', 'open shop', [lcp()], [nPlusOne()], 500)).toMatchObject({
+      extraMs: 13.6,
     });
   });
 
@@ -380,16 +542,46 @@ describe('crossProbeLink (F5)', () => {
 });
 
 describe('analyzeComparison with database queries', () => {
+  const STOCK = 'SELECT * FROM stock WHERE product_id = ?';
+  /** The same runs, with the queries taken out of those `drop` picks: a log that couldn't be read. */
+  const withoutQueries = (all: SampleRun[], drop: (run: SampleRun) => boolean): SampleRun[] =>
+    all.map((r) => {
+      if (!drop(r)) return r;
+      const metrics: RunMetrics = { ...r.metrics };
+      delete (metrics as { queries?: unknown }).queries;
+      return { ...r, metrics };
+    });
+
   /** 12 pairs of "browse": the PR's "open shop" step runs the ratings query 24 times, and loads `slower` ms later. */
-  const runs = (options: { slower: number; perFlow?: boolean; loadStep?: string }): SampleRun[] => {
+  const runs = (options: {
+    slower: number;
+    perFlow?: boolean;
+    loadStep?: string;
+    /** A second loop in the shop step that takes turns with the first (see `turns`). */
+    turns?: boolean;
+  }): SampleRun[] => {
     const metrics = (side: 'base' | 'pr', pair: number): RunMetrics => {
       const loop = side === 'pr';
       // A little spread, different on each side, so the paired test has something to rank.
       const wobble = 1 + (((loop ? 3 : 1) * pair) % 5) / 1000;
-      const shop = step('open shop', [
-        PRODUCTS,
-        { sql: RATINGS, count: loop ? 24 : 1, ms: loop ? 14.2 : 0.6, route: ROUTE },
-      ]);
+      const shop =
+        options.turns === true
+          ? // Each loop's 47 ms covers the other's queries; the step itself took 49 ms.
+            step(
+              'open shop',
+              loop
+                ? [
+                    { sql: PRODUCTS, ms: 1 },
+                    { sql: RATINGS, count: 24, ms: 47 },
+                    { sql: STOCK, count: 24, ms: 47 },
+                  ]
+                : [{ sql: PRODUCTS, ms: 1 }],
+              loop ? 50 : 1,
+            )
+          : step('open shop', [
+              PRODUCTS,
+              { sql: RATINGS, count: loop ? 24 : 1, ms: loop ? 14.2 : 0.6, route: ROUTE },
+            ]);
       const cart = step('open cart', [CART]);
       return {
         // 200 ms, so the 20 ms the loop adds is 10%: clear of LCP's 5% floor.
@@ -477,26 +669,103 @@ describe('analyzeComparison with database queries', () => {
     expect(analysis.links).toEqual([]);
   });
 
-  it('says when a missing step marker made it compare the whole flow', () => {
-    const analysis = analyzeComparison(runs({ slower: 20, perFlow: true }), { seed: 'test' });
-    expect(analysis.findings).toMatchObject([{ type: 'query-n-plus-one', step: '', base: '1×' }]);
+  it("caps the link's time at the step's own, when two loops take turns", () => {
+    // 94 ms added up, but the step's queries took 49 ms longer: under half of +150 ms.
+    const far = analyzeComparison(runs({ slower: 150, turns: true }), { seed: 'test' });
+    expect(far.findings.map((f) => f.type)).toEqual(['query-n-plus-one', 'query-n-plus-one']);
+    expect(far.links).toEqual([]);
+    const near = analyzeComparison(runs({ slower: 80, turns: true }), { seed: 'test' });
+    expect(near.links).toMatchObject([{ step: 'open shop', extraQueries: 48, extraMs: 49 }]);
+  });
+
+  it('says when a missing step marker made it compare the whole flow, and blocks on no N+1', () => {
+    const analysis = analyzeComparison(runs({ slower: 0, perFlow: true }), { seed: 'test' });
+    expect(analysis.findings).toMatchObject([
+      { type: 'more-queries', verdict: 'warning', step: '', base: '3× · 1 ms', pr: '26× · 15 ms' },
+    ]);
+    expect(analysis.outcome).toBe('pass');
     expect(analysis.notes).toEqual([
-      '"browse": a step marker was missing from the database log in at least one run, so its queries were compared for the whole flow, not per step.',
+      '"browse": a step marker was missing from the database log in at least one run, so its queries were compared for the whole flow, not per step. N+1 queries can\'t be judged that way; extra queries show as a warning.',
     ]);
     // The finding is no longer in the step the page loaded in.
-    expect(analysis.links).toEqual([]);
+    expect(analyzeComparison(runs({ slower: 20, perFlow: true }), { seed: 'test' }).links).toEqual(
+      [],
+    );
+  });
+
+  it('still finds the N+1 when one run has no query data, and says that run was left out', () => {
+    const all = withoutQueries(runs({ slower: 0 }), (r) => r.side === 'pr' && r.pair === 7);
+    const analysis = analyzeComparison(all, { seed: 'test' });
+    expect(analysis.outcome).toBe('regression');
+    expect(analysis.findings).toMatchObject([{ type: 'query-n-plus-one', verdict: 'regression' }]);
+    // The Queries row is over the 11 pairs that were compared.
+    expect(analysis.results.filter((r) => r.kind === 'count' && r.metric === 'Queries')).toEqual([
+      expect.objectContaining({ runs: 11, base: 3, pr: 26 }),
+    ]);
+    expect(analysis.notes).toEqual([
+      '"browse": the database log couldn\'t be read in 1 of 24 runs. That run was left out, so its database queries were compared over 11 of 12 pairs.',
+    ]);
+    // Two runs, of different pairs: both pairs go.
+    const two = withoutQueries(
+      runs({ slower: 0 }),
+      (r) => (r.side === 'pr' && r.pair === 7) || (r.side === 'base' && r.pair === 2),
+    );
+    expect(analyzeComparison(two, { seed: 'test' }).notes).toEqual([
+      '"browse": the database log couldn\'t be read in 2 of 24 runs. Those runs were left out, so its database queries were compared over 10 of 12 pairs.',
+    ]);
+  });
+
+  it('says so when no pair has the queries of both sides', () => {
+    const all = withoutQueries(runs({ slower: 0 }), (r) => r.side === 'pr');
+    const analysis = analyzeComparison(all, { seed: 'test' });
+    expect(analysis.findings).toEqual([]);
+    expect(analysis.results.filter((r) => r.kind === 'count').map((r) => r.metric)).toEqual([
+      'Requests',
+    ]);
+    expect(analysis.notes).toEqual([
+      "\"browse\": the database log couldn't be read in 12 of 24 runs. No pair had both sides' queries, so its database queries weren't compared.",
+    ]);
+  });
+
+  it("says so when one flow lost every run's queries while another flow has them", () => {
+    const browse = withoutQueries(runs({ slower: 0 }), () => true);
+    const other = runs({ slower: 0 }).map((run) => ({ ...run, flow: 'checkout' }));
+    const analysis = analyzeComparison([...browse, ...other], { seed: 'test' });
+    expect(analysis.notes).toContain(
+      "\"browse\": the database log couldn't be read in 24 of 24 runs. No pair had both sides' queries, so its database queries weren't compared.",
+    );
+  });
+
+  it("doesn't block on a database finding seen in only one run per side", () => {
+    // Quick mode with one run: "in every PR run and no base run" is then just one difference,
+    // which a background job could make.
+    const one = analyzeComparison(runs({ slower: 0 }).slice(0, 2), { seed: 't', mode: 'quick' });
+    expect(one.findings).toMatchObject([{ type: 'query-n-plus-one', verdict: 'warning' }]);
+    expect(one.outcome).toBe('pass');
+    expect(one.notes).toEqual([
+      '"browse": its database queries could be compared on only 1 run per side, which can\'t be checked against a second run, so its database findings are warnings and don\'t block.',
+    ]);
+    // Two runs per side are enough to block.
+    const two = analyzeComparison(runs({ slower: 0 }).slice(0, 4), { seed: 't', mode: 'quick' });
+    expect(two.findings).toMatchObject([{ type: 'query-n-plus-one', verdict: 'regression' }]);
+    expect(two.outcome).toBe('regression');
+    expect(two.notes).toEqual([]);
+    // A full run where only one pair has query data left: the same.
+    const left = withoutQueries(runs({ slower: 0 }), (r) => r.side === 'pr' && r.pair > 0);
+    const full = analyzeComparison(left, { seed: 'test' });
+    expect(full.findings).toMatchObject([{ type: 'query-n-plus-one', verdict: 'warning' }]);
+    expect(full.outcome).toBe('pass');
+    expect(full.notes).toHaveLength(2);
   });
 
   it('adds no Queries row for results saved before M7', () => {
-    const old = runs({ slower: 0 }).map((r) => {
-      const metrics: RunMetrics = { ...r.metrics };
-      delete (metrics as { queries?: unknown }).queries;
-      return { ...r, metrics };
-    });
+    const old = withoutQueries(runs({ slower: 0 }), () => true);
     const analysis = analyzeComparison(old, { seed: 'test' });
     expect(analysis.results.filter((r) => r.kind === 'count').map((r) => r.metric)).toEqual([
       'Requests',
     ]);
     expect(analysis.findings).toEqual([]);
+    // Nothing went wrong there, so there's nothing to say.
+    expect(analysis.notes).toEqual([]);
   });
 });

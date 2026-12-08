@@ -8,11 +8,17 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { compareRefs, UsageError, type CompareRefsOptions } from './compare-refs.js';
+import {
+  compareRefs,
+  processStart,
+  takeLock,
+  UsageError,
+  type CompareRefsOptions,
+} from './compare-refs.js';
 
 const CONFIG = `version: 1
 app:
@@ -34,6 +40,39 @@ const BROKEN = `console.error('the tiny app is broken');
 process.exit(1);
 `;
 
+/** The tiny app's config with a flow file, a login and a build of its own. */
+function config(extra: { flow?: string; setup?: string; build?: string }): string {
+  return [
+    'version: 1',
+    'app:',
+    '  start: node server.mjs',
+    '  ready: /healthz',
+    ...(extra.build === undefined ? [] : [`  build: ${JSON.stringify(extra.build)}`]),
+    ...(extra.setup === undefined ? [] : ['auth:', `  setup: ${extra.setup}`]),
+    'flows:',
+    extra.flow === undefined ? '  - url: /' : `  - ${extra.flow}`,
+    '',
+  ].join('\n');
+}
+
+// Flow files get pairrun's `test` from where its module hook puts it: Vitest's
+// own module loader bypasses the hook that answers `import … from '@playwright/test'`.
+const TEST_API = "const { test } = globalThis[Symbol.for('pairrun.flowApi')];";
+
+const HOME_FLOW = `${TEST_API}
+test('home', async ({ page }) => {
+  await page.goto('/');
+});
+`;
+
+// A login that starts a call without `await`, which then fails.
+const STRAY_SETUP = `${TEST_API}
+test('log in', async () => {
+  void Promise.reject(new Error('the login forgot an await'));
+  await new Promise((done) => setTimeout(done, 100));
+});
+`;
+
 let root = '';
 let repo = '';
 let cache = '';
@@ -51,6 +90,7 @@ function git(...args: string[]): string {
 }
 
 function write(file: string, text: string): void {
+  mkdirSync(dirname(join(repo, file)), { recursive: true });
   writeFileSync(join(repo, file), text);
 }
 
@@ -92,6 +132,32 @@ beforeAll(() => {
   git('switch', '--quiet', '--create', 'fixed');
   write('server.mjs', SERVER);
   git('commit', '--quiet', '--no-gpg-sign', '--all', '-m', 'fix it');
+
+  const branch = (name: string, from: string, files: Record<string, string>): void => {
+    git('switch', '--quiet', '--create', name, from);
+    for (const [file, text] of Object.entries(files)) write(file, text);
+    git('add', '--all', '.');
+    git('commit', '--quiet', '--no-gpg-sign', '-m', name);
+  };
+  // A flow file, and a PR that renames it while pairrun.yml still lists the old name.
+  branch('with-flow', 'main', {
+    'pairrun.yml': config({ flow: 'perf/home.spec.mjs' }),
+    'perf/home.spec.mjs': HOME_FLOW,
+  });
+  git('switch', '--quiet', '--create', 'renamed-flow');
+  git('mv', 'perf/home.spec.mjs', 'perf/home.flow.mjs');
+  git('commit', '--quiet', '--no-gpg-sign', '-m', 'rename the flow');
+  // pairrun.yml listing a flow file neither commit has.
+  branch('missing-flow', 'main', { 'pairrun.yml': config({ flow: 'perf/nope.spec.mjs' }) });
+  // A login with a stray error.
+  branch('stray-login', 'main', {
+    'pairrun.yml': config({ setup: 'perf/login.setup.mjs' }),
+    'perf/login.setup.mjs': STRAY_SETUP,
+  });
+  // A build that takes a minute, to stop with Ctrl-C.
+  branch('slow-build', 'main', {
+    'pairrun.yml': config({ build: 'node -e "setTimeout(() => {}, 60000)"' }),
+  });
   git('switch', '--quiet', 'main');
 });
 
@@ -164,4 +230,92 @@ describe('compareRefs', () => {
     expect(result.kind).toBe('pr-failed');
     expect(readdirSync(workDir())).toEqual([]);
   }, 120_000);
+
+  it("reports a PR that breaks a flow file as the PR's result, and a flow neither has as a config error", async () => {
+    const result = await compareRefs(options('with-flow', 'renamed-flow'));
+    expect(result.kind).toBe('pr-failed');
+    if (result.kind !== 'pr-failed') return;
+    expect(result.stage).toBe('run');
+    expect(result.message).toMatch(/couldn't load the PR's flows: .*home\.spec\.mjs/);
+
+    await expect(compareRefs(options('missing-flow', 'missing-flow'))).rejects.toThrow(
+      /Neither commit's flows can be loaded/,
+    );
+    expect(readdirSync(workDir())).toEqual([]);
+  }, 120_000);
+
+  it("fails the login on an error auth.setup didn't await, and still cleans up", async () => {
+    // Vitest's own handlers would report the stray error as a test failure:
+    // set them aside so only pairrun's see it, as in a real run.
+    const vitest = process.listeners('unhandledRejection');
+    process.removeAllListeners('unhandledRejection');
+    try {
+      await expect(compareRefs(options('stray-login', 'stray-login'))).rejects.toMatchObject({
+        name: 'AppStageError',
+        side: 'base',
+        stage: 'login',
+        message: expect.stringMatching(/the login forgot an await/) as unknown,
+      });
+      expect(process.listenerCount('unhandledRejection')).toBe(0);
+    } finally {
+      for (const listener of vitest) process.on('unhandledRejection', listener);
+    }
+    expect(git('worktree', 'list').split('\n')).toHaveLength(1);
+    expect(readdirSync(workDir())).toEqual([]);
+  }, 120_000);
+
+  it('stops on Ctrl-C without calling it a failure, and cleans up once the stage stopped', async () => {
+    const stop = new AbortController();
+    const lines: string[] = [];
+    // What's still there when the cleanup starts: it waits until the build has stopped.
+    let leftAtCleanup: string[] = [];
+    const comparison = compareRefs({
+      ...options('slow-build', 'slow-build'),
+      signal: stop.signal,
+      log: (line) => {
+        lines.push(line);
+        if (line === 'pairrun: building pr…') {
+          setTimeout(() => {
+            stop.abort();
+          }, 200);
+        }
+        if (line === 'pairrun: cleaning up…') leftAtCleanup = readdirSync(workDir());
+      },
+    });
+    await expect(comparison).rejects.toThrow('pairrun: stopped');
+    expect(leftAtCleanup).toEqual(expect.arrayContaining(['base', 'lock', 'pr']));
+    const text = lines.join('\n');
+    expect(text).not.toMatch(/doesn't build|base app failed|couldn't/);
+    expect(lines.indexOf('pairrun: stopping…')).toBeLessThan(
+      lines.indexOf('pairrun: cleaning up…'),
+    );
+    expect(git('worktree', 'list').split('\n')).toHaveLength(1);
+    expect(readdirSync(workDir())).toEqual([]);
+  }, 120_000);
+});
+
+describe('takeLock', () => {
+  it("takes over a lock whose process id now belongs to another process, but not a live one's", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pairrun-lock-'));
+    const lock = join(dir, 'lock');
+    try {
+      const start = processStart(process.pid);
+      if (start !== undefined) {
+        // This process, started at another time: the id was reused, so the lock is stale.
+        writeFileSync(lock, `${String(process.pid)} 1\n`);
+        const release = takeLock(lock);
+        await release();
+        // This very process: still running.
+        writeFileSync(lock, `${String(process.pid)} ${start}\n`);
+        expect(() => takeLock(lock)).toThrow(/Another pairrun comparison is running/);
+      }
+      // An empty lock (never written) is stale.
+      writeFileSync(lock, '');
+      await takeLock(lock)();
+      // Nothing left over: no lock, no draft.
+      expect(readdirSync(dir)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -133,6 +133,11 @@ export interface ComparisonOptions {
   readonly onRun?: (run: RunRecord) => void;
   /** How long one run may take, in ms. Default RUN_TIMEOUT_MS. */
   readonly runTimeoutMs?: number;
+  /**
+   * Abort to stop early (Ctrl-C): the run in progress is cut short, no further
+   * run starts, the apps aren't frozen again, and the promise rejects.
+   */
+  readonly signal?: AbortSignal;
 }
 
 export interface ComparisonResult {
@@ -220,6 +225,7 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
 
   const run = async (flow: Flow, side: Side, kind: RunKind, pair: number): Promise<RunRecord> => {
     strays.throwIfFatal();
+    throwIfStopped(options.signal);
     const state = stateOf(flow);
     const saveScreenshot = state.screenshots[side] < MAX_SCREENSHOTS;
     const record = await runOnce({
@@ -240,7 +246,10 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
       saveScreenshot,
       timeoutMs: options.runTimeoutMs ?? RUN_TIMEOUT_MS,
       strays,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
+    // A run cut short by Ctrl-C isn't a result: stop here, without recording it.
+    throwIfStopped(options.signal);
     if (record.failure !== undefined) {
       if (record.failure.screenshot !== undefined) state.screenshots[side]++;
       state.firstFailure[side] ??= record.failure;
@@ -333,15 +342,22 @@ interface RunOnceArgs {
   readonly saveScreenshot: boolean;
   readonly timeoutMs: number;
   readonly strays: StrayErrors;
+  readonly signal?: AbortSignal;
+}
+
+/** Throws once the comparison has been stopped (Ctrl-C). */
+export function throwIfStopped(signal: AbortSignal | undefined): void {
+  if (signal?.aborted === true) throw new Error('pairrun: stopped');
 }
 
 /**
  * Errors from flow code that nothing awaited, such as a Playwright call a flow
  * started without `await` that rejects later. Node would end the process on
  * one, skipping all cleanup (apps left running, or frozen). While a comparison
- * runs they fail the run they happen in instead, as Playwright Test does.
+ * runs (and while `auth.setup` logs in) they fail the flow they happen in
+ * instead, as Playwright Test does.
  */
-interface StrayErrors {
+export interface StrayErrors {
   /** Sends stray errors to `fail` until the returned function is called. */
   capture(fail: (error: unknown) => void): () => void;
   /** Throws an exception that came between runs, so the comparison stops through its cleanup. */
@@ -350,43 +366,88 @@ interface StrayErrors {
   remove(): void;
 }
 
-function catchStrayErrors(): StrayErrors {
-  let fail: ((error: unknown) => void) | undefined;
-  let fatal: { readonly error: unknown } | undefined;
-  const onRejection = (reason: unknown): void => {
-    if (fail !== undefined) fail(reason);
-    // Between runs, almost always a call the last run left behind, failing as its page closed.
-    else
-      process.emitWarning(
-        `pairrun: ignored an error from a flow between runs: ${errorMessage(reason)}`,
-      );
-  };
-  const onException = (error: unknown): void => {
-    if (fail !== undefined) fail(error);
-    // Not from inside a run, so not safe to go on: stop at the next run, through cleanup.
-    else fatal ??= { error };
-  };
-  process.on('unhandledRejection', onRejection);
-  process.on('uncaughtException', onException);
+/** The one capture shared by everyone who asked for it, so nested users don't each get the error. */
+interface StrayState {
+  fail: ((error: unknown) => void) | undefined;
+  fatal: { readonly error: unknown } | undefined;
+  fatalThrown: boolean;
+  users: number;
+  readonly onRejection: (reason: unknown) => void;
+  readonly onException: (error: unknown) => void;
+}
+
+let strayState: StrayState | undefined;
+
+/**
+ * Starts capturing stray errors until `remove()` is called. Nested calls (a
+ * two-commit comparison around the run loop) share one capture: Node's own
+ * handling only comes back when the last one is removed.
+ */
+export function catchStrayErrors(): StrayErrors {
+  const state = strayState ?? installStrayState();
+  strayState = state;
+  state.users++;
+  let removed = false;
   return {
     capture(handler) {
-      fail = handler;
+      state.fail = handler;
       return () => {
-        if (fail === handler) fail = undefined;
+        if (state.fail === handler) state.fail = undefined;
       };
     },
     throwIfFatal() {
-      if (fatal !== undefined) throw fatal.error;
+      if (state.fatal === undefined) return;
+      state.fatalThrown = true;
+      throw state.fatal.error;
     },
     remove() {
-      process.off('unhandledRejection', onRejection);
-      process.off('uncaughtException', onException);
+      if (removed) return;
+      removed = true;
+      state.users--;
+      if (state.users > 0) return;
+      // One that no run was left to throw (it came during cleanup, say): at least say so.
+      if (state.fatal !== undefined && !state.fatalThrown) {
+        process.emitWarning(
+          `pairrun: an error from a flow came outside any run: ${errorMessage(state.fatal.error)}`,
+        );
+      }
+      process.off('unhandledRejection', state.onRejection);
+      process.off('uncaughtException', state.onException);
+      if (strayState === state) strayState = undefined;
     },
   };
 }
 
+function installStrayState(): StrayState {
+  const state: StrayState = {
+    fail: undefined,
+    fatal: undefined,
+    fatalThrown: false,
+    users: 0,
+    onRejection: (reason) => {
+      if (state.fail !== undefined) state.fail(reason);
+      // Between runs, almost always a call the last run left behind, failing as its page closed.
+      else
+        process.emitWarning(
+          `pairrun: ignored an error from a flow between runs: ${errorMessage(reason)}`,
+        );
+    },
+    onException: (error) => {
+      if (state.fail !== undefined) state.fail(error);
+      // Not from inside a run, so not safe to go on: stop at the next run, through cleanup.
+      else state.fatal ??= { error };
+    },
+  };
+  process.on('unhandledRejection', state.onRejection);
+  process.on('uncaughtException', state.onException);
+  return state;
+}
+
 /** A promise that rejects after `ms`, and a way to stop its timer. */
-function timeLimit(ms: number, message: string): { promise: Promise<never>; clear: () => void } {
+export function timeLimit(
+  ms: number,
+  message: string,
+): { promise: Promise<never>; clear: () => void } {
   let timer: NodeJS.Timeout | undefined;
   const promise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -409,6 +470,7 @@ function seconds(ms: number): string {
 /** One run of one flow on one side. Only errors from the flow itself are caught. */
 async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   const { browser, flow, side, target, kind, outDir } = args;
+  const { signal } = args;
   const { resetMs } = (await args.target.beforeRun?.()) ?? {};
   const stealBefore = readStealMs();
   const started = performance.now();
@@ -428,6 +490,12 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     strayErrors.push(error);
     interrupt(error);
   });
+  // Ctrl-C cuts the run short; the caller then stops without recording it.
+  const onAbort = (): void => {
+    interrupt(new Error('pairrun: stopped'));
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted === true) onAbort();
   let record: Omit<RunRecord, 'metrics' | 'failure'>;
   let failure: RunFailure | undefined;
   let metrics: RunMetrics | undefined;
@@ -502,10 +570,13 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     // left without `await` (a waitForResponse that never matched, say), and that
     // shouldn't fail a run that passed. Those only become warnings.
     release();
+    signal?.removeEventListener('abort', onAbort);
     try {
       await opened?.close();
     } finally {
-      await target.afterRun?.();
+      // Once stopped, the app is left running: the cleanup is about to stop it,
+      // and freezing it (SIGSTOP, docker pause) would only get in its way.
+      if (signal?.aborted !== true) await target.afterRun?.();
     }
   }
   // A stray error that came after the flow passed (while settling) still fails it.

@@ -2,7 +2,7 @@ import type { Browser } from '@playwright/test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { Flow, FlowBody, StorageState } from './flow-api.js';
-import { runComparison, type RunRecord, type SideTarget } from './run-loop.js';
+import { catchStrayErrors, runComparison, type RunRecord, type SideTarget } from './run-loop.js';
 
 /**
  * A stand-in for Playwright's browser: just enough for the run loop, the
@@ -360,6 +360,92 @@ describe('runComparison', () => {
       process.removeAllListeners('warning');
       for (const listener of handlers) process.on('unhandledRejection', listener);
       for (const listener of warnings) process.on('warning', listener);
+    }
+  });
+
+  it('stops on Ctrl-C: cuts the run short, starts no other, and leaves the apps unfrozen', async () => {
+    const { browser, contexts } = fakeBrowser();
+    const stop = new AbortController();
+    const hooks: string[] = [];
+    const side = (name: 'base' | 'pr'): SideTarget => ({
+      url: `http://${name}.test:1`,
+      beforeRun: () => {
+        hooks.push(`before ${name}`);
+        return Promise.resolve({});
+      },
+      afterRun: () => {
+        hooks.push(`after ${name}`);
+        return Promise.resolve();
+      },
+    });
+    const runs: RunRecord[] = [];
+    let started = 0;
+    const comparison = runComparison({
+      browser,
+      // The third run (base's first timing run, after one warm-up per side) is stopped while it runs.
+      flows: [
+        flow('home', () => {
+          started++;
+          if (started === 3) stop.abort();
+          return started === 3 ? new Promise<void>(() => undefined) : Promise.resolve();
+        }),
+      ],
+      sides: { base: side('base'), pr: side('pr') },
+      pairs: 2,
+      onRun: (run) => runs.push(run),
+      signal: stop.signal,
+    });
+    await expect(comparison).rejects.toThrow('pairrun: stopped');
+    // Two runs finished and were recorded; the stopped one wasn't, and nothing ran after it.
+    expect(runs).toHaveLength(2);
+    expect(started).toBe(3);
+    expect(hooks).toEqual(['before base', 'after base', 'before pr', 'after pr', 'before base']);
+    expect(contexts.every((c) => c.closed)).toBe(true);
+  });
+
+  it("doesn't start at all when it's already stopped", async () => {
+    const { browser, contexts } = fakeBrowser();
+    const stop = new AbortController();
+    stop.abort();
+    await expect(
+      runComparison({
+        browser,
+        flows: [flow('home', pass)],
+        sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+        pairs: 2,
+        signal: stop.signal,
+      }),
+    ).rejects.toThrow('pairrun: stopped');
+    expect(contexts).toHaveLength(0);
+  });
+
+  it('shares one stray-error capture between nested users', () => {
+    const before = process.listenerCount('unhandledRejection');
+    const outer = catchStrayErrors();
+    const inner = catchStrayErrors();
+    // One listener for both, so an error isn't handled twice.
+    expect(process.listenerCount('unhandledRejection')).toBe(before + 1);
+    inner.remove();
+    inner.remove();
+    expect(process.listenerCount('unhandledRejection')).toBe(before + 1);
+    outer.remove();
+    expect(process.listenerCount('unhandledRejection')).toBe(before);
+  });
+
+  it('warns about an exception outside any run that no run was left to throw', () => {
+    const vitest = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    try {
+      const strays = catchStrayErrors();
+      for (const listener of process.listeners('uncaughtException')) {
+        listener(new Error('late'), 'uncaughtException');
+      }
+      strays.remove();
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/outside any run: late/));
+    } finally {
+      warn.mockRestore();
+      for (const listener of vitest) process.on('uncaughtException', listener);
     }
   });
 

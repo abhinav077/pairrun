@@ -16,20 +16,12 @@
  */
 
 import { createHash } from 'node:crypto';
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  rmSync,
-  writeSync,
-} from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, posix, resolve } from 'node:path';
 
 import { parseConfig, type PairrunConfig } from '@pairrun/config';
-import type { Browser } from '@playwright/test';
+import type { Browser, BrowserContext } from '@playwright/test';
 
 import { AppSide, AppStageError, pidFileOf, stopLeftoverApp, type Stage } from './app-side.js';
 import { blockThirdParties, browserControlScript } from './browser-controls.js';
@@ -50,12 +42,17 @@ import { loadFlowSources, loadFlows, type FlowSource } from './load-flows.js';
 import { machineInfo, type MachineInfo } from './machine.js';
 import { scrubLine } from './processes.js';
 import {
+  catchStrayErrors,
   errorMessage,
   RANDOM_SEED,
+  RUN_TIMEOUT_MS,
   runComparison,
+  throwIfStopped,
+  timeLimit,
   type ComparisonResult,
   type RunRecord,
   type Side,
+  type StrayErrors,
 } from './run-loop.js';
 
 /**
@@ -125,14 +122,20 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
   const { log, signal } = options;
   const env = options.env ?? process.env;
   const cleanup = new Cleanup(log);
+  // Ctrl-C makes the stage in progress fail (its commands are killed, its waits
+  // stop), and the `finally` below cleans up once nothing else runs. Cleaning
+  // up from here, at the same time, would release the lock and delete the
+  // worktrees while a stage still uses them, and miss what it makes after.
   const onAbort = (): void => {
-    log('pairrun: stopping, cleaning up…');
-    void cleanup.runAll();
+    log('pairrun: stopping…');
   };
   signal?.addEventListener('abort', onAbort, { once: true });
   const checkAborted = (): void => {
-    if (signal?.aborted === true) throw new Error('pairrun: stopped');
+    throwIfStopped(signal);
   };
+  // Errors from flow code that nothing awaited, from the moment flows are
+  // loaded: without this, one in `auth.setup` would end the process before cleanup.
+  let strays: StrayErrors | undefined;
 
   try {
     // 1. The commits and the config.
@@ -173,7 +176,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     for (const side of ['base', 'pr'] as const) {
       const worktree = join(workDir, side);
       const project = `pairrun-${id}-${side}`;
-      await removeLeftovers(workDir, side, worktree, project, env);
+      await removeLeftovers(workDir, side, worktree, project, env, log);
       checkAborted();
       log(`pairrun: checking out ${side} (${shortSha(setup[side].sha)}) into ${worktree}`);
       await addWorktree(repo.root, worktree, setup[side].sha);
@@ -195,7 +198,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     // 3. Build, start and seed. A PR failure is the result; a base failure is pairrun's error.
     const buildMs: Partial<Record<Side, number>> = {};
     const failed = (stage: Stage, error: AppStageError): CompareRefsResult => {
-      // After Ctrl-C, a failure is most likely the cleanup pulling things away: not a result.
+      // After Ctrl-C, a failure is most likely a stage being stopped: not a result.
       checkAborted();
       log(`pairrun: the PR's app failed (${stage}): ${error.message}`);
       printTail(log, error.tail);
@@ -218,6 +221,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       try {
         await sides[side].build();
       } catch (error) {
+        checkAborted(); // A build stopped by Ctrl-C didn't fail.
         if (!(error instanceof AppStageError)) throw error;
         if (side === 'base') throw withTail(error, log);
         buildFailure = error;
@@ -243,15 +247,18 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
 
     // The flows come from the PR, for both sides (B7). Loaded only now: a flow
     // may import packages that the build installed.
-    const prAppDir = join(workDir, 'pr', appPath);
-    const sources: FlowSource[] = config.flows.map((entry) =>
-      entry.kind === 'url'
-        ? { kind: 'url', url: entry.url }
-        : { kind: 'file', file: resolve(prAppDir, entry.file) },
+    strays = catchStrayErrors();
+    const loaded = await loadPrFlows(config, configPath, join(workDir, 'pr', appPath), (stage) =>
+      loadFromDir(config, configPath, join(workDir, 'base', appPath), stage),
     );
-    const flows = await loadFlowSources(sources, configPath);
-    const setupFlows =
-      config.auth === undefined ? [] : await loadFlows(resolve(prAppDir, config.auth.setup));
+    if (loaded.kind === 'pr-failed') {
+      return failed(
+        loaded.stage,
+        new AppStageError('pr', loaded.stage, loaded.message, await sides.pr.tail()),
+      );
+    }
+    const { flows, setupFlows } = loaded;
+    checkAborted();
 
     const { browser, description } = await launchBrowser({ handleSignals: false });
     cleanup.add('close the browser', () => browser.close());
@@ -262,8 +269,16 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       for (const side of ['base', 'pr'] as const) {
         log(`pairrun: logging in on ${side} (${config.auth?.setup ?? ''})…`);
         try {
-          states[side] = await logIn(browser, setupFlows, sides[side].url, config.network.allow);
+          states[side] = await logIn({
+            browser,
+            setupFlows,
+            url: sides[side].url,
+            allow: config.network.allow,
+            strays,
+            ...(signal === undefined ? {} : { signal }),
+          });
         } catch (error) {
+          checkAborted(); // A login stopped by Ctrl-C didn't fail.
           const failure = new AppStageError(
             side,
             'login',
@@ -294,18 +309,28 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         allow: config.network.allow,
         outDir: options.outDir,
         ...(options.onRun === undefined ? {} : { onRun: options.onRun }),
+        ...(signal === undefined ? {} : { signal }),
       });
     } catch (error) {
+      checkAborted();
       if (error instanceof AppStageError && error.side === 'pr') return failed('run', error);
       if (error instanceof AppStageError) throw withTail(error, log);
       throw error;
     }
     checkAborted();
     return { ...setup, buildMs, kind: 'compared', browser: description, comparison };
+  } catch (error) {
+    // After Ctrl-C, whatever failed was most likely stopped: say so, not that it broke.
+    checkAborted();
+    throw error;
   } finally {
     signal?.removeEventListener('abort', onAbort);
     log('pairrun: cleaning up…');
-    await cleanup.runAll();
+    try {
+      await cleanup.runAll();
+    } finally {
+      strays?.remove();
+    }
   }
 }
 
@@ -324,28 +349,120 @@ async function bothSides(
   throw pr.reason;
 }
 
-/** Logs in with the setup flows in one fresh context and returns its browser state (B3). */
-async function logIn(
-  browser: Browser,
-  setupFlows: readonly Flow[],
-  url: string,
-  allow: readonly string[],
-): Promise<StorageState> {
-  const context = await browser.newContext({ baseURL: url });
+interface LogInArgs {
+  readonly browser: Browser;
+  readonly setupFlows: readonly Flow[];
+  readonly url: string;
+  readonly allow: readonly string[];
+  readonly strays: StrayErrors;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Logs in with the setup flows in one fresh context and returns its browser
+ * state (B3). Like a run, each setup flow has a time limit, and an error from
+ * a call it didn't await fails it instead of ending the process.
+ */
+async function logIn(args: LogInArgs): Promise<StorageState> {
+  const { browser, setupFlows, url, signal } = args;
+  let interrupt: (error: unknown) => void = () => undefined;
+  const interrupted = new Promise<never>((_, reject) => {
+    interrupt = reject;
+  });
+  interrupted.catch(() => undefined); // Only ever raced; never an error of its own.
+  const release = args.strays.capture(interrupt);
+  const onAbort = (): void => {
+    interrupt(new Error('pairrun: stopped'));
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted === true) onAbort();
+  let context: BrowserContext | undefined;
   try {
+    context = await browser.newContext({ baseURL: url });
     context.setDefaultTimeout(30_000);
     await context.addInitScript({
       content: browserControlScript({ startTime: Date.now(), seed: RANDOM_SEED }),
     });
-    await blockThirdParties(context, { appOrigin: new URL(url).origin, allow });
+    await blockThirdParties(context, { appOrigin: new URL(url).origin, allow: args.allow });
     const page = await context.newPage();
     for (const flow of setupFlows) {
-      await withStepRecorder([], () => flow.body({ page, context, browser, baseURL: url }));
+      const open = context;
+      const limit = timeLimit(
+        RUN_TIMEOUT_MS,
+        `"${flow.name}" timed out after ${String(RUN_TIMEOUT_MS / 1000)} s`,
+      );
+      try {
+        await Promise.race([
+          withStepRecorder([], () => flow.body({ page, context: open, browser, baseURL: url })),
+          limit.promise,
+          interrupted,
+        ]);
+      } finally {
+        limit.clear();
+      }
     }
-    return await context.storageState();
+    return await Promise.race([context.storageState(), interrupted]);
   } finally {
-    await context.close();
+    // Stop listening first: closing the context rejects calls the flow left
+    // waiting, and those are only warnings.
+    release();
+    signal?.removeEventListener('abort', onAbort);
+    await context?.close();
   }
+}
+
+type LoadedFlows =
+  | { readonly kind: 'loaded'; readonly flows: Flow[]; readonly setupFlows: Flow[] }
+  | { readonly kind: 'pr-failed'; readonly stage: 'run' | 'login'; readonly message: string };
+
+/** Loads the flows and `auth.setup` from one checkout's app folder. */
+async function loadFromDir(
+  config: PairrunConfig,
+  configPath: string,
+  appDir: string,
+  stage: 'run' | 'login',
+): Promise<Flow[]> {
+  if (stage === 'login') {
+    return config.auth === undefined ? [] : loadFlows(resolve(appDir, config.auth.setup));
+  }
+  const sources: FlowSource[] = config.flows.map((entry) =>
+    entry.kind === 'url'
+      ? { kind: 'url', url: entry.url }
+      : { kind: 'file', file: resolve(appDir, entry.file) },
+  );
+  return loadFlowSources(sources, configPath);
+}
+
+/**
+ * Loads the PR's flows and `auth.setup` (B7). When the PR's copy can't be
+ * loaded (a syntax error, or a file pairrun.yml lists that the PR renamed),
+ * base's copy is tried: if it loads, the PR broke it, and that's the result;
+ * if it doesn't either, pairrun.yml is wrong (a UsageError, exit code 4).
+ */
+async function loadPrFlows(
+  config: PairrunConfig,
+  configPath: string,
+  prAppDir: string,
+  loadBase: (stage: 'run' | 'login') => Promise<Flow[]>,
+): Promise<LoadedFlows> {
+  const loaded: Partial<Record<'run' | 'login', Flow[]>> = {};
+  for (const stage of ['run', 'login'] as const) {
+    try {
+      loaded[stage] = await loadFromDir(config, configPath, prAppDir, stage);
+    } catch (error) {
+      const what = stage === 'run' ? 'flows' : `auth.setup (${config.auth?.setup ?? ''})`;
+      const message = `couldn't load the PR's ${what}: ${errorMessage(error)}`;
+      try {
+        await loadBase(stage);
+      } catch (baseError) {
+        throw new UsageError(
+          `Neither commit's ${what} can be loaded. PR: ${errorMessage(error)}; base: ${errorMessage(baseError)}`,
+        );
+      }
+      return { kind: 'pr-failed', stage, message };
+    }
+  }
+  return { kind: 'loaded', flows: loaded.run ?? [], setupFlows: loaded.login ?? [] };
 }
 
 /** Reads pairrun.yml from base, or from the PR when base doesn't have one yet (G15). */
@@ -384,11 +501,22 @@ async function removeLeftovers(
   worktree: string,
   project: string,
   env: NodeJS.ProcessEnv,
+  log: (line: string) => void,
 ): Promise<void> {
   stopLeftoverApp(pidFileOf(workDir, side), worktree);
   const file = join(workDir, `${side}.compose.json`);
   if (existsSync(file)) {
-    await new ComposeProject(project, file, { cwd: workDir, env, scrub: scrubLine }).down();
+    const removed = await new ComposeProject(project, file, {
+      cwd: workDir,
+      env,
+      scrub: scrubLine,
+    }).down();
+    if (removed) rmSync(file, { force: true });
+    else {
+      log(
+        `pairrun: warning: couldn't remove the ${side} containers an earlier comparison left behind. Remove them with: docker compose -p ${project} down --volumes`,
+      );
+    }
   }
 }
 
@@ -396,29 +524,74 @@ async function removeLeftovers(
  * Takes the lock on pairrun's folder for this repository, so two comparisons
  * can't use the same worktrees and containers at once. A lock left by a
  * process that no longer runs is taken over. Returns the release step.
+ *
+ * The lock holds the process's id and, on Linux, when it started: after a
+ * crash and a reboot (or in a container, where pairrun often gets the same
+ * id), the id can belong to another process, and the start time tells them
+ * apart. The file is written in full before it's put in place, so another
+ * comparison never reads a half-written lock.
  */
-function takeLock(file: string): () => Promise<void> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = openSync(file, 'wx');
-      writeSync(fd, `${String(process.pid)}\n`);
-      closeSync(fd);
-      return () => {
+export function takeLock(file: string): () => Promise<void> {
+  const own = `${String(process.pid)} ${processStart(process.pid) ?? ''}`.trim();
+  const draft = `${file}.${String(process.pid)}`;
+  writeFileSync(draft, `${own}\n`);
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        linkSync(draft, file); // Fails if the lock exists: no two can take it at once.
+        return () => {
+          rmSync(file, { force: true });
+          return Promise.resolve();
+        };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const holder = readLock(file);
+        if (holder !== undefined && isHolderRunning(holder)) {
+          throw new UsageError(
+            `Another pairrun comparison is running for this repository (process ${String(holder.pid)}). Wait for it to finish, or stop it.`,
+          );
+        }
         rmSync(file, { force: true });
-        return Promise.resolve();
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const pid = Number(readFileSync(file, 'utf8').trim());
-      if (isRunning(pid)) {
-        throw new UsageError(
-          `Another pairrun comparison is running for this repository (process ${String(pid)}). Wait for it to finish, or stop it.`,
-        );
       }
-      rmSync(file, { force: true });
     }
+    throw new UsageError(`Couldn't take the lock ${file}`);
+  } finally {
+    rmSync(draft, { force: true });
   }
-  throw new UsageError(`Couldn't take the lock ${file}`);
+}
+
+function readLock(file: string): { pid: number; start?: string } | undefined {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    return undefined; // Released in the meantime.
+  }
+  const [pid, start] = text.trim().split(/\s+/);
+  return { pid: Number(pid), ...(start === undefined || start === '' ? {} : { start }) };
+}
+
+function isHolderRunning(holder: { pid: number; start?: string }): boolean {
+  if (!isRunning(holder.pid)) return false;
+  if (holder.start === undefined) return true;
+  const start = processStart(holder.pid);
+  // Unknown (no /proc): trust the id. Known and different: the id was reused.
+  return start === undefined || start === holder.start;
+}
+
+/**
+ * When a process started, in clock ticks since boot (Linux's /proc/<pid>/stat,
+ * field 22), or undefined where there's no /proc.
+ */
+export function processStart(pid: number): string | undefined {
+  try {
+    const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8');
+    // The command name (field 2) may hold spaces and parentheses: count from after it.
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return fields[19];
+  } catch {
+    return undefined;
+  }
 }
 
 function isRunning(pid: number): boolean {

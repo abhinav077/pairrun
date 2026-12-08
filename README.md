@@ -41,6 +41,25 @@ pnpm pairrun compare --base main --pr my-branch --config examples/shop/pairrun.y
 
 Base is where `my-branch` split off `main` (their merge base). pairrun checks both commits out into its cache folder, builds and starts each with its own database, runs the flows on both, and cleans up. The shop's README shows [the whole demo](examples/shop/README.md#compare-two-commits-with-pairrun), with a planted slow image.
 
+## Requests and errors, and quick mode
+
+Besides page speed, pairrun counts what each flow step does on the network and which errors its pages raise, and reports what the PR changed:
+
+- new, removed and duplicate requests, and N+1 API calls (5 or more requests to one URL in a step where base made at most 1);
+- a step that downloads clearly more, text responses sent without compression, and a lost `Cache-Control` or `ETag` header;
+- new third-party domains;
+- new console errors, uncaught exceptions, unhandled promise rejections, 4xx and 5xx responses, and failed requests.
+
+These are exact counts, not statistics. Every `test.step` waits until the network has been quiet for half a second, so each request lands in the same step on every run. A finding is reported only if it shows in every PR run and in no base run (a new error: in at least half of the PR runs and no base run). N+1 API calls and uncaught exceptions block (⛔, exit code 1); the rest are warnings.
+
+`--quick` does only this: 3 runs per side, counts only, no timing. It takes about 2 minutes on the example shop, where a full run takes longer and also measures page speed.
+
+```bash
+pnpm pairrun compare --base main --pr my-branch --config examples/shop/pairrun.yml --quick
+```
+
+`run: { mode: quick }` in `pairrun.yml` makes quick the default, and `--full` overrides it. In quick mode each run's network file (HAR) is saved under `.pairrun/…/network/`; a full run saves them for its diagnostic runs. Cookies, `Authorization` headers, and any header or query parameter whose name contains `token`, `key`, `secret`, `session` or `auth` are removed, and bodies are never saved.
+
 ## Example app
 
 [`examples/shop`](examples/shop) is a small Next.js and Postgres shop with nine performance bugs planted in it, each switched on with an environment variable: a slow image, a layout shift, a slow click, a duplicate request, N+1 queries, a console error, an uncaught error, a memory leak and a third-party script. pairrun's tests and demos run against it; [its README](examples/shop/README.md) explains how to run it and how to see each bug in DevTools.

@@ -126,8 +126,10 @@ jobs:
 
   # pairrun itself (M4): it checks out two commits, builds and starts both,
   # and compares them. The same commit on both sides must not be called a
-  # regression, and a commit with the slow image planted must be. Once with
-  # plain commands, once with Docker Compose.
+  # regression, and a commit with the slow image planted must be. Quick mode
+  # (M6) must find nothing in the same commit, and must catch a planted
+  # duplicate request, console error and uncaught error. Once with plain
+  # commands, once with Docker Compose.
   compare:
     name: compare two commits (${{ matrix.mode }})
     runs-on: ubuntu-latest
@@ -165,6 +167,14 @@ jobs:
           if git diff --quiet; then echo "planted.ts didn't change"; exit 1; fi
           git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant the slow image'
           git switch --detach "$here"
+      - name: Plant a duplicate request and two errors on a branch
+        run: |
+          here=$(git rev-parse HEAD)
+          git switch --create network-plants
+          sed -i "s/^const PLANTED_IN_CODE: readonly Regression\[\] = \[\];/const PLANTED_IN_CODE: readonly Regression[] = ['duplicate-request', 'console-error', 'uncaught-error'];/" examples/shop/src/lib/planted.ts
+          if git diff --quiet; then echo "planted.ts didn't change"; exit 1; fi
+          git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant a duplicate request and two errors'
+          git switch --detach "$here"
       # Each check reads the --json result, not only the exit code: exit 1 also
       # means "the PR's app didn't build or start", and exit 2 also means
       # "nothing could be compared".
@@ -179,10 +189,13 @@ jobs:
           # 0 is a pass; 2 (inconclusive) is fine with so few pairs; 1 would be a false alarm.
           [ "$code" -eq 0 ] || [ "$code" -eq 2 ]
           # Something was measured: both apps ran, no flow broke, and LCP was compared.
+          # And the same commit has no network or error findings (M6).
+          jq '.findings' aa.json
           jq --exit-status '
             .appFailure == null
             and all(.flowIssues[]; .kind != "broken")
             and any(.results[]; .kind == "timing" and .metric == "LCP")
+            and .findings == []
           ' aa.json
       - name: The planted slow image is a regression
         run: |
@@ -199,6 +212,44 @@ jobs:
             and any(.results[]; .kind == "timing" and .flow == "browse"
               and .metric == "LCP" and .verdict == "regression")
           ' slow.json
+      - name: 'Quick mode: the same commit has no findings (A/A)'
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr HEAD --config "$CONFIG" --quick --json > quick-aa.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          jq '{runMode, outcome, appFailure, flowIssues, findings, notes, results: [.results[] | {flow, metric, base, pr, verdict}]}' quick-aa.json
+          [ "$code" -eq 0 ]
+          # Counts only: every flow's requests were counted, nothing was timed, nothing was found.
+          jq --exit-status '
+            .runMode == "quick"
+            and .appFailure == null
+            and .flowIssues == []
+            and (.results | length) == 4
+            and all(.results[]; .kind == "count" and .verdict == "pass")
+            and .findings == []
+          ' quick-aa.json
+      - name: 'Quick mode catches the planted duplicate request and errors'
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr network-plants --config "$CONFIG" --quick --json > quick-plants.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          jq '{runMode, outcome, appFailure, flowIssues, findings: [.findings[] | {type, errorKind, flow, step, verdict, subject, base, pr}]}' quick-plants.json
+          # The uncaught error blocks.
+          [ "$code" -eq 1 ]
+          jq --exit-status '
+            .appFailure == null
+            and any(.findings[]; .type == "duplicate-request" and .flow == "browse"
+              and .step == "open shop" and .subject == "GET /api/cart" and .verdict == "warning")
+            and any(.findings[]; .type == "new-error" and .errorKind == "console"
+              and .flow == "browse" and .step == "open product" and .verdict == "warning")
+            and any(.findings[]; .type == "new-error" and .errorKind == "exception"
+              and .flow == "browse" and .step == "open product" and .verdict == "regression")
+            and all(.findings[]; .type == "duplicate-request" or .type == "new-error")
+          ' quick-plants.json
       - name: Nothing is left behind
         if: always()
         run: |

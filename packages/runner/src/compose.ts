@@ -19,9 +19,10 @@
 
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, posix, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 
 /** How many lines of output an error keeps (spec I6: the last 50, scrubbed, go to the run log). */
 const TAIL_LINES = 50;
@@ -54,6 +55,9 @@ const POSTGRES_DEFAULT_DATA = '/var/lib/postgresql/data';
  * Postgres 17, and /var/lib/postgresql from Postgres 18 on (the data sits in a folder inside it).
  */
 const POSTGRES_DATA_FOLDERS: readonly string[] = [POSTGRES_DEFAULT_DATA, '/var/lib/postgresql'];
+
+/** How often up() looks again at services that are still starting, after `--wait` gave up early. */
+const STATE_POLL_MS = 500;
 
 /** Compose's rule for project names: lowercase letters, digits, "-" and "_", starting with a letter or digit. */
 const PROJECT_NAME = /^[a-z0-9][a-z0-9_-]*$/;
@@ -192,15 +196,23 @@ export interface IsolateOptions {
  * - `container_name` goes: a fixed name would collide.
  * - A service with a `build` gets the image name `<project>-<service>`, so the two sides never
  *   share an image tag (with `image: myapp:latest`, the second build would overwrite the first).
+ *   Its `build.tags` go too: they would be shared tags as well. A service that runs the image
+ *   another service builds (`image: myapp` and no `build`) gets that service's new image name.
  * - Volumes and networks that aren't `external` lose their generated `name`, so Compose names
  *   them after the new project instead of sharing the old one.
- * - In the database service, a folder of this machine mounted as the data folder (PGDATA, the
- *   folder above it, or the official image's data folders) becomes the fresh named volume
- *   `pairrun-db-data`. Other folders it mounts, such as init scripts, stay.
+ * - Networks that aren't `external` lose their fixed address ranges (`ipam.config`), and services
+ *   their fixed addresses (`ipv4_address`, `ipv6_address`): Docker refuses to create two networks
+ *   with the same range, so Docker picks free ones instead.
+ * - In the database service, the data folder (PGDATA, the folder above it, or the official image's
+ *   data folders) becomes the fresh named volume `pairrun-db-data` when it is a folder of this
+ *   machine, an external volume, or a volume stored outside Docker (`driver_opts.device`): each
+ *   of those would be shared by both copies and kept from one run to the next. Other folders it
+ *   mounts, such as init scripts, stay.
  *
- * Returns warnings (plain sentences) about what can't be kept apart: external volumes and
- * networks, volumes stored outside Docker, `network_mode: host`. Throws when an `expose` service
- * or the database service isn't in the model.
+ * Returns warnings (plain sentences) about what can't be kept apart, or was changed in a way the
+ * app might notice: external volumes and networks, volumes stored outside Docker, fixed network
+ * addresses, `network_mode: host`. Throws when an `expose` service or the database service isn't
+ * in the model.
  */
 export function isolateModel(
   model: ComposeModel,
@@ -226,13 +238,26 @@ export function isolateModel(
   const warnings = Object.entries(model.services)
     .filter(([, service]) => service.network_mode === 'host')
     .map(([name]) => hostNetworkWarning(name));
+  const context: ServiceContext = {
+    ...options,
+    builtImages: builtImages(model),
+    sharedVolumes: sharedVolumes(model.volumes),
+    warnings,
+  };
   const services = Object.fromEntries(
     Object.entries(model.services).map(([name, service]) => [
       name,
-      isolateService(name, service, options),
+      isolateService(name, service, context),
     ]),
   );
-  const volumes = withoutGeneratedNames(model.volumes, 'volume', warnings);
+  // A shared volume that only held the database's data is no longer used by anything: leave it
+  // out, so Compose doesn't look for it, and pairrun doesn't warn about it.
+  const mountedBefore = mountedVolumes(model);
+  const mountedAfter = mountedVolumes({ ...model, services });
+  const unused = [...context.sharedVolumes].filter(
+    (volume) => mountedBefore.has(volume) && !mountedAfter.has(volume),
+  );
+  const volumes = withoutGeneratedNames(omitKeys(model.volumes, unused), 'volume', warnings);
   const networks = withoutGeneratedNames(model.networks, 'network', warnings);
   const database =
     options.databaseService === undefined ? undefined : services[options.databaseService];
@@ -259,23 +284,105 @@ function requireService(model: ComposeModel, service: string, what: string, fix:
   throw new Error(`${what}: the Compose file has no service by that name (${known}). ${fix}`);
 }
 
+/** What isolateService needs to know about the whole model. */
+interface ServiceContext extends IsolateOptions {
+  /** The image name each building service had, spelled one way, and that service's name. */
+  readonly builtImages: ReadonlyMap<string, string>;
+  /** Named volumes that both copies would share: external ones, and ones stored outside Docker. */
+  readonly sharedVolumes: ReadonlySet<string>;
+  /** Where isolateService adds its warnings. */
+  readonly warnings: string[];
+}
+
 /** One service, rewritten so its copy can't collide with the other side's. */
 function isolateService(
   name: string,
   service: ComposeService,
-  options: IsolateOptions,
+  context: ServiceContext,
 ): ComposeService {
-  const ports = options.expose
+  const ports = context.expose
     .filter((entry) => entry.service === name)
     .map((entry) => localPort(entry.port));
-  const volumes = name === options.databaseService ? withFreshDataFolder(service) : service.volumes;
+  const volumes =
+    name === context.databaseService
+      ? withFreshDataFolder(service, context.sharedVolumes)
+      : service.volumes;
+  const image = isolatedImage(name, service, context);
+  const networks = withoutFixedAddresses(service['networks']);
+  if (networks !== service['networks']) context.warnings.push(fixedAddressWarning(name));
   return {
     ...omit(service, ['ports', 'container_name']),
     ...(ports.length === 0 ? {} : { ports }),
     ...(volumes === undefined ? {} : { volumes }),
-    // Image names must be lowercase; service names may not be.
-    ...(service.build === undefined ? {} : { image: `${options.project}-${name}`.toLowerCase() }),
+    ...(image === undefined ? {} : { image }),
+    ...(isRecord(service.build) ? { build: omit(service.build, ['tags']) } : {}),
+    ...(networks === undefined ? {} : { networks }),
   };
+}
+
+/**
+ * The image a service runs in this project: `<project>-<service>` for one it builds, and the
+ * same name for one that runs the image another service builds (otherwise it would run an old
+ * image of that name, or try to download it). Undefined when the image stays as it is.
+ */
+function isolatedImage(
+  name: string,
+  service: ComposeService,
+  context: ServiceContext,
+): string | undefined {
+  const builder =
+    service.build === undefined
+      ? service.image === undefined
+        ? undefined
+        : context.builtImages.get(imageReference(service.image))
+      : name;
+  // Image names must be lowercase; service names may not be.
+  return builder === undefined ? undefined : `${context.project}-${builder}`.toLowerCase();
+}
+
+/**
+ * The image name of each service that builds one, spelled one way (see imageReference), and the
+ * service. Without `image`, Compose names the image `<project>-<service>` after the original
+ * project. When two services build the same name, the first one wins.
+ */
+function builtImages(model: ComposeModel): ReadonlyMap<string, string> {
+  const images = new Map<string, string>();
+  for (const [name, service] of Object.entries(model.services)) {
+    if (service.build === undefined) continue;
+    const image =
+      service.image ?? (typeof model.name === 'string' ? `${model.name}-${name}` : undefined);
+    if (image === undefined) continue;
+    const reference = imageReference(image);
+    if (!images.has(reference)) images.set(reference, name);
+  }
+  return images;
+}
+
+/** An image name spelled one way: `myapp` and `myapp:latest` are the same image. */
+function imageReference(image: string): string {
+  const lastPart = image.slice(image.lastIndexOf('/') + 1);
+  const name = image.toLowerCase();
+  return lastPart.includes(':') || lastPart.includes('@') ? name : `${name}:latest`;
+}
+
+/**
+ * A service's `networks` without fixed addresses: Docker only accepts them on a network with a
+ * fixed range, which isolateModel removes. The same value when there were none.
+ */
+function withoutFixedAddresses(networks: unknown): unknown {
+  if (!isRecord(networks)) return networks;
+  const fixed = (attachment: unknown): boolean =>
+    isRecord(attachment) &&
+    (attachment['ipv4_address'] !== undefined || attachment['ipv6_address'] !== undefined);
+  if (!Object.values(networks).some(fixed)) return networks;
+  return Object.fromEntries(
+    Object.entries(networks).map(([key, attachment]) => [
+      key,
+      isRecord(attachment) && fixed(attachment)
+        ? omit(attachment, ['ipv4_address', 'ipv6_address'])
+        : attachment,
+    ]),
+  );
 }
 
 /**
@@ -287,27 +394,69 @@ function localPort(port: number): Readonly<Record<string, unknown>> {
 }
 
 /**
- * The database service's mounts, with the data folder made a fresh volume: a folder of this
- * machine would be shared by both copies, and would keep data from one run to the next.
+ * The database service's mounts, with the data folder made a fresh volume when it is a folder of
+ * this machine or a shared volume (`sharedVolumes`): either would be shared by both copies, and
+ * would keep data from one run to the next.
  */
-function withFreshDataFolder(service: ComposeService): readonly unknown[] | undefined {
+function withFreshDataFolder(
+  service: ComposeService,
+  sharedVolumes: ReadonlySet<string>,
+): readonly unknown[] | undefined {
   const dataFolder = postgresDataFolder(service);
   return service.volumes?.map((mount) =>
-    isBindMount(mount) && holdsDatabaseData(mount.target, dataFolder)
+    isSharedMount(mount, sharedVolumes) && holdsDatabaseData(mount.target, dataFolder)
       ? { type: 'volume', source: DATABASE_VOLUME, target: mount.target }
       : mount,
   );
+}
+
+/**
+ * True for a mount whose contents both copies would share: a folder of this machine (a "bind
+ * mount"), or one of `sharedVolumes`, as `docker compose config` writes them.
+ */
+function isSharedMount(
+  value: unknown,
+  sharedVolumes: ReadonlySet<string>,
+): value is { readonly type: string; readonly target: string } {
+  if (!isRecord(value) || typeof value['target'] !== 'string') return false;
+  if (value['type'] === 'bind') return true;
+  const source = value['source'];
+  return value['type'] === 'volume' && typeof source === 'string' && sharedVolumes.has(source);
+}
+
+/**
+ * The named volumes that Compose doesn't keep apart by project: external ones (they exist
+ * outside Compose) and ones whose data lives outside Docker (`driver_opts.device`).
+ */
+function sharedVolumes(definitions: Definitions | undefined): ReadonlySet<string> {
+  return new Set(
+    Object.entries(definitions ?? {})
+      .filter(
+        ([, definition]) =>
+          definition !== null &&
+          (definition['external'] === true || storedOutsideDocker(definition)),
+      )
+      .map(([key]) => key),
+  );
+}
+
+/** The named volumes the model's services mount. */
+function mountedVolumes(model: ComposeModel): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const service of Object.values(model.services)) {
+    for (const mount of service.volumes ?? []) {
+      if (isRecord(mount) && mount['type'] === 'volume' && typeof mount['source'] === 'string') {
+        names.add(mount['source']);
+      }
+    }
+  }
+  return names;
 }
 
 /** Where this Postgres keeps its data: PGDATA when the service sets it, else the image's default. */
 function postgresDataFolder(service: ComposeService): string {
   const pgdata = service.environment?.['PGDATA'];
   return pgdata === undefined || pgdata === null || pgdata === '' ? POSTGRES_DEFAULT_DATA : pgdata;
-}
-
-/** A mount of a folder of this machine (a "bind mount"), as `docker compose config` writes it. */
-function isBindMount(value: unknown): value is { readonly type: 'bind'; readonly target: string } {
-  return isRecord(value) && value['type'] === 'bind' && typeof value['target'] === 'string';
 }
 
 /**
@@ -338,8 +487,10 @@ function mountsVolume(service: ComposeService, volume: string): boolean {
 
 /**
  * Volume or network definitions without their generated `name` (such as `pairrun-shop_db-data`),
- * so Compose names them after the new project. External ones keep theirs: they exist outside
- * Compose, so both copies use them, and that gets a warning.
+ * so Compose names them after the new project, and networks without their fixed address ranges,
+ * so Docker picks a free range for each copy (it refuses two networks with the same range).
+ * External ones stay as they are: they exist outside Compose, so both copies use them, and that
+ * gets a warning.
  */
 function withoutGeneratedNames(
   definitions: Definitions | undefined,
@@ -354,9 +505,21 @@ function withoutGeneratedNames(
     } else if (definition['external'] === true) {
       warnings.push(externalWarning(kind, key));
       entries.push([key, definition]);
-    } else {
-      if (kind === 'volume' && storedOutsideDocker(definition)) warnings.push(deviceWarning(key));
+    } else if (kind === 'volume') {
+      if (storedOutsideDocker(definition)) warnings.push(deviceWarning(key));
       entries.push([key, omit(definition, ['name'])]);
+    } else {
+      const ipam = definition['ipam'];
+      const fixedRange =
+        isRecord(ipam) && Array.isArray(ipam['config']) && ipam['config'].length > 0;
+      if (fixedRange) warnings.push(fixedRangeWarning(key));
+      entries.push([
+        key,
+        {
+          ...omit(definition, ['name']),
+          ...(isRecord(ipam) ? { ipam: omit(ipam, ['config']) } : {}),
+        },
+      ]);
     }
   }
   return Object.fromEntries(entries);
@@ -379,6 +542,14 @@ function externalWarning(kind: 'volume' | 'network', key: string): string {
 
 function deviceWarning(key: string): string {
   return `Volume "${key}" keeps its data in a folder or share outside Docker (driver_opts.device), so both copies of the app use the same data.`;
+}
+
+function fixedRangeWarning(key: string): string {
+  return `Network "${key}" has a fixed address range (ipam.config), which two copies can't both have, so Docker picks a free range for each copy instead. Anything that expects the fixed addresses won't find them.`;
+}
+
+function fixedAddressWarning(service: string): string {
+  return `Service "${service}" has a fixed address on a network (ipv4_address or ipv6_address), which two copies can't both have, so Docker picks its address instead. Anything that expects the fixed address won't find it.`;
 }
 
 function hostNetworkWarning(service: string): string {
@@ -421,10 +592,16 @@ export class ComposeProject {
     this.#signal = options.signal;
   }
 
-  /** Writes `model` as JSON to the project's file, creating its folder. */
+  /**
+   * Writes `model` as JSON to the project's file, creating its folder. Only the user can read the
+   * file (mode 0600): Compose has filled in `env_file` contents and `${VARIABLES}`, which can be
+   * secrets.
+   */
   async write(model: ComposeModel): Promise<void> {
-    await mkdir(dirname(this.file), { recursive: true });
-    await writeFile(this.file, `${JSON.stringify(model, null, 2)}\n`);
+    await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
+    // `mode` only applies to a new file, so an older file (perhaps readable by others) goes first.
+    await rm(this.file, { force: true });
+    await writeFile(this.file, `${JSON.stringify(model, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
   }
 
   /**
@@ -453,12 +630,15 @@ export class ComposeProject {
    * `up --detach --wait --wait-timeout <s> --force-recreate --remove-orphans --no-build
    * [services…]`. `timeoutSec` (default 120) bounds the wait, not the image downloads before it.
    * Never builds: call build() first, so the images that run are the ones just built.
+   * A service that runs once and ends with exit code 0, such as one that creates a bucket, is
+   * fine: `--wait` counts it as a failure, so up() then checks the containers itself.
    * Rejects with ComposeError whose tail ends with the services' last log lines.
    */
   async up(
     options: { readonly services?: readonly string[]; readonly timeoutSec?: number } = {},
   ): Promise<void> {
     const waitSec = options.timeoutSec ?? DEFAULT_WAIT_SEC;
+    const deadline = performance.now() + waitSec * 1000;
     const result = await this.#compose(
       [
         'up',
@@ -474,6 +654,9 @@ export class ComposeProject {
       { timeoutMs: waitSec * 1000 + UP_EXTRA_MS, signal: this.#signal },
     );
     if (succeeded(result)) return;
+    if (failedOnItsOwn(result) && this.#signal?.aborted !== true) {
+      if (await this.#onlyOneShotsEnded(deadline)) return;
+    }
     const logs = await this.#logsIfAny();
     throw failure(
       `Docker Compose couldn't start ${this.#label()}`,
@@ -623,17 +806,28 @@ export class ComposeProject {
     });
   }
 
-  /** Removes the images named `<project>-<service>`. True when there were none or all went. */
+  /**
+   * Removes the images named `<project>-<service>`, by name rather than by ID: if an image also
+   * has another name, only pairrun's name goes, and the image stays for that other name (docker
+   * refuses to remove by ID an image that has several names). True when there were none or all went.
+   */
   async #removeBuiltImages(): Promise<boolean> {
     const options = { env: this.#env, scrub: this.#scrub, timeoutMs: QUERY_TIMEOUT_MS };
     const listed = await runDocker(
-      ['image', 'ls', '--quiet', '--filter', `reference=${this.name}-*`],
+      [
+        'image',
+        'ls',
+        '--format',
+        '{{.Repository}}:{{.Tag}}',
+        '--filter',
+        `reference=${this.name}-*`,
+      ],
       { ...options, keepStdout: true },
     );
     if (!succeeded(listed)) return false;
-    const ids = [...new Set(nonEmptyLines(listed.stdout))];
-    if (ids.length === 0) return true;
-    return succeeded(await runDocker(['image', 'rm', ...ids], options));
+    const names = [...new Set(nonEmptyLines(listed.stdout))];
+    if (names.length === 0) return true;
+    return succeeded(await runDocker(['image', 'rm', ...names], options));
   }
 
   /**
@@ -659,6 +853,39 @@ export class ComposeProject {
     }
   }
 
+  /**
+   * After `up --wait` failed: true when at least one container ended with exit code 0 and every
+   * other one is running (and healthy, if it has a health check). `--wait` counts a container that
+   * ended as a failure, even with exit code 0, though it is a service that runs once and is done.
+   * Containers still starting are given until `deadline`. False at once on Ctrl-C (the signal).
+   */
+  async #onlyOneShotsEnded(deadline: number): Promise<boolean> {
+    for (;;) {
+      if (this.#signal?.aborted === true) return false;
+      const states = await this.#containerStates();
+      if (states === undefined || states.length === 0) return false;
+      if (!states.some((state) => state.state === 'exited' && state.exitCode === 0)) return false;
+      const verdicts = states.map(containerVerdict);
+      if (verdicts.includes('failed')) return false;
+      if (!verdicts.includes('starting')) return true;
+      if (performance.now() + STATE_POLL_MS > deadline) return false;
+      try {
+        await delay(STATE_POLL_MS, undefined, { signal: this.#signal });
+      } catch {
+        return false; // Ctrl-C while waiting.
+      }
+    }
+  }
+
+  /** The state of each of the project's containers (`ps --all`), or undefined when unreadable. */
+  async #containerStates(): Promise<ContainerState[] | undefined> {
+    const result = await this.#compose(['ps', '--all', '--format', 'json'], {
+      timeoutMs: QUERY_TIMEOUT_MS,
+      keepStdout: true,
+    });
+    return succeeded(result) ? parseContainerStates(result.stdout) : undefined;
+  }
+
   /** The services' last log lines, or none when even they can't be read. */
   async #logsIfAny(): Promise<string[]> {
     try {
@@ -671,6 +898,61 @@ export class ComposeProject {
   #label(): string {
     return `the Compose project ${this.name}`;
   }
+}
+
+/** What `docker compose ps --format json` says about one container. */
+interface ContainerState {
+  /** Such as 'running', 'exited', 'created' or 'restarting'. */
+  readonly state: string;
+  /** 'healthy', 'unhealthy', 'starting', or '' without a health check. */
+  readonly health: string;
+  readonly exitCode: number;
+}
+
+/**
+ * The containers in what `docker compose ps --format json` prints: one JSON object per line
+ * (newer Compose) or one JSON list (older Compose). Undefined when it is neither.
+ */
+function parseContainerStates(output: string): ContainerState[] | undefined {
+  try {
+    const text = output.trim();
+    const values: unknown[] = text.startsWith('[')
+      ? (JSON.parse(text) as unknown[])
+      : nonEmptyLines(text).map((line): unknown => JSON.parse(line));
+    const states = values.map((value) =>
+      isRecord(value)
+        ? {
+            state: typeof value['State'] === 'string' ? value['State'] : '',
+            health: typeof value['Health'] === 'string' ? value['Health'] : '',
+            exitCode: typeof value['ExitCode'] === 'number' ? value['ExitCode'] : -1,
+          }
+        : undefined,
+    );
+    return states.every((state) => state !== undefined) ? states : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a container is ready, ended badly, or may still get ready. */
+function containerVerdict(container: ContainerState): 'ready' | 'failed' | 'starting' {
+  switch (container.state) {
+    case 'exited':
+      return container.exitCode === 0 ? 'ready' : 'failed';
+    case 'running':
+      if (container.health === 'starting') return 'starting';
+      return container.health === 'unhealthy' ? 'failed' : 'ready';
+    case 'created':
+    case 'restarting':
+      return 'starting';
+    default:
+      return 'failed';
+  }
+}
+
+/** True when docker ran and failed by itself: not stopped by pairrun, and not unable to start. */
+function failedOnItsOwn(result: DockerResult): boolean {
+  return result.startError === undefined && !result.timedOut && result.exitCode !== null;
 }
 
 /** The port number in what `docker compose port` prints ("127.0.0.1:49153"), or undefined. */
@@ -1080,6 +1362,14 @@ function seconds(ms: number | undefined): string {
 /** A plain object (not null, not an array). */
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** A copy of `definitions` without `keys`; undefined stays undefined. */
+function omitKeys(
+  definitions: Definitions | undefined,
+  keys: readonly string[],
+): Definitions | undefined {
+  return definitions === undefined || keys.length === 0 ? definitions : omit(definitions, keys);
 }
 
 /** A copy of `object` without `keys`. Only for keys that T allows to be missing. */

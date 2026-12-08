@@ -12,7 +12,15 @@
 
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -213,6 +221,63 @@ describe('isolateModel', () => {
     expect(serviceOf(model, 'cache')).toEqual({ image: 'redis:8' });
   });
 
+  it('gives a service that runs the image another service builds that new image', () => {
+    const { model } = isolateModel(
+      {
+        name: 'shop',
+        services: {
+          web: { build: { context: '/repo', tags: ['myapp:v1'] }, image: 'MyApp' },
+          worker: { image: 'myapp:latest', command: ['node', 'worker.js'] },
+          admin: { build: { context: '/repo/admin' } },
+          // The name Compose gives the admin image when it has no `image`.
+          'admin-jobs': { image: 'shop-admin' },
+          cache: { image: 'redis:8' },
+        },
+      },
+      { project: 'pairrun-1a2b3c4d-base', expose: [] },
+    );
+    // The extra tags would be shared by both sides too.
+    expect(serviceOf(model, 'web').build).toEqual({ context: '/repo' });
+    expect(serviceOf(model, 'worker')).toEqual({
+      image: 'pairrun-1a2b3c4d-base-web',
+      command: ['node', 'worker.js'],
+    });
+    expect(serviceOf(model, 'admin-jobs').image).toBe('pairrun-1a2b3c4d-base-admin');
+    expect(serviceOf(model, 'cache').image).toBe('redis:8');
+  });
+
+  it('lets Docker pick network addresses, and says so', () => {
+    const { model, warnings } = isolateModel(
+      {
+        services: {
+          app: {
+            image: 'node:24-alpine',
+            networks: { backend: { ipv4_address: '172.28.0.10', aliases: ['api'] }, other: null },
+          },
+          cache: { image: 'redis:8', networks: { backend: null } },
+        },
+        networks: {
+          backend: {
+            name: 'x_backend',
+            ipam: { driver: 'default', config: [{ subnet: '172.28.0.0/16' }] },
+          },
+          other: { name: 'x_other' },
+        },
+      },
+      { project: 'pairrun-1a2b3c4d-base', expose: [] },
+    );
+    expect(model.networks).toEqual({ backend: { ipam: { driver: 'default' } }, other: {} });
+    expect(serviceOf(model, 'app')['networks']).toEqual({
+      backend: { aliases: ['api'] },
+      other: null,
+    });
+    expect(serviceOf(model, 'cache')['networks']).toEqual({ backend: null });
+    expect(warnings).toEqual([
+      `Service "app" has a fixed address on a network (ipv4_address or ipv6_address), which two copies can't both have, so Docker picks its address instead. Anything that expects the fixed address won't find it.`,
+      `Network "backend" has a fixed address range (ipam.config), which two copies can't both have, so Docker picks a free range for each copy instead. Anything that expects the fixed addresses won't find them.`,
+    ]);
+  });
+
   it('keeps external volumes and networks as they are, and warns about each', () => {
     const { model, warnings } = isolateModel(
       {
@@ -258,6 +323,46 @@ describe('isolateModel', () => {
     ]);
     // Declared at the top, as Compose wants for every named volume.
     expect(model.volumes).toEqual({ 'pairrun-db-data': {} });
+  });
+
+  it.each([
+    ['stored outside Docker', { driver_opts: { type: 'none', o: 'bind', device: '/srv/pgdata' } }],
+    ['external', { external: true }],
+  ])('gives the database a fresh volume instead of a volume %s', (_case, definition) => {
+    const { model, warnings } = isolateModel(
+      {
+        ...databaseModel([
+          { type: 'volume', source: 'pgdata', target: '/var/lib/postgresql/data', volume: {} },
+        ]),
+        volumes: { pgdata: { name: 'pgdata', ...definition } },
+      },
+      { project: 'pairrun-1a2b3c4d-base', expose: [], databaseService: 'db' },
+    );
+    expect(serviceOf(model, 'db').volumes).toEqual([
+      { type: 'volume', source: 'pairrun-db-data', target: '/var/lib/postgresql/data' },
+    ]);
+    // Nothing uses the shared volume any more, so it goes, and nothing needs a warning.
+    expect(model.volumes).toEqual({ 'pairrun-db-data': {} });
+    expect(warnings).toEqual([]);
+  });
+
+  it('keeps a shared volume, and its warning, while another service still uses it', () => {
+    const shared = { type: 'volume', source: 'pgdata', target: '/var/lib/postgresql/data' };
+    const base = databaseModel([shared]);
+    const { model, warnings } = isolateModel(
+      {
+        ...base,
+        services: { ...base.services, backup: { image: 'alpine', volumes: [shared] } },
+        volumes: { pgdata: { name: 'pgdata', external: true } },
+      },
+      { project: 'pairrun-1a2b3c4d-base', expose: [], databaseService: 'db' },
+    );
+    expect(serviceOf(model, 'db').volumes).toEqual([{ ...shared, source: 'pairrun-db-data' }]);
+    expect(model.volumes).toEqual({
+      pgdata: { name: 'pgdata', external: true },
+      'pairrun-db-data': {},
+    });
+    expect(warnings).toHaveLength(1);
   });
 
   it.each([
@@ -367,6 +472,26 @@ describe('ComposeProject', () => {
       rmSync(folder, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'writes a file only its owner can read, even over an older one',
+    async () => {
+      const folder = mkdtempSync(join(tmpdir(), 'pairrun-compose-write-'));
+      try {
+        const file = join(folder, 'base.json');
+        writeFileSync(file, '{}', { mode: 0o644 });
+        chmodSync(file, 0o644);
+        const project = new ComposeProject('pairrun-test-write', file, { cwd: folder, env: {} });
+        await project.write(SHOP_MODEL);
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+        await project.write(DB_MODEL);
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+        expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(DB_MODEL);
+      } finally {
+        rmSync(folder, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -499,13 +624,14 @@ describe.skipIf(process.platform === 'win32')('talking to docker (a stand-in doc
     const project = fakeProject('ok');
     rmSync(join(folder, 'calls'), { force: true });
     expect(await project.down()).toBe(true);
-    // Paused containers are unpaused first, and the images it built go afterwards. The stand-in
-    // answers "2.40.3" to every question, so that is the one paused container and the one image.
+    // Paused containers are unpaused first, and the images it built go afterwards, by name. The
+    // stand-in answers "2.40.3" to every question, so that is the one paused container and the
+    // one image.
     expect(calls()).toEqual([
       'ps --quiet --filter label=com.docker.compose.project=pairrun-test-fake --filter status=paused',
       'unpause 2.40.3',
       ['compose', '-p', 'pairrun-test-fake', 'down', ...DOWN_FLAGS].join(' '),
-      'image ls --quiet --filter reference=pairrun-test-fake-*',
+      'image ls --format {{.Repository}}:{{.Tag}} --filter reference=pairrun-test-fake-*',
       'image rm 2.40.3',
     ]);
 
@@ -848,6 +974,42 @@ describe.skipIf(!composeAvailable)(
       rmSync(broken.file);
       expect(await broken.down()).toBe(true);
       expect(await projectContainers(name)).toEqual([]);
+    });
+
+    it('starts a stack with a service that runs once and ends with exit code 0', async () => {
+      const name = `pairrun-test-${suffix}-oneshot`;
+      const project = new ComposeProject(name, join('.pairrun', 'oneshot.json'), {
+        cwd: folder,
+        env: process.env,
+        scrub,
+      });
+      projects.push(project);
+      await project.write({
+        services: {
+          // Ready after a second, so the one-shot service has ended long before.
+          web: {
+            image: 'node:24-alpine',
+            command: [
+              'node',
+              '-e',
+              "process.on('SIGTERM', () => process.exit(0)); setTimeout(() => require('http').createServer((q, s) => s.end('ok')).listen(8080), 1000)",
+            ],
+            healthcheck: {
+              test: [
+                'CMD',
+                'node',
+                '-e',
+                "fetch('http://127.0.0.1:8080').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+              ],
+              interval: '500ms',
+              retries: 20,
+            },
+          },
+          'create-buckets': { image: 'node:24-alpine', command: ['true'] },
+        },
+      });
+      await project.up({ timeoutSec: 30 });
+      expect(await project.containerIds(['web'])).toHaveLength(1);
     });
 
     it('takes a copy down with its containers and volumes, and leaves the other running', async () => {

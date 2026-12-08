@@ -3,12 +3,16 @@ export const PACKAGE_NAME = '@pairrun/analysis';
 export {
   analyzeComparison,
   appFailureAnalysis,
+  commonLoadStep,
+  crossProbeLink,
+  LINK_SHARE,
   median,
   TIMING_METRICS,
   type AnalyzeComparisonOptions,
   type AppFailure,
   type ComparisonAnalysis,
   type CountResult,
+  type CrossProbeLink,
   type MetricResult,
   type Outcome,
   type SampleRun,
@@ -37,6 +41,13 @@ export {
   type FindingType,
   type FindingVerdict,
 } from './network-findings.js';
+export {
+  QUERY_COUNT_MIN,
+  QUERY_COUNT_SHARE,
+  queryFindings,
+  totalQueries,
+  type QueryFindings,
+} from './query-findings.js';
 export {
   flakySide,
   flowIssues,

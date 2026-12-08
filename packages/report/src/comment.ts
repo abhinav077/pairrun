@@ -7,6 +7,7 @@ import type {
   AppFailure,
   ComparisonAnalysis,
   CountResult,
+  CrossProbeLink,
   Finding,
   FlowIssue,
   MetricResult,
@@ -76,8 +77,11 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
 
   const lines: string[] = [COMMENT_MARKER, `## ${headline(analysis)}`, ''];
   if (analysis.mode === 'quick' && analysis.appFailure === undefined) {
+    const counted = hasQueries(analysis)
+      ? 'Requests, errors and database queries'
+      : 'Requests and errors';
     lines.push(
-      '**Quick mode: counts only, timing not measured.** Requests and errors were counted; page speed needs a full run.',
+      `**Quick mode: counts only, timing not measured.** ${counted} were counted; page speed needs a full run.`,
       '',
     );
   }
@@ -96,6 +100,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     lines.push('');
   }
   const remarks = [
+    ...analysis.links.map(linkLine),
     ...(nothingMeasured(analysis)
       ? ['❔ No flow could be compared on both sides, so nothing was measured.']
       : []),
@@ -127,6 +132,21 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     '</details>',
   );
   return `${lines.join('\n')}\n`;
+}
+
+/** Some flow's database queries were counted on both sides (D3). */
+function hasQueries(analysis: ComparisonAnalysis): boolean {
+  return analysis.results.some((r) => r.kind === 'count' && r.metric === 'Queries');
+}
+
+/**
+ * The cross-probe sentence (F5):
+ * "🔗 **browse · open shop:** LCP +310 ms; 41 extra queries in this step took 270 ms."
+ */
+function linkLine(link: CrossProbeLink): string {
+  const where = link.step === '' ? link.flow : `${link.flow} · ${link.step}`;
+  const queries = `${String(link.extraQueries)} extra ${link.extraQueries === 1 ? 'query' : 'queries'}`;
+  return `🔗 **${escape(where)}:** ${link.metric} ${signed(link.shiftMs)} ms; ${queries} in this step took ${Math.round(link.extraMs).toLocaleString('en-US')} ms.`;
 }
 
 /** No result at all, and the run is inconclusive: every flow was skipped, broken or left out. */
@@ -204,11 +224,11 @@ function visibleRow(result: MetricResult): Row | undefined {
       order: 1,
       cells: [
         escape(result.flow),
-        'Requests',
+        result.metric,
         String(result.base ?? '—'),
         String(result.pr ?? '—'),
         `${signed((result.pr ?? 0) - (result.base ?? 0))} (every run)`,
-        'Requests changed',
+        `${result.metric} changed`,
       ],
     };
   }
@@ -246,6 +266,8 @@ const FINDING_WORDS: Readonly<Record<Finding['type'], readonly [string, string]>
   'lost-caching': ['Caching', 'Lost caching header'],
   'new-domain': ['Third parties', 'New third-party domain'],
   'new-error': ['Errors', 'New error'],
+  'query-n-plus-one': ['Database', 'N+1 queries'],
+  'more-queries': ['Database', 'More queries'],
 };
 
 const ERROR_WORDS = {
@@ -256,7 +278,7 @@ const ERROR_WORDS = {
   'failed-request': 'New failed request',
 } as const;
 
-/** A network or error finding (D2): ⛔ if it blocks, ⚠️ if it warns, ℹ️ if it's only worth knowing. */
+/** A network, error (D2) or database (D3) finding: ⛔ if it blocks, ⚠️ if it warns, ℹ️ if it's only worth knowing. */
 function findingRow(finding: Finding): Row {
   const [metric, label] = FINDING_WORDS[finding.type];
   const meta = {
@@ -264,8 +286,14 @@ function findingRow(finding: Finding): Row {
     warning: { icon: '⚠️', order: 1 },
     info: { icon: 'ℹ️', order: 3 },
   }[finding.verdict];
+  // A database finding also says which request its queries ran during, when that's known (F1).
+  const during = finding.route === undefined ? '' : ` · during \`${escape(finding.route)}\``;
   const subject =
-    finding.type === 'transfer-size' ? '—' : `\`${escape(shorten(finding.subject))}\``;
+    finding.type === 'transfer-size'
+      ? '—'
+      : finding.type === 'more-queries'
+        ? `+${plural(finding.extraQueries ?? 0, 'query', 'queries')}${during}`
+        : `\`${escape(shorten(finding.subject))}\`${during}`;
   return {
     icon: meta.icon,
     order: meta.order,
@@ -361,7 +389,7 @@ function countPassedRow(result: CountResult): Row {
   return {
     icon: '✅',
     order: 0,
-    cells: [escape(result.flow), 'Requests in all', change, 'any change in every run'],
+    cells: [escape(result.flow), `${result.metric} in all`, change, 'any change in every run'],
   };
 }
 
@@ -416,6 +444,11 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
       'Requests and errors are exact counts per flow step (each step waits until the network is quiet). A finding is reported only if it shows in every PR run and in no base run; a new error, in at least half of the PR runs and no base run.',
     );
   }
+  if (hasQueries(analysis)) {
+    lines.push(
+      'Database queries are counted per flow step from Postgres\'s statement log; a query\'s shape is its text with the values stripped. "Took" is the time from the first of them to the last, trips to the database included.',
+    );
+  }
   lines.push(
     `Took ${formatDuration(context.durationMs)}${context.rawPath === undefined ? '' : ` · raw samples: \`${escape(context.rawPath)}\``}`,
   );
@@ -466,8 +499,8 @@ function signed(value: number, digits = 0): string {
   return `${rounded > 0 ? '+' : '−'}${text}`;
 }
 
-function plural(n: number, word: string): string {
-  return `${String(n)} ${word}${n === 1 ? '' : 's'}`;
+function plural(n: number, word: string, many = `${word}s`): string {
+  return `${String(n)} ${n === 1 ? word : many}`;
 }
 
 function shorten(text: string): string {

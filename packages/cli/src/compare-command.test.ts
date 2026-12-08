@@ -190,6 +190,7 @@ describe('outcome and summary', () => {
     mode: 'full',
     results: [],
     findings: [],
+    links: [],
     flowIssues: [],
     outcome: 'pass',
     skipped: [],
@@ -253,6 +254,40 @@ describe('outcome and summary', () => {
         '⛔ N+1 API calls in "browse · open shop": GET /api/ratings/:id (1× → 24×)',
         '⛔ New uncaught exception in "browse": TypeError: x is undefined (in 3 of 3 runs)',
         warning,
+      ].join('\n'),
+    );
+  });
+
+  it('names the database findings', () => {
+    const findings: Finding[] = [
+      {
+        type: 'query-n-plus-one',
+        flow: 'browse',
+        step: 'open shop',
+        verdict: 'regression',
+        subject: 'SELECT * FROM ratings WHERE product_id = ?',
+        base: '1×',
+        pr: '24× · 14 ms',
+        route: 'GET /products',
+        extraQueries: 23,
+        extraMs: 13.6,
+      },
+      {
+        type: 'more-queries',
+        flow: 'browse',
+        step: 'open cart',
+        verdict: 'warning',
+        subject: 'Database queries',
+        base: '5×',
+        pr: '7×',
+        extraQueries: 2,
+        extraMs: 0,
+      },
+    ];
+    expect(summaryLine(analysisWith({ outcome: 'regression', findings }))).toBe(
+      [
+        '⛔ N+1 queries in "browse · open shop": SELECT * FROM ratings WHERE product_id = ? (1× → 24× · 14 ms)',
+        '⚠️ More queries in "browse · open cart" (5× → 7×)',
       ].join('\n'),
     );
   });

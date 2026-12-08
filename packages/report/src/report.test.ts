@@ -55,6 +55,7 @@ const analysisWith = (parts: Partial<ComparisonAnalysis>): ComparisonAnalysis =>
   mode: 'full',
   results: [],
   findings: [],
+  links: [],
   flowIssues: [],
   outcome: 'pass',
   skipped: [],
@@ -305,6 +306,116 @@ describe('formatting helpers', () => {
       '| ℹ️ | browse · open shop | Requests | 1× | 0× | `GET /api/old` | Removed request |',
     ]);
     expect(text).toContain('A finding is reported only if it shows in every PR run');
+  });
+
+  it('shows the database findings, the cross-probe sentence and the query count (D3, F5)', () => {
+    const ratings = 'SELECT * FROM ratings WHERE product_id = ?';
+    const analysis = analysisWith({
+      outcome: 'regression',
+      results: [
+        lcp({ flow: 'browse', base: 200, pr: 220, shift: Math.log(1.1) }),
+        {
+          kind: 'count',
+          flow: 'browse',
+          metric: 'Requests',
+          runs: 20,
+          base: 40,
+          pr: 40,
+          baseRange: [40, 40],
+          prRange: [40, 40],
+          verdict: 'pass',
+        },
+        {
+          kind: 'count',
+          flow: 'browse',
+          metric: 'Queries',
+          runs: 20,
+          base: 3,
+          pr: 28,
+          baseRange: [3, 3],
+          prRange: [28, 28],
+          verdict: 'pass',
+        },
+      ],
+      findings: [
+        finding({
+          type: 'query-n-plus-one',
+          verdict: 'regression',
+          subject: ratings,
+          base: '1×',
+          pr: '24× · 14 ms',
+          route: 'GET /products',
+          extraQueries: 23,
+          extraMs: 13.6,
+        }),
+        finding({
+          type: 'more-queries',
+          step: 'open cart',
+          subject: 'Database queries',
+          base: '5×',
+          pr: '7× · 2 ms',
+          extraQueries: 2,
+          extraMs: 1.2,
+        }),
+        finding({
+          type: 'more-queries',
+          step: '',
+          subject: 'Database queries',
+          base: '5×',
+          pr: '6×',
+          route: 'GET /a|b`<i>',
+          extraQueries: 1,
+          extraMs: 0,
+        }),
+      ],
+      links: [
+        {
+          flow: 'browse',
+          step: 'open shop',
+          metric: 'LCP',
+          shiftMs: 20,
+          extraQueries: 23,
+          extraMs: 13.6,
+        },
+        { flow: 'a|b', step: '', metric: 'TTFB', shiftMs: 1.4, extraQueries: 1, extraMs: 1 },
+      ],
+      notes: ['a note'],
+    });
+    const text = formatComment(analysis, context);
+    expect(text).toContain('## pairrun · ⛔ 2 regressions · ⚠️ 2 warnings · ✅ 2 passed');
+    const rows = text.split('\n').filter((line) => /^\| (⛔|⚠️) .*\| Database \|/.test(line));
+    expect(rows).toEqual([
+      `| ⛔ | browse · open shop | Database | 1× | 24× · 14 ms | \`${ratings}\` · during \`GET /products\` | N+1 queries |`,
+      '| ⚠️ | browse · open cart | Database | 5× | 7× · 2 ms | +2 queries | More queries |',
+      "| ⚠️ | browse | Database | 5× | 6× | +1 query · during `GET /a\\|b'&lt;i&gt;` | More queries |",
+    ]);
+    // The sentences come right after the table, before the other remarks.
+    expect(text).toContain(
+      [
+        '| More queries |',
+        '',
+        '🔗 **browse · open shop:** LCP +20 ms; 23 extra queries in this step took 14 ms.',
+        '',
+        '🔗 **a\\|b:** TTFB +1 ms; 1 extra query in this step took 1 ms.',
+        '',
+        'ℹ️ a note',
+      ].join('\n'),
+    );
+    expect(text).toContain('| ✅ | browse | Requests in all | 40, unchanged (every run) |');
+    expect(text).toContain(
+      '| ✅ | browse | Queries in all | 3 → 28 (see the table above) | any change in every run |',
+    );
+    expect(text).toContain(
+      'Database queries are counted per flow step from Postgres\'s statement log; a query\'s shape is its text with the values stripped. "Took" is the time from the first of them to the last, trips to the database included.',
+    );
+    // Without query data, the comment says nothing about the database.
+    const without = formatComment(analysisWith({ results: [lcp({ verdict: 'pass' })] }), context);
+    expect(without).not.toContain('Database queries');
+    expect(without).not.toContain('🔗');
+    // Quick mode says the queries were counted too.
+    expect(formatComment({ ...analysis, mode: 'quick', links: [] }, context)).toContain(
+      'Requests, errors and database queries were counted',
+    );
   });
 
   it('says plainly that quick mode measured no timing (J6)', () => {

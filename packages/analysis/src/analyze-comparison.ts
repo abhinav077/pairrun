@@ -1,7 +1,10 @@
 /**
  * Turns the runs of a comparison into results per flow and metric:
- * timing metrics through the paired statistics (E1–E5), and the network and
- * error findings from each step's exact counts (E6, D2; network-findings.ts).
+ * timing metrics through the paired statistics (E1–E5), the network and
+ * error findings from each step's exact counts (E6, D2; network-findings.ts),
+ * and the database findings from each step's queries (D3; query-findings.ts).
+ * Where a slower page load and extra queries fall in the same step, and the
+ * queries explain at least half of the slowdown, the two are linked (F5).
  * Flows that didn't run on both sides are reported as such (spec B), pairs run
  * while the machine was off speed are left out (C13), and values that trend
  * with run order get a note (C9).
@@ -29,6 +32,7 @@ import { describeDrift, findDrift } from './drift.js';
 import { flowIssues, type FlowIssue, type FlowOutcome } from './flow-issues.js';
 import { median } from './median.js';
 import { networkFindings, unsettledSteps, type Finding } from './network-findings.js';
+import { queryFindings, totalQueries } from './query-findings.js';
 
 export { median };
 
@@ -118,11 +122,14 @@ export interface TimingResult {
   readonly pBetter: number;
 }
 
-/** How many requests a flow made in all. What changed is in the findings. */
+/**
+ * How many requests a flow made in all, or how many database queries it ran
+ * (only when both sides recorded them). What changed is in the findings.
+ */
 export interface CountResult {
   readonly kind: 'count';
   readonly flow: string;
-  readonly metric: 'Requests';
+  readonly metric: 'Requests' | 'Queries';
   readonly runs: number;
   /** Set when every run on each side had the same count. */
   readonly base?: number;
@@ -133,6 +140,7 @@ export interface CountResult {
   /**
    * `warning` only when the count changed in every run and no finding says why (results
    * saved before M6 have no steps to look in). Otherwise the findings carry the verdicts.
+   * Always `pass` for `Queries`.
    */
   readonly verdict: 'warning' | 'pass';
 }
@@ -146,8 +154,13 @@ export interface ComparisonAnalysis {
   /** `quick`: counts only, no timing results (spec J6). */
   readonly mode: 'full' | 'quick';
   readonly results: readonly MetricResult[];
-  /** What the PR changed on the network, and its new errors (D2), most serious first. */
+  /**
+   * What the PR changed on the network, its new errors (D2) and what it changed in the
+   * database (D3), most serious first.
+   */
   readonly findings: readonly Finding[];
+  /** Slower page loads that extra database queries explain (F5). Empty in quick mode. */
+  readonly links: readonly CrossProbeLink[];
   /** Flows that didn't simply run on both sides (spec B): failed in the PR, new UI, broken, flaky. */
   readonly flowIssues: readonly FlowIssue[];
   readonly outcome: Outcome;
@@ -162,6 +175,26 @@ export interface ComparisonAnalysis {
   /** Set when the PR's app failed before anything was measured (C1). */
   readonly appFailure?: AppFailure;
 }
+
+/**
+ * The cross-probe sentence (spec F5): a page-speed metric got slower, and the
+ * extra database queries in the step where that page loaded took at least half
+ * of the slowdown. "LCP +310 ms; 41 extra queries in this step took 270 ms."
+ */
+export interface CrossProbeLink {
+  readonly flow: string;
+  /** The step the page load started in; `''` outside steps. */
+  readonly step: string;
+  readonly metric: TimingMetricName;
+  /** How much slower the metric got, in ms. */
+  readonly shiftMs: number;
+  /** Over the step's database findings: how many more queries, and how much longer they took. */
+  readonly extraQueries: number;
+  readonly extraMs: number;
+}
+
+/** The extra queries must take at least this share of the slowdown to be linked to it (F5). */
+export const LINK_SHARE = 0.5;
 
 /** Where the PR's app failed: building, starting, seeding, logging in, or during the runs. */
 export interface AppFailure {
@@ -191,6 +224,7 @@ export function appFailureAnalysis(failure: AppFailure): ComparisonAnalysis {
     mode: 'full',
     results: [],
     findings: [],
+    links: [],
     flowIssues: [],
     outcome: 'regression',
     skipped: [],
@@ -229,8 +263,11 @@ export function analyzeComparison(
   }
   const pending: Pending[] = [];
   const counts: CountResult[] = [];
+  const queryCounts: CountResult[] = [];
   const findings: Finding[] = [];
   const unsettled: string[] = [];
+  const perFlowQueries: string[] = [];
+  const loadSteps = new Map<string, string>();
   const quick = options.mode === 'quick';
 
   for (const flow of flows) {
@@ -248,6 +285,16 @@ export function analyzeComparison(
     const flowFindings = networkFindings(flow, baseRuns, prRuns);
     findings.push(...flowFindings);
     counts.push(countResult(flow, baseRuns, prRuns, flowFindings));
+    const database = queryFindings(flow, baseRuns, prRuns);
+    findings.push(...database.findings);
+    queryCounts.push(...queryCountResult(flow, baseRuns, prRuns));
+    if (database.perFlow) {
+      perFlowQueries.push(
+        `"${flow}": a step marker was missing from the database log in at least one run, so its queries were compared for the whole flow, not per step.`,
+      );
+    }
+    const loadStep = commonLoadStep([...baseRuns, ...prRuns]);
+    if (loadStep !== undefined) loadSteps.set(flow, loadStep);
     for (const { step, runs: count } of unsettledSteps([...baseRuns, ...prRuns])) {
       unsettled.push(
         `"${flow}"${step === '' ? '' : ` · ${step}`} kept sending requests: it didn't go quiet within 5 s in ${plural(count, 'run')}, so its counts may differ from run to run.`,
@@ -317,11 +364,13 @@ export function analyzeComparison(
   for (const flow of flows) {
     results.push(...timings.filter((t) => t.flow === flow));
     results.push(...counts.filter((c) => c.flow === flow));
+    results.push(...queryCounts.filter((c) => c.flow === flow));
   }
   const notes = [
     ...droppedNote(options.dropPairs ?? []),
     ...baseFailureNotes(options.flows ?? []),
     ...unsettled,
+    ...perFlowQueries,
     ...(quick ? [] : findDrift(measured).map(describeDrift)),
   ];
   const order = { regression: 0, warning: 1, info: 2 } as const;
@@ -333,6 +382,11 @@ export function analyzeComparison(
     mode: quick ? 'quick' : 'full',
     results,
     findings: sorted,
+    // Quick mode has no timing results, so nothing to link the queries to.
+    links: flows.flatMap((flow) => {
+      const link = crossProbeLink(flow, loadSteps.get(flow), timings, sorted);
+      return link === undefined ? [] : [link];
+    }),
     flowIssues: issues,
     outcome: outcomeOf(timings, sorted, skipped, issues, quick, counts.length),
     skipped,
@@ -406,6 +460,104 @@ function countResult(
     baseRange: [Math.min(...baseCounts), Math.max(...baseCounts)],
     prRange: [Math.min(...prCounts), Math.max(...prCounts)],
     verdict: changed && !explained ? 'warning' : 'pass',
+  };
+}
+
+/**
+ * How many database queries the flow ran in all, when every run on both sides
+ * recorded them. It never warns by itself: the database findings say what changed.
+ */
+function queryCountResult(
+  flow: string,
+  base: readonly RunMetrics[],
+  pr: readonly RunMetrics[],
+): CountResult[] {
+  const totals = (runs: readonly RunMetrics[]): number[] =>
+    runs.flatMap((run) => (run.queries === undefined ? [] : [totalQueries(run.queries)]));
+  const baseCounts = totals(base);
+  const prCounts = totals(pr);
+  // Results saved before M7, and apps without a database, have no queries: no row.
+  if (baseCounts.length < base.length || prCounts.length < pr.length) return [];
+  const comparison = compareCounts(baseCounts, prCounts);
+  return [
+    {
+      kind: 'count',
+      flow,
+      metric: 'Queries',
+      runs: base.length,
+      ...(comparison.kind === 'exact' ? { base: comparison.base, pr: comparison.pr } : {}),
+      baseRange: [Math.min(...baseCounts), Math.max(...baseCounts)],
+      prRange: [Math.min(...prCounts), Math.max(...prCounts)],
+      verdict: 'pass',
+    },
+  ];
+}
+
+/**
+ * The step most runs started their page load in (RunMetrics.loadStep), or
+ * undefined when no run recorded one. On a tie, the one seen first.
+ */
+export function commonLoadStep(runs: readonly RunMetrics[]): string | undefined {
+  const seen = new Map<string, number>();
+  for (const run of runs) {
+    if (run.loadStep !== undefined) seen.set(run.loadStep, (seen.get(run.loadStep) ?? 0) + 1);
+  }
+  let common: string | undefined;
+  let most = 0;
+  for (const [step, count] of seen) {
+    if (count > most) [common, most] = [step, count];
+  }
+  return common;
+}
+
+/** The page-speed metrics of the flow's first page load, in the order the link prefers them. */
+const LOAD_METRICS: readonly TimingMetricName[] = ['LCP', 'FCP', 'TTFB'];
+const DATABASE_FINDINGS: ReadonlySet<Finding['type']> = new Set([
+  'query-n-plus-one',
+  'more-queries',
+]);
+
+/**
+ * The cross-probe sentence for one flow (F5), or undefined when there's none
+ * to make. It needs all of:
+ * - `loadStep`, the step the flow's page load started in: LCP, FCP and TTFB
+ *   are that load's, so only queries in that step can have slowed them;
+ * - a database finding in that step;
+ * - LCP, FCP or TTFB significantly slower (⛔ or ⚠️); the first of them that is, is used;
+ * - the findings' extra queries taking at least half of the slowdown (LINK_SHARE).
+ */
+export function crossProbeLink(
+  flow: string,
+  loadStep: string | undefined,
+  timings: readonly TimingResult[],
+  findings: readonly Finding[],
+): CrossProbeLink | undefined {
+  if (loadStep === undefined) return undefined;
+  const database = findings.filter(
+    (f) => f.flow === flow && f.step === loadStep && DATABASE_FINDINGS.has(f.type),
+  );
+  if (database.length === 0) return undefined;
+  const slower = LOAD_METRICS.flatMap((metric) =>
+    timings.filter(
+      (t) =>
+        t.flow === flow &&
+        t.metric === metric &&
+        (t.verdict === 'regression' || t.verdict === 'warning'),
+    ),
+  )[0];
+  if (slower === undefined) return undefined;
+  const shiftMs = slower.base * (Math.exp(slower.shift) - 1);
+  const extraQueries = database.reduce((sum, f) => sum + (f.extraQueries ?? 0), 0);
+  const extraMs = database.reduce((sum, f) => sum + (f.extraMs ?? 0), 0);
+  if (!(shiftMs > 0) || extraMs < LINK_SHARE * shiftMs) return undefined;
+  const tenth = (value: number): number => Math.round(value * 10) / 10;
+  return {
+    flow,
+    step: loadStep,
+    metric: slower.metric,
+    shiftMs: tenth(shiftMs),
+    extraQueries,
+    extraMs: tenth(extraMs),
   };
 }
 

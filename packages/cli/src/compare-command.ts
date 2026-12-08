@@ -19,6 +19,7 @@ import {
   appFailureAnalysis,
   DEFAULT_PAIRS,
   median,
+  totalQueries,
   type ComparisonAnalysis,
   type Finding,
   type Outcome,
@@ -398,12 +399,25 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   }
 
   const { comparison } = result;
-  const { analysis, dropPairs } = analyzeRuns(
+  const analyzed = analyzeRuns(
     comparison,
     `${result.base.sha} ${result.pr.sha}`,
     result.mode,
     floorsFrom(result.config.thresholds),
   );
+  const { dropPairs } = analyzed;
+  // The app has a database, but its queries couldn't be counted (D3): say why.
+  const probe = result.databaseProbe;
+  const analysis: ComparisonAnalysis =
+    probe === undefined || probe.on
+      ? analyzed.analysis
+      : {
+          ...analyzed.analysis,
+          notes: [
+            ...analyzed.analysis.notes,
+            `Database queries weren't counted${probe.reason === undefined ? '.' : `: ${probe.reason}`}`,
+          ],
+        };
   const resets = comparison.runs.flatMap((run) =>
     run.kind === 'timing' && run.resetMs !== undefined ? [run.resetMs] : [],
   );
@@ -492,6 +506,7 @@ function analysisJson(analysis: ComparisonAnalysis): Record<string, unknown> {
     ...(analysis.appFailure === undefined ? {} : { appFailure: analysis.appFailure }),
     results: analysis.results,
     findings: analysis.findings,
+    links: analysis.links,
     flowIssues: analysis.flowIssues,
     skipped: analysis.skipped,
     notes: analysis.notes,
@@ -543,7 +558,7 @@ function progress(
     const lcp = run.metrics?.lcp;
     const measured =
       mode === 'quick'
-        ? `${String(run.metrics?.requests ?? 0)} requests`
+        ? `${String(run.metrics?.requests ?? 0)} requests${queriesWords(run.metrics?.queries)}`
         : `LCP ${lcp === undefined ? '—' : `${String(Math.round(lcp))} ms`}`;
     const outcome =
       run.failure === undefined
@@ -554,6 +569,13 @@ function progress(
       `  [${String(run.sequence + 1).padStart(3)}] ${run.flow} · ${label} · ${run.side.padEnd(4)} ${outcome}${reset}\n`,
     );
   };
+}
+
+/** `, 12 queries` for the progress line, when the run recorded its database queries (D3). */
+function queriesWords(queries: Parameters<typeof totalQueries>[0] | undefined): string {
+  if (queries === undefined) return '';
+  const total = totalQueries(queries);
+  return `, ${String(total)} ${total === 1 ? 'query' : 'queries'}`;
 }
 
 export function exitCodeFor(outcome: Outcome): number {
@@ -631,6 +653,8 @@ function findingLine(finding: Finding): string {
     uncompressed: 'Response not compressed',
     'lost-caching': `Lost ${finding.header ?? 'caching'} header`,
     'new-domain': 'New third-party domain',
+    'query-n-plus-one': 'N+1 queries',
+    'more-queries': 'More queries',
     'new-error': {
       exception: 'New uncaught exception',
       rejection: 'New unhandled promise rejection',
@@ -643,7 +667,10 @@ function findingLine(finding: Finding): string {
     finding.type === 'new-error' || finding.type === 'new-domain'
       ? ` (${finding.pr})`
       : ` (${finding.base} → ${finding.pr})`;
-  const subject = finding.type === 'transfer-size' ? '' : `: ${shorten(finding.subject, 200)}`;
+  const subject =
+    finding.type === 'transfer-size' || finding.type === 'more-queries'
+      ? ''
+      : `: ${shorten(finding.subject, 200)}`;
   return `${icon} ${what} in "${where}"${subject}${change}`;
 }
 

@@ -359,6 +359,7 @@ describe('appFailureAnalysis', () => {
       mode: 'full',
       results: [],
       findings: [],
+      links: [],
       flowIssues: [],
       outcome: 'regression',
       skipped: [],

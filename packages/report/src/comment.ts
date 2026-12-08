@@ -7,6 +7,7 @@ import type {
   AppFailure,
   ComparisonAnalysis,
   CountResult,
+  Finding,
   FlowIssue,
   MetricResult,
   TimingResult,
@@ -66,6 +67,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     if (row) visible.push(row);
     else passed.push(passedRow(result));
   }
+  for (const finding of analysis.findings) visible.push(findingRow(finding));
   for (const issue of analysis.flowIssues) {
     const row = flowIssueRow(issue);
     if (row) visible.push(row);
@@ -73,6 +75,12 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   visible.sort((a, b) => a.order - b.order);
 
   const lines: string[] = [COMMENT_MARKER, `## ${headline(analysis)}`, ''];
+  if (analysis.mode === 'quick' && analysis.appFailure === undefined) {
+    lines.push(
+      '**Quick mode: counts only, timing not measured.** Requests and errors were counted; page speed needs a full run.',
+      '',
+    );
+  }
   if (analysis.appFailure !== undefined) {
     lines.push(...appFailureLines(analysis.appFailure, context), '');
   }
@@ -138,12 +146,14 @@ function headline(analysis: ComparisonAnalysis): string {
     analysis.results.filter(pred).length;
   const issues = (verdict: FlowIssue['verdict']): number =>
     analysis.flowIssues.filter((i) => i.verdict === verdict).length;
-  const regressions = count((r) => r.verdict === 'regression');
-  const warnings = count((r) => r.verdict === 'warning') + issues('warning');
+  const findings = (verdict: Finding['verdict']): number =>
+    analysis.findings.filter((f) => f.verdict === verdict).length;
+  const regressions = count((r) => r.verdict === 'regression') + findings('regression');
+  const warnings = count((r) => r.verdict === 'warning') + issues('warning') + findings('warning');
   const unsure =
     count((r) => r.verdict === 'inconclusive') + analysis.skipped.length + issues('inconclusive');
   const passed = count((r) => r.verdict === 'pass' || r.verdict === 'improvement');
-  const parts = ['pairrun'];
+  const parts = [analysis.mode === 'quick' ? 'pairrun (quick)' : 'pairrun'];
   if (regressions > 0) parts.push(`⛔ ${plural(regressions, 'regression')}`);
   if (warnings > 0) parts.push(`⚠️ ${plural(warnings, 'warning')}`);
   if (nothingMeasured(analysis)) {
@@ -189,25 +199,16 @@ function appFailureLines(failure: AppFailure, context: CommentContext): string[]
 function visibleRow(result: MetricResult): Row | undefined {
   if (result.kind === 'count') {
     if (result.verdict === 'pass') return undefined;
-    const icon = result.verdict === 'warning' ? '⚠️' : '❔';
-    const change =
-      result.base === undefined || result.pr === undefined
-        ? 'varies between runs'
-        : `${signed(result.pr - result.base)} (every run)`;
-    const what = [
-      ...result.added.map((k) => `new \`${escape(k)}\``),
-      ...result.removed.map((k) => `removed \`${escape(k)}\``),
-    ];
     return {
-      icon,
-      order: result.verdict === 'warning' ? 1 : 2,
+      icon: '⚠️',
+      order: 1,
       cells: [
         escape(result.flow),
         'Requests',
-        result.base === undefined ? '—' : String(result.base),
-        result.pr === undefined ? '—' : String(result.pr),
-        [change, ...what].join('<br>'),
-        result.verdict === 'warning' ? 'Requests changed' : 'Inconclusive',
+        String(result.base ?? '—'),
+        String(result.pr ?? '—'),
+        `${signed((result.pr ?? 0) - (result.base ?? 0))} (every run)`,
+        'Requests changed',
       ],
     };
   }
@@ -228,6 +229,53 @@ function visibleRow(result: MetricResult): Row | undefined {
       formatValue(result.pr, result.unit),
       formatChange(result),
       m.label,
+    ],
+  };
+}
+
+/** What each kind of finding is called in the Metric and Verdict columns. */
+const FINDING_WORDS: Readonly<Record<Finding['type'], readonly [string, string]>> = {
+  'n-plus-one': ['API calls', 'N+1 API calls'],
+  'duplicate-request': ['Requests', 'Duplicate request'],
+  'new-request': ['Requests', 'New request'],
+  'more-requests': ['Requests', 'More requests'],
+  'removed-request': ['Requests', 'Removed request'],
+  'fewer-requests': ['Requests', 'Fewer requests'],
+  'transfer-size': ['Transfer size', 'Larger download'],
+  uncompressed: ['Compression', 'Not compressed'],
+  'lost-caching': ['Caching', 'Lost caching header'],
+  'new-domain': ['Third parties', 'New third-party domain'],
+  'new-error': ['Errors', 'New error'],
+};
+
+const ERROR_WORDS = {
+  exception: 'New uncaught exception',
+  rejection: 'New unhandled promise rejection',
+  console: 'New console error',
+  http: 'New failed response',
+  'failed-request': 'New failed request',
+} as const;
+
+/** A network or error finding (D2): ⛔ if it blocks, ⚠️ if it warns, ℹ️ if it's only worth knowing. */
+function findingRow(finding: Finding): Row {
+  const [metric, label] = FINDING_WORDS[finding.type];
+  const meta = {
+    regression: { icon: '⛔', order: 0 },
+    warning: { icon: '⚠️', order: 1 },
+    info: { icon: 'ℹ️', order: 3 },
+  }[finding.verdict];
+  const subject =
+    finding.type === 'transfer-size' ? '—' : `\`${escape(shorten(finding.subject))}\``;
+  return {
+    icon: meta.icon,
+    order: meta.order,
+    cells: [
+      escape(finding.step === '' ? finding.flow : `${finding.flow} · ${finding.step}`),
+      metric,
+      escape(finding.base),
+      escape(finding.pr),
+      subject,
+      finding.errorKind === undefined ? label : ERROR_WORDS[finding.errorKind],
     ],
   };
 }
@@ -302,15 +350,18 @@ function passedRow(result: MetricResult): Row {
 }
 
 function countPassedRow(result: CountResult): Row {
+  const span = ([min, max]: readonly [number, number]): string =>
+    min === max ? String(min) : `${String(min)}–${String(max)}`;
+  const change =
+    result.base === undefined || result.pr === undefined
+      ? `${span(result.baseRange)} → ${span(result.prRange)}, varies between runs`
+      : result.base === result.pr
+        ? `${String(result.pr)}, unchanged (every run)`
+        : `${String(result.base)} → ${String(result.pr)} (see the table above)`;
   return {
     icon: '✅',
     order: 0,
-    cells: [
-      escape(result.flow),
-      'Requests',
-      `${String(result.pr ?? '?')}, unchanged (every run)`,
-      'any change',
-    ],
+    cells: [escape(result.flow), 'Requests in all', change, 'any change in every run'],
   };
 }
 
@@ -322,11 +373,15 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
     compared.kind === 'commits' ? ` on one machine (${machineWords(compared.machine)})` : '';
   if (nothingMeasured(analysis)) {
     lines.push(
-      `Planned: ${String(context.pairs)} pairs, alternating (base, PR, PR, base…)${where}, but no flow could be compared on both sides. Browser: ${escape(context.browser)}.`,
+      `Planned: ${String(context.pairs)} ${analysis.mode === 'quick' ? 'runs per side' : 'pairs'}, alternating (base, PR, PR, base…)${where}, but no flow could be compared on both sides. Browser: ${escape(context.browser)}.`,
     );
   } else if (analysis.appFailure === undefined) {
+    const runs =
+      analysis.mode === 'quick'
+        ? `${plural(context.pairs, 'run')} per side`
+        : `${String(context.pairs)} pairs`;
     lines.push(
-      `${String(context.pairs)} pairs, alternating (base, PR, PR, base…)${where}, one warm-up per side thrown away, fresh browser context every run. Browser: ${escape(context.browser)}.`,
+      `${runs}, alternating (base, PR, PR, base…)${where}, one warm-up per side thrown away, fresh browser context every run. Browser: ${escape(context.browser)}.`,
     );
   }
   if (compared.kind === 'urls') {
@@ -352,8 +407,13 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
     );
   }
   if (analysis.appFailure === undefined && !nothingMeasured(analysis)) {
+    if (analysis.mode !== 'quick') {
+      lines.push(
+        'Paired Wilcoxon + Hodges-Lehmann with a bootstrap interval; Holm-corrected for LCP and CLS, Benjamini-Hochberg for the rest.',
+      );
+    }
     lines.push(
-      'Paired Wilcoxon + Hodges-Lehmann with a bootstrap interval; Holm-corrected for LCP and CLS, Benjamini-Hochberg for the rest.',
+      'Requests and errors are exact counts per flow step (each step waits until the network is quiet). A finding is reported only if it shows in every PR run and in no base run; a new error, in at least half of the PR runs and no base run.',
     );
   }
   lines.push(

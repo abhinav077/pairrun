@@ -8,9 +8,10 @@ coverage/
 .next/
 next-env.d.ts
 
-# Playwright output
+# Playwright output, and logins saved by setup flows (never commit those)
 test-results/
 playwright-report/
+**/playwright/.auth/
 
 # pairrun run output (traces, HARs, samples)
 .pairrun/

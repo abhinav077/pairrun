@@ -3,6 +3,9 @@
 // The demo account comes from the seed data (scripts/seed.ts).
 import { expect, test } from '@playwright/test';
 
+// Starts logged out, though the other flows start logged in (perf/login.setup.ts).
+test.use({ storageState: { cookies: [], origins: [] } });
+
 test('login', async ({ page }) => {
   await test.step('open login', async () => {
     await page.goto('/login');

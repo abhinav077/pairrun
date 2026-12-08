@@ -2,6 +2,9 @@
 // Plain Playwright test: runs with `npx playwright test` and as a pairrun flow.
 import { expect, test } from '@playwright/test';
 
+// A guest: starts logged out, though the other flows start logged in (perf/login.setup.ts).
+test.use({ storageState: { cookies: [], origins: [] } });
+
 test('checkout', async ({ page }) => {
   await test.step('open product', async () => {
     await page.goto('/products/enamel-coffee-pot');

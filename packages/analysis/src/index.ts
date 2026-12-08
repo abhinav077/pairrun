@@ -26,3 +26,18 @@ export {
   type FlowStatus,
   type RunFailureInfo,
 } from './flow-issues.js';
+export {
+  formatNoiseReport,
+  formatSpread,
+  noiseReport,
+  quantile,
+  REPORT_CHECKPOINTS,
+  type MetricNoise,
+  type NoiseGroup,
+  type NoiseInput,
+  type NoiseReport,
+  type NoiseReportOptions,
+  type NoiseRun,
+  type SettingEffect,
+  type VerdictCounts,
+} from './noise-report.js';

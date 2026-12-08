@@ -1,5 +1,6 @@
 /** The `pairrun` command line: dispatches subcommands and turns errors into exit codes. */
 
+import { CALIBRATE_USAGE, parseCalibrateArgs, runCalibrateReport } from './calibrate-command.js';
 import {
   COMPARE_USAGE,
   ConfigError,
@@ -13,7 +14,9 @@ import {
 export const USAGE = `Usage: pairrun <command> [options]
 
 Commands:
-  compare   compare two commits (--base) or two running copies of an app (--base-url, --pr-url)
+  compare            compare two commits (--base) or two running copies of an app
+                     (--base-url, --pr-url)
+  calibrate-report   how noisy each metric is, from A/A comparisons' result.json
 
 Run "pairrun <command> --help" for a command's options.`;
 
@@ -32,6 +35,14 @@ export async function main(
       io.stdout(`${USAGE}\n`);
       return command === undefined ? EXIT.config : EXIT.pass;
     }
+    if (command === 'calibrate-report') {
+      const args = parseCalibrateArgs(rest);
+      if (args === 'help') {
+        io.stdout(`${CALIBRATE_USAGE}\n`);
+        return EXIT.pass;
+      }
+      return runCalibrateReport(args, io);
+    }
     if (command !== 'compare') throw new ConfigError(`Unknown command "${command}"`);
     const args = parseCompareArgs(rest);
     if (args === 'help') {
@@ -45,8 +56,7 @@ export async function main(
       return EXIT.interrupted;
     }
     if (error instanceof ConfigError || isUsageError(error)) {
-      const usage =
-        error instanceof ConfigError ? `\n\n${command === 'compare' ? COMPARE_USAGE : USAGE}` : '';
+      const usage = error instanceof ConfigError ? `\n\n${usageFor(command)}` : '';
       io.stderr(`pairrun: ${hideCredentials(error.message)}${usage}\n`);
       return EXIT.config;
     }
@@ -64,4 +74,11 @@ function isUsageError(error: unknown): error is Error {
   return (
     error instanceof Error && (error.name === 'UsageError' || error.name === 'ConfigFileError')
   );
+}
+
+/** The usage text to show after a bad option for this command. */
+function usageFor(command: string | undefined): string {
+  if (command === 'compare') return COMPARE_USAGE;
+  if (command === 'calibrate-report') return CALIBRATE_USAGE;
+  return USAGE;
 }

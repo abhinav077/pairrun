@@ -506,7 +506,9 @@ export function summaryLine(analysis: ComparisonAnalysis): string {
   // and doesn't change the outcome or the exit code.
   const worse = (blocking: boolean): string[] =>
     analysis.results.flatMap((r) => {
-      if (r.kind !== 'timing' || r.verdict !== 'regression' || r.blocking !== blocking) return [];
+      // Blocking metrics that got worse are regressions; the others are warnings (E4).
+      const worseVerdict = blocking ? 'regression' : 'warning';
+      if (r.kind !== 'timing' || r.verdict !== worseVerdict || r.blocking !== blocking) return [];
       const icon = blocking ? '⛔' : '⚠️';
       const name = blocking ? `${r.metric} regression` : `${r.metric} got slower`;
       if (r.scale === 'diff') return [`${icon} ${name} in "${r.flow}": +${r.shift.toFixed(3)}`];

@@ -216,7 +216,14 @@ describe('outcome and summary', () => {
   });
 
   it('shows FCP and TTFB getting slower as a warning, not a blocking regression', () => {
-    const ttfb: TimingResult = { ...lcp, metric: 'TTFB', blocking: false, base: 100 };
+    // A non-blocking metric that got slower has the verdict 'warning' (E4), never 'regression'.
+    const ttfb: TimingResult = {
+      ...lcp,
+      metric: 'TTFB',
+      blocking: false,
+      base: 100,
+      verdict: 'warning',
+    };
     const pass = analysisWith({ results: [{ ...lcp, verdict: 'pass' }, ttfb] });
     expect(summaryLine(pass)).toBe(
       '⚠️ TTFB got slower in "home page": +1,200 ms (+1,200%)\n✅ Pass. Smallest change this run could catch: LCP 5.0% in "home page".',

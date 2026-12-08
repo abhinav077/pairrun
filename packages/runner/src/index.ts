@@ -1,15 +1,17 @@
 export const PACKAGE_NAME = '@pairrun/runner';
 
-export { launchBrowser, type LaunchedBrowser } from './browser.js';
+export { AppStageError, type Stage } from './app-side.js';
+export { launchBrowser, type LaunchedBrowser, type LaunchOptions } from './browser.js';
+export { Cleanup } from './cleanup.js';
+export { compareUrls, type CompareOptions, type CompareRunResult } from './compare.js';
 export {
-  compareUrls,
-  FlowFailedError,
-  pairOrder,
-  type CompareOptions,
-  type CompareRunResult,
-  type RunRecord,
-  type Side,
-} from './compare.js';
+  compareRefs,
+  UsageError,
+  type CommitInfo,
+  type CompareRefsOptions,
+  type CompareRefsResult,
+  type CompareRefsSetup,
+} from './compare-refs.js';
 export {
   createTestFunction,
   withStepRecorder,
@@ -18,6 +20,26 @@ export {
   type FlowFixtures,
   type FlowTarget,
   type StepTiming,
+  type StorageState,
   type TestFunction,
 } from './flow-api.js';
-export { loadFlows } from './load-flows.js';
+export { loadFlows, loadFlowSources, urlFlow, type FlowSource } from './load-flows.js';
+export { flagOffSpeed, machineInfo, type MachineInfo } from './machine.js';
+export {
+  DIAGNOSTIC_RUNS,
+  FLAKY_SHARE,
+  flowStatus,
+  pairOrder,
+  RANDOM_SEED,
+  runComparison,
+  type ComparisonOptions,
+  type ComparisonResult,
+  type FlowReport,
+  type FlowStatus,
+  type RunFailure,
+  type RunKind,
+  type RunRecord,
+  type Side,
+  type SideTarget,
+  type SpeedCheckRecord,
+} from './run-loop.js';

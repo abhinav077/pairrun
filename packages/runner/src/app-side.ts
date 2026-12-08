@@ -1,0 +1,475 @@
+/**
+ * One side of a two-commit comparison, base or PR, from its build to its
+ * cleanup (spec C1, A3, A9, A4, C5, C10):
+ *
+ * - build it from its clean worktree (C1);
+ * - start it. With plain commands (A9): its backing services (the database)
+ *   as a Compose project, then the app on a free port, with `$PORT` and the
+ *   database URL set. With Docker Compose (A3): the whole stack as a Compose
+ *   project. Either way the project is rewritten so the two sides share
+ *   nothing: no ports, volumes, container names or images (compose.ts);
+ * - seed its database once; after the saved login, copy it to a template (A4);
+ * - around every run: unfreeze it, reset the database from the template, send
+ *   one warm-up request (C5), and freeze it again afterwards (C10).
+ *
+ * Everything it starts is added to the comparison's cleanup as soon as it
+ * exists, so a failure or Ctrl-C still stops it.
+ */
+
+import { existsSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+
+import type { AppConfig } from '@pairrun/config';
+
+import type { Cleanup } from './cleanup.js';
+import {
+  ComposeError,
+  ComposeProject,
+  isolateModel,
+  loadComposeModel,
+  pauseContainers,
+  unpauseContainers,
+  type ComposeModel,
+} from './compose.js';
+import {
+  DatabaseSnapshots,
+  postgresSettings,
+  postgresUrl,
+  type PostgresAccess,
+} from './database.js';
+import type { StorageState } from './flow-api.js';
+import {
+  CommandFailedError,
+  freePort,
+  runCommand,
+  scrubLine,
+  startProcess,
+  waitForReady,
+  type AppProcess,
+} from './processes.js';
+import type { Side, SideTarget } from './run-loop.js';
+
+/** Where a side failed: building, starting, seeding, logging in (auth.setup), or during the runs. */
+export type Stage = 'build' | 'start' | 'seed' | 'login' | 'run';
+
+/**
+ * A side's app failed at some stage. For the PR that's a result ("⛔ the PR's
+ * app doesn't start"); for base it's a pairrun error. `tail` holds the last log
+ * lines, scrubbed, for the run log only (spec I6: never in the comment).
+ */
+export class AppStageError extends Error {
+  override name = 'AppStageError';
+
+  constructor(
+    readonly side: Side,
+    readonly stage: Stage,
+    message: string,
+    readonly tail: readonly string[] = [],
+  ) {
+    super(message);
+  }
+}
+
+export interface AppSideOptions {
+  readonly side: Side;
+  readonly app: AppConfig;
+  /** The app's folder inside this side's worktree. */
+  readonly appDir: string;
+  /** This side's Compose project name, e.g. `pairrun-1a2b3c4d-base`. */
+  readonly project: string;
+  /** A folder for pairrun's own files about this side (the rewritten Compose file, the pid file). */
+  readonly workDir: string;
+  /** The environment the app's commands get (pairrun adds `$PORT` and the database URL). */
+  readonly env: NodeJS.ProcessEnv;
+  readonly cleanup: Cleanup;
+  /** Aborted on Ctrl-C: a running build or seed is stopped at once. */
+  readonly signal?: AbortSignal;
+}
+
+/** Longest a build may take. */
+const BUILD_TIMEOUT_MS = 30 * 60_000;
+/** Longest a seed may take. */
+const SEED_TIMEOUT_MS = 10 * 60_000;
+/** Longest `docker compose up` may take, including pulling images on a fresh machine. */
+const UP_TIMEOUT_SEC = 300;
+/** Postgres's port inside its container, unless the service sets PGPORT. */
+const POSTGRES_PORT = 5432;
+
+export class AppSide {
+  readonly side: Side;
+  readonly #options: AppSideOptions;
+  /** Compose project: backing services (plain commands) or the whole stack (Compose). */
+  #project: ComposeProject | undefined;
+  #model: ComposeModel | undefined;
+  #process: AppProcess | undefined;
+  #database: DatabaseSnapshots | undefined;
+  #databaseUrl: string | undefined;
+  #url: string | undefined;
+  #appContainers: readonly string[] = [];
+  #serviceContainers: readonly string[] = [];
+  #warnings: readonly string[] = [];
+
+  constructor(options: AppSideOptions) {
+    this.side = options.side;
+    this.#options = options;
+  }
+
+  /**
+   * What prepare() found the two sides can't keep apart in the Compose file, such as an
+   * external volume both would share. Plain sentences, for the run log.
+   */
+  get warnings(): readonly string[] {
+    return this.#warnings;
+  }
+
+  /** The app's address once it has started, e.g. `http://localhost:41234`. */
+  get url(): string {
+    if (this.#url === undefined) throw new Error(`pairrun: the ${this.side} app hasn't started`);
+    return this.#url;
+  }
+
+  /**
+   * Reads and rewrites the Compose files, and with plain commands starts the
+   * backing services, so the build can already reach the database.
+   */
+  async prepare(): Promise<void> {
+    const { app, appDir, env, workDir } = this.#options;
+    const file = app.mode === 'compose' ? app.compose : app.services;
+    if (file === undefined) {
+      if (app.database !== undefined) {
+        throw new Error(
+          'pairrun.yml: app.database names a Compose service, so app.services must name the Compose file that runs it',
+        );
+      }
+      return;
+    }
+    // The Compose file comes from this side's commit, so a PR can break it: that's the PR's failure.
+    let model: ComposeModel;
+    try {
+      model = await loadComposeModel([resolve(appDir, file)], { cwd: appDir, env });
+    } catch (error) {
+      throw this.#stageError('start', `${file} can't be read`, error);
+    }
+    const database = app.database?.service;
+    if (database !== undefined && model.services[database] === undefined) {
+      throw new AppStageError(
+        this.side,
+        'start',
+        `pairrun.yml: app.database.service is "${database}", but ${file} has no such service (it has: ${serviceNames(model)})`,
+      );
+    }
+    if (app.mode === 'compose' && model.services[app.service] === undefined) {
+      throw new AppStageError(
+        this.side,
+        'start',
+        `pairrun.yml: app.service is "${app.service}", but ${file} has no such service (it has: ${serviceNames(model)})`,
+      );
+    }
+    const expose = [
+      ...(app.mode === 'compose' ? [{ service: app.service, port: app.port }] : []),
+      ...(database === undefined
+        ? []
+        : [{ service: database, port: this.#postgresPort(model, database) }]),
+    ];
+    const isolated = isolateModel(model, {
+      project: this.#options.project,
+      expose,
+      ...(database === undefined ? {} : { databaseService: database }),
+    });
+    this.#model = isolated.model;
+    this.#warnings = isolated.warnings;
+    this.#project = new ComposeProject(
+      this.#options.project,
+      join(workDir, `${this.side}.compose.json`),
+      { cwd: workDir, env, scrub: scrubLine, ...this.#signal() },
+    );
+    await this.#project.write(isolated.model);
+    if (app.mode === 'commands') await this.#startCompose();
+  }
+
+  /** Builds the app (C1). Throws AppStageError with the build's last lines. */
+  async build(): Promise<void> {
+    const { app, appDir } = this.#options;
+    if (app.mode === 'compose') {
+      try {
+        await this.#compose().build();
+      } catch (error) {
+        throw this.#stageError('build', `docker compose build failed`, error);
+      }
+      return;
+    }
+    if (app.build === undefined) return;
+    try {
+      await runCommand(app.build, {
+        cwd: appDir,
+        env: this.#appEnv(),
+        timeoutMs: BUILD_TIMEOUT_MS,
+        ...this.#signal(),
+      });
+    } catch (error) {
+      throw this.#stageError('build', `"${app.build}" failed`, error);
+    }
+  }
+
+  /** Starts the app and waits until its ready path answers 200 (A3). */
+  async start(): Promise<void> {
+    const { app, appDir, cleanup, workDir } = this.#options;
+    if (app.mode === 'compose') {
+      await this.#startCompose();
+      const project = this.#compose();
+      this.#url = `http://127.0.0.1:${String(await project.hostPort(app.service, app.port))}`;
+      try {
+        await waitForReady(`${this.#url}${app.ready}`);
+      } catch (error) {
+        throw new AppStageError(this.side, 'start', describe(error), await project.logs(50));
+      }
+      return;
+    }
+
+    const port = await freePort();
+    const child = startProcess(app.start, {
+      cwd: appDir,
+      env: { ...this.#appEnv(), PORT: String(port) },
+    });
+    this.#process = child;
+    const pidFile = pidFileOf(workDir, this.side);
+    writeFileSync(pidFile, `${String(child.pid)}\n`);
+    cleanup.add(`stop the ${this.side} app`, async () => {
+      await child.stop();
+      rmSync(pidFile, { force: true });
+    });
+    this.#url = `http://localhost:${String(port)}`;
+    try {
+      await waitForReady(`${this.#url}${app.ready}`, { isAlive: () => child.isRunning() });
+    } catch (error) {
+      throw new AppStageError(this.side, 'start', describe(error), child.tail());
+    }
+  }
+
+  /** Runs `app.seed` once (A4): on this machine with plain commands, in the app's container with Compose. */
+  async seed(): Promise<void> {
+    const { app, appDir } = this.#options;
+    if (app.seed === undefined) return;
+    try {
+      if (app.mode === 'compose') {
+        await this.#compose().exec(app.service, app.seed, { timeoutMs: SEED_TIMEOUT_MS });
+      } else {
+        await runCommand(app.seed, {
+          cwd: appDir,
+          env: this.#appEnv(),
+          timeoutMs: SEED_TIMEOUT_MS,
+          ...this.#signal(),
+        });
+      }
+    } catch (error) {
+      throw this.#stageError('seed', `"${app.seed}" failed`, error);
+    }
+  }
+
+  /**
+   * Copies the seeded database to its template (A4), then freezes the whole
+   * side. The app is frozen first, so it can't reconnect while Postgres copies
+   * the database.
+   */
+  async snapshot(): Promise<void> {
+    await this.#freezeApp();
+    await this.#database?.snapshot();
+    await this.#freezeServices();
+  }
+
+  /** What the run loop needs: the address, the saved login, and the hooks around each run. */
+  target(storageState?: StorageState): SideTarget {
+    return {
+      url: this.url,
+      ...(storageState === undefined ? {} : { storageState }),
+      beforeRun: () => this.#beforeRun(),
+      afterRun: () => this.#afterRun(),
+    };
+  }
+
+  /** The app's last log lines, scrubbed, for a failure message. */
+  async tail(): Promise<readonly string[]> {
+    if (this.#process !== undefined) return this.#process.tail();
+    if (this.#project !== undefined && this.#options.app.mode === 'compose') {
+      return this.#project.logs(50);
+    }
+    return [];
+  }
+
+  /** Unfreeze, reset the database, then one warm-up request through the app (C5, C10). */
+  async #beforeRun(): Promise<{ readonly resetMs?: number }> {
+    await unpauseContainers(this.#serviceContainers);
+    const resetMs = await this.#database?.reset();
+    this.#process?.resume();
+    await unpauseContainers(this.#appContainers);
+    await this.#warmUpRequest();
+    return resetMs === undefined ? {} : { resetMs };
+  }
+
+  async #afterRun(): Promise<void> {
+    await this.#freezeApp();
+    await this.#freezeServices();
+  }
+
+  async #freezeApp(): Promise<void> {
+    this.#process?.pause();
+    await pauseContainers(this.#appContainers);
+  }
+
+  async #freezeServices(): Promise<void> {
+    await pauseContainers(this.#serviceContainers);
+  }
+
+  /**
+   * One request to the ready path, thrown away (C5). After a reset the app's
+   * database connections are closed; this opens one again before the timer.
+   */
+  async #warmUpRequest(): Promise<void> {
+    const url = `${this.url}${this.#options.app.ready}`;
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+      await response.arrayBuffer();
+      if (!response.ok) throw new Error(`${url} answered ${String(response.status)}`);
+    } catch (error) {
+      const stopped = this.#process !== undefined && !this.#process.isRunning();
+      throw new AppStageError(
+        this.side,
+        'run',
+        stopped
+          ? 'the app stopped during the runs'
+          : `the app stopped answering: ${describe(error)}`,
+        await this.tail(),
+      );
+    }
+  }
+
+  /** Starts the Compose project and, if there's a database, connects to it for the resets. */
+  async #startCompose(): Promise<void> {
+    const project = this.#compose();
+    const { app, cleanup } = this.#options;
+    // Added first, so it runs last (cleanup goes in reverse): once the containers are gone,
+    // closing takes no time. Before, the database is usually paused and wouldn't answer.
+    cleanup.add(
+      `close the ${this.side} database connection`,
+      () => this.#database?.close() ?? Promise.resolve(),
+    );
+    cleanup.add(`remove the ${this.side} containers`, () => project.down());
+    try {
+      await project.up({ timeoutSec: UP_TIMEOUT_SEC });
+    } catch (error) {
+      throw this.#stageError('start', 'docker compose up failed', error);
+    }
+    const all = await project.containerIds();
+    this.#appContainers = app.mode === 'compose' ? await project.containerIds([app.service]) : [];
+    this.#serviceContainers = all.filter((id) => !this.#appContainers.includes(id));
+
+    const database = app.database;
+    if (database === undefined) return;
+    const model = this.#modelOrThrow();
+    const settings = postgresSettings(environmentOf(model, database.service));
+    const access: PostgresAccess = {
+      host: '127.0.0.1',
+      port: await project.hostPort(database.service, this.#postgresPort(model, database.service)),
+      ...settings,
+    };
+    this.#databaseUrl = postgresUrl(access);
+    this.#database = await DatabaseSnapshots.connect(access);
+  }
+
+  /** The app's environment: pairrun's, plus the database URL under `url_env` (plain commands). */
+  #appEnv(): NodeJS.ProcessEnv {
+    const database = this.#options.app.database;
+    if (database === undefined || this.#databaseUrl === undefined) return this.#options.env;
+    return { ...this.#options.env, [database.urlEnv]: this.#databaseUrl };
+  }
+
+  #signal(): { readonly signal?: AbortSignal } {
+    const { signal } = this.#options;
+    return signal === undefined ? {} : { signal };
+  }
+
+  #compose(): ComposeProject {
+    if (this.#project === undefined) throw new Error('pairrun: prepare() must run first');
+    return this.#project;
+  }
+
+  #modelOrThrow(): ComposeModel {
+    if (this.#model === undefined) throw new Error('pairrun: prepare() must run first');
+    return this.#model;
+  }
+
+  /** The database's port in its container: PGPORT if the service sets it, else 5432. */
+  #postgresPort(model: ComposeModel, service: string): number {
+    const port = Number(environmentOf(model, service)['PGPORT'] ?? POSTGRES_PORT);
+    return Number.isInteger(port) && port > 0 ? port : POSTGRES_PORT;
+  }
+
+  #stageError(stage: Stage, what: string, error: unknown): AppStageError {
+    if (error instanceof CommandFailedError) {
+      const how = error.timedOut
+        ? 'took too long'
+        : error.exitCode === null
+          ? `was stopped (${error.signal ?? 'signal'})`
+          : `exited with code ${String(error.exitCode)}`;
+      return new AppStageError(this.side, stage, `${what}: it ${how}`, error.tail);
+    }
+    if (error instanceof ComposeError) {
+      return new AppStageError(this.side, stage, `${what}: ${error.message}`, error.tail);
+    }
+    return new AppStageError(this.side, stage, `${what}: ${describe(error)}`);
+  }
+}
+
+/**
+ * A service's environment from the resolved Compose model. Compose writes a
+ * literal `$` as `$$` there (so the file can be read again); this undoes that.
+ */
+function environmentOf(
+  model: ComposeModel,
+  service: string,
+): Readonly<Record<string, string | undefined>> {
+  const environment = model.services[service]?.environment ?? {};
+  return Object.fromEntries(
+    Object.entries(environment).map(([key, value]) => [key, value?.replaceAll('$$', '$')]),
+  );
+}
+
+function serviceNames(model: ComposeModel): string {
+  return Object.keys(model.services).join(', ');
+}
+
+/** Where a side's app process id is kept while it runs, so a later run can stop a leftover. */
+export function pidFileOf(workDir: string, side: Side): string {
+  return join(workDir, `${side}.pid`);
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Stops an app a crashed earlier comparison left running (its pid file is
+ * still there), so it doesn't hold a port and memory for ever. Only a process
+ * whose folder is inside this side's worktree is stopped: a pid can be reused
+ * by an unrelated process. Linux only (it reads /proc); elsewhere it does nothing.
+ */
+export function stopLeftoverApp(pidFile: string, worktree: string): void {
+  if (!existsSync(pidFile)) return;
+  const pid = Number(readFileSync(pidFile, 'utf8').trim());
+  rmSync(pidFile, { force: true });
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  let folder: string;
+  try {
+    folder = readlinkSync(`/proc/${String(pid)}/cwd`);
+  } catch {
+    return; // not running, or not Linux
+  }
+  if (!folder.startsWith(worktree)) return;
+  for (const signal of ['SIGCONT', 'SIGKILL'] as const) {
+    try {
+      process.kill(-pid, signal);
+    } catch {
+      // already gone
+    }
+  }
+}

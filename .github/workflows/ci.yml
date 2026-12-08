@@ -123,3 +123,67 @@ jobs:
       - name: Stop
         if: always()
         run: docker compose down --volumes
+
+  # pairrun itself (M4): it checks out two commits, builds and starts both,
+  # and compares them. The same commit on both sides must not be called a
+  # regression, and a commit with the slow image planted must be. Once with
+  # plain commands, once with Docker Compose.
+  compare:
+    name: compare two commits (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: plain commands
+            config: examples/shop/pairrun.yml
+          - mode: Docker Compose
+            config: examples/shop/pairrun.compose.yml
+    env:
+      CONFIG: ${{ matrix.config }}
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history: pairrun looks for the merge base.
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Plant the slow image on a branch
+        run: |
+          here=$(git rev-parse HEAD)
+          git switch --create slow-image
+          sed -i "s/^const PLANTED_IN_CODE: readonly Regression\[\] = \[\];/const PLANTED_IN_CODE: readonly Regression[] = ['slow-image'];/" examples/shop/src/lib/planted.ts
+          if git diff --quiet; then echo "planted.ts didn't change"; exit 1; fi
+          git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant the slow image'
+          git switch --detach "$here"
+      - name: The same commit on both sides is no regression (A/A)
+        run: |
+          set +e
+          pnpm pairrun compare --base HEAD --pr HEAD --config "$CONFIG" --pairs 6
+          code=$?
+          # 0 is a pass; 2 (inconclusive) is fine with so few pairs; 1 would be a false alarm.
+          echo "pairrun exited with $code"
+          [ "$code" -eq 0 ] || [ "$code" -eq 2 ]
+      - name: The planted slow image is a regression
+        run: |
+          set +e
+          pnpm pairrun compare --base HEAD --pr slow-image --config "$CONFIG" --pairs 8
+          code=$?
+          echo "pairrun exited with $code"
+          [ "$code" -eq 1 ]
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          docker volume ls --quiet --filter name=pairrun- | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

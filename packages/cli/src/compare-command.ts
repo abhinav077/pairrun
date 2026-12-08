@@ -1,25 +1,46 @@
 /**
- * `pairrun compare --base-url <url> --pr-url <url> --flow <file> [--pairs 20]`
- * (spec J4): runs the flows against both URLs, prints the comment, saves the
- * raw samples, and sets the exit code (spec J7).
+ * `pairrun compare`: compares two versions of an app, prints the comment,
+ * saves every sample, and sets the exit code (spec J7). Two ways:
+ *
+ * - `--base <ref> [--pr <ref>]` (J1): two commits of this repository. pairrun
+ *   builds, starts and seeds both, as pairrun.yml says, and runs them side by
+ *   side on this machine.
+ * - `--base-url <url> --pr-url <url> --flow <file>` (J4): two copies of the
+ *   app someone else started.
  */
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
-import { analyzeComparison, type ComparisonAnalysis, type Outcome } from '@pairrun/analysis';
-import { formatComment } from '@pairrun/report';
-import { compareUrls, type CompareRunResult, type RunRecord } from '@pairrun/runner';
+import {
+  analyzeComparison,
+  appFailureAnalysis,
+  median,
+  type ComparisonAnalysis,
+  type Outcome,
+  type SampleRun,
+  type TimingMetricName,
+} from '@pairrun/analysis';
+import type { ThresholdFloors } from '@pairrun/config';
+import { formatComment, type CommentContext } from '@pairrun/report';
+import {
+  compareRefs,
+  compareUrls,
+  flagOffSpeed,
+  type ComparisonResult,
+  type RunRecord,
+} from '@pairrun/runner';
 import { logShiftToPercent } from '@pairrun/stats';
 
-/** Exit codes (spec J7). */
+/** Exit codes (spec J7), plus the usual 130 for a run stopped with Ctrl-C. */
 export const EXIT = {
   pass: 0,
   regression: 1,
   inconclusive: 2,
   error: 3,
   config: 4,
+  interrupted: 130,
 } as const;
 
 export const RESULT_SCHEMA = 1;
@@ -29,30 +50,63 @@ export class ConfigError extends Error {
   override name = 'ConfigError';
 }
 
-export interface CompareArgs {
-  readonly baseUrl: string;
-  readonly prUrl: string;
-  readonly flowFile: string;
+interface CommonArgs {
   readonly pairs: number;
   readonly json: boolean;
   readonly outDir: string;
 }
 
-export const COMPARE_USAGE = `Usage: pairrun compare --base-url <url> --pr-url <url> --flow <file> [options]
+/** Two running copies of the app (J4). */
+export interface UrlArgs extends CommonArgs {
+  readonly mode: 'urls';
+  readonly baseUrl: string;
+  readonly prUrl: string;
+  readonly flowFile: string;
+  /** Other sites the pages may still reach (C12), lowercased: `--allow`, which can be repeated. */
+  readonly allow: readonly string[];
+}
 
-Runs the flow against both URLs in alternating pairs and prints the verdict.
+/** Two commits of this repository, built and run by pairrun (J1). */
+export interface RefArgs extends CommonArgs {
+  readonly mode: 'refs';
+  readonly base: string;
+  readonly pr: string;
+  readonly configFile: string;
+  /** Keep the two checkouts afterwards. */
+  readonly keep: boolean;
+}
 
-Options:
+export type CompareArgs = UrlArgs | RefArgs;
+
+export const COMPARE_USAGE = `Usage: pairrun compare --base <ref> [--pr <ref>] [options]
+       pairrun compare --base-url <url> --pr-url <url> --flow <file> [options]
+
+Compares two versions of your app in alternating pairs and prints the verdict.
+
+Two commits (builds, starts and seeds both, as pairrun.yml says):
+  --base <ref>       the branch to compare against, e.g. main; base is where
+                     the PR split off it (their merge base)
+  --pr <ref>         the commit to check (default HEAD; commit your changes first)
+  --config <file>    pairrun.yml's path (default pairrun.yml)
+  --keep             keep the two checkouts in pairrun's cache folder afterwards
+
+Two running apps (someone else started them):
   --base-url <url>   the base version of the app
   --pr-url <url>     the PR version of the app
   --flow <file>      a Playwright test file; each test(...) is one flow
+  --allow <host>     let pages reach this other site, e.g. fonts.googleapis.com
+                     or *.example.com; repeat it for more (every other site
+                     gets an empty answer). With --base, use network.allow in
+                     pairrun.yml instead
+
+Options:
   --pairs <n>        number of base/PR pairs (default ${String(DEFAULT_PAIRS)})
-  --out <dir>        where raw samples are saved (default .pairrun)
+  --out <dir>        where results are saved (default .pairrun)
   --json             print the result as JSON instead of the comment
   -h, --help         show this help
 
 Exit codes: 0 pass (or warnings only), 1 blocking regression, 2 inconclusive,
-3 pairrun error, 4 bad options.`;
+3 pairrun error, 4 bad options, 130 stopped with Ctrl-C.`;
 
 export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' {
   let parsed;
@@ -60,9 +114,14 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
     parsed = parseArgs({
       args: [...argv],
       options: {
+        base: { type: 'string' },
+        pr: { type: 'string' },
+        config: { type: 'string' },
+        keep: { type: 'boolean' },
         'base-url': { type: 'string' },
         'pr-url': { type: 'string' },
         flow: { type: 'string' },
+        allow: { type: 'string', multiple: true },
         pairs: { type: 'string' },
         out: { type: 'string' },
         json: { type: 'boolean' },
@@ -77,22 +136,62 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
   const v = parsed.values;
   if (v.help === true) return 'help';
 
-  const missing = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] === undefined);
-  if (missing.length > 0) {
-    throw new ConfigError(`Missing ${missing.map((k) => `--${k}`).join(', ')}`);
-  }
   const pairs = v.pairs === undefined ? DEFAULT_PAIRS : Number(v.pairs);
   if (!Number.isInteger(pairs) || pairs < 2 || pairs > 1000) {
     throw new ConfigError(`--pairs must be a whole number from 2 to 1000, got "${v.pairs ?? ''}"`);
   }
+  const common = { pairs, json: v.json === true, outDir: v.out ?? '.pairrun' };
+
+  const urlFlags = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] !== undefined);
+  const refFlags = (['base', 'pr', 'config', 'keep'] as const).filter((k) => v[k] !== undefined);
+  if (urlFlags.length > 0 && refFlags.length > 0) {
+    throw new ConfigError(
+      `Use either --base (two commits) or --base-url, --pr-url and --flow (two running apps), not both: got --${refFlags[0] ?? ''} and --${urlFlags[0] ?? ''}`,
+    );
+  }
+  if (urlFlags.length > 0) {
+    const missing = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] === undefined);
+    if (missing.length > 0) {
+      throw new ConfigError(`Missing ${missing.map((k) => `--${k}`).join(', ')}`);
+    }
+    return {
+      mode: 'urls',
+      ...common,
+      baseUrl: checkUrl('--base-url', v['base-url'] ?? ''),
+      prUrl: checkUrl('--pr-url', v['pr-url'] ?? ''),
+      flowFile: v.flow ?? '',
+      allow: (v.allow ?? []).map(checkHost),
+    };
+  }
+  if (v.allow !== undefined) {
+    throw new ConfigError(
+      '--allow is for --base-url and --pr-url. With --base, list the hosts under network.allow in pairrun.yml',
+    );
+  }
+  if (v.base === undefined) {
+    throw new ConfigError(
+      'Missing --base: the branch to compare against, e.g. "pairrun compare --base main"',
+    );
+  }
   return {
-    baseUrl: checkUrl('--base-url', v['base-url'] ?? ''),
-    prUrl: checkUrl('--pr-url', v['pr-url'] ?? ''),
-    flowFile: v.flow ?? '',
-    pairs,
-    json: v.json === true,
-    outDir: v.out ?? '.pairrun',
+    mode: 'refs',
+    ...common,
+    base: v.base,
+    pr: v.pr ?? 'HEAD',
+    configFile: v.config ?? 'pairrun.yml',
+    keep: v.keep === true,
   };
+}
+
+/** The same host names pairrun.yml's network.allow takes: example.com or *.example.com. */
+const HOST_PATTERN = /^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*$/;
+
+function checkHost(value: string): string {
+  const host = value.toLowerCase();
+  if (HOST_PATTERN.test(host)) return host;
+  throw new ConfigError(
+    `--allow takes a host name like example.com or *.example.com (no https://, port or path), got "${value}"`,
+  );
 }
 
 function checkUrl(flag: string, value: string): string {
@@ -113,86 +212,34 @@ export interface CompareIo {
   readonly stderr: (text: string) => void;
 }
 
-export async function runCompare(args: CompareArgs, io: CompareIo): Promise<number> {
-  const started = Date.now();
-  const totalRuns = (args.pairs + 1) * 2; // per flow, warm-ups included
-  const progress = (run: RunRecord): void => {
-    const label = run.pair < 0 ? 'warm-up' : `pair ${String(run.pair + 1)}/${String(args.pairs)}`;
-    const lcp = run.metrics.lcp === undefined ? '—' : `${String(Math.round(run.metrics.lcp))} ms`;
-    io.stderr(
-      `  [${String(run.sequence + 1).padStart(3)}/${String(totalRuns)}] ${run.flow} · ${label} · ${run.side.padEnd(4)} LCP ${lcp}\n`,
-    );
-  };
+/**
+ * Runs the comparison and prints the result. `signal` stops it early (Ctrl-C):
+ * everything is cleaned up, then the promise rejects.
+ */
+export async function runCompare(
+  args: CompareArgs,
+  io: CompareIo,
+  signal?: AbortSignal,
+): Promise<number> {
+  return args.mode === 'urls' ? runUrls(args, io) : runRefs(args, io, signal);
+}
 
+async function runUrls(args: UrlArgs, io: CompareIo): Promise<number> {
+  const started = Date.now();
+  const dir = resultDir(args.outDir);
   io.stderr(`pairrun: ${String(args.pairs)} pairs, base ${args.baseUrl} vs PR ${args.prUrl}\n`);
   const result = await compareUrls({
     baseUrl: args.baseUrl,
     prUrl: args.prUrl,
     flowFile: args.flowFile,
     pairs: args.pairs,
-    onRun: progress,
+    allow: args.allow,
+    outDir: dir,
+    onRun: progress(io, args.pairs),
   });
-  const analysis = analyzeComparison(result.runs, { seed: `${args.baseUrl} ${args.prUrl}` });
+  const { analysis, dropPairs } = analyzeRuns(result, `${args.baseUrl} ${args.prUrl}`);
   const durationMs = Date.now() - started;
-  const rawPath = saveResult(args, result, analysis, durationMs);
-
-  if (args.json) {
-    io.stdout(`${JSON.stringify(resultJson(args, result, analysis, durationMs), null, 2)}\n`);
-  } else {
-    io.stdout(
-      formatComment(analysis, {
-        pairs: result.pairs,
-        browser: result.browser,
-        baseUrl: args.baseUrl,
-        prUrl: args.prUrl,
-        durationMs,
-        rawPath,
-      }),
-    );
-    io.stdout(`\n${summaryLine(analysis)}\n`);
-  }
-  return exitCodeFor(analysis.outcome);
-}
-
-export function exitCodeFor(outcome: Outcome): number {
-  return EXIT[outcome];
-}
-
-/** One plain line for the terminal, e.g. `⛔ LCP regression in "home page": +302 ms (+1,078%)`. */
-export function summaryLine(analysis: ComparisonAnalysis): string {
-  const regressions = analysis.results.filter(
-    (r) => r.kind === 'timing' && r.verdict === 'regression',
-  );
-  if (regressions.length > 0) {
-    return regressions
-      .map((r) => {
-        if (r.kind !== 'timing') return '';
-        if (r.scale === 'diff')
-          return `⛔ ${r.metric} regression in "${r.flow}": +${r.shift.toFixed(3)}`;
-        const ms = Math.round(r.base * (Math.exp(r.shift) - 1));
-        const pct = Math.round(logShiftToPercent(r.shift)).toLocaleString('en-US');
-        return `⛔ ${r.metric} regression in "${r.flow}": +${ms.toLocaleString('en-US')} ms (+${pct}%)`;
-      })
-      .join('\n');
-  }
-  if (analysis.outcome === 'inconclusive') {
-    return '❔ Inconclusive: not enough evidence either way (see the table above).';
-  }
-  const catches = analysis.results.flatMap((r) =>
-    r.kind === 'timing' && r.metric === 'LCP'
-      ? [`LCP ${logShiftToPercent(r.delta).toFixed(1)}% in "${r.flow}"`]
-      : [],
-  );
-  return `✅ Pass. Smallest change this run could catch: ${catches.join(', ') || 'see the table above'}.`;
-}
-
-function resultJson(
-  args: CompareArgs,
-  result: CompareRunResult,
-  analysis: ComparisonAnalysis,
-  durationMs: number,
-): unknown {
-  return {
+  const json = {
     schema: RESULT_SCHEMA,
     mode: 'urls',
     baseUrl: args.baseUrl,
@@ -201,27 +248,277 @@ function resultJson(
     pairs: result.pairs,
     browser: result.browser,
     durationMs,
+    ...analysisJson(analysis),
+    ...comparisonJson(result, dropPairs),
+  };
+  const rawPath = saveResult(dir, json);
+  const context: CommentContext = {
+    pairs: result.pairs,
+    browser: result.browser,
+    durationMs,
+    rawPath,
+    compared: { kind: 'urls', baseUrl: args.baseUrl, prUrl: args.prUrl },
+    blockedHosts: blockedHosts(result.runs),
+  };
+  return print(args, io, analysis, context, json);
+}
+
+async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Promise<number> {
+  const started = Date.now();
+  const dir = resultDir(args.outDir);
+  const result = await compareRefs({
+    cwd: process.cwd(),
+    base: args.base,
+    pr: args.pr,
+    configFile: args.configFile,
+    pairs: args.pairs,
+    outDir: dir,
+    keepWorktrees: args.keep,
+    log: (line) => {
+      io.stderr(`${line}\n`);
+    },
+    onRun: progress(io, args.pairs),
+    ...(signal === undefined ? {} : { signal }),
+  });
+  const durationMs = Date.now() - started;
+  const compared = {
+    kind: 'commits',
+    base: { ref: result.base.ref, sha: result.base.sha },
+    pr: { ref: result.pr.ref, sha: result.pr.sha },
+    startMode: result.config.app.mode,
+    machine: result.machine,
+  } as const;
+  const setup = {
+    schema: RESULT_SCHEMA,
+    mode: 'refs',
+    base: result.base,
+    pr: result.pr,
+    config: { path: result.configPath, from: result.configFrom },
+    startMode: result.config.app.mode,
+    machine: result.machine,
+    buildMs: result.buildMs,
+  };
+
+  if (result.kind === 'pr-failed') {
+    const analysis = appFailureAnalysis({ stage: result.stage, message: result.message });
+    const json = { ...setup, pairs: args.pairs, durationMs, ...analysisJson(analysis) };
+    const rawPath = saveResult(dir, json);
+    const context: CommentContext = {
+      pairs: args.pairs,
+      browser: '',
+      durationMs,
+      rawPath,
+      compared,
+    };
+    return print(args, io, analysis, context, json);
+  }
+
+  const { comparison } = result;
+  const { analysis, dropPairs } = analyzeRuns(
+    comparison,
+    `${result.base.sha} ${result.pr.sha}`,
+    floorsFrom(result.config.thresholds),
+  );
+  const resets = comparison.runs.flatMap((run) =>
+    run.kind === 'timing' && run.resetMs !== undefined ? [run.resetMs] : [],
+  );
+  const medianResetMs = resets.length === 0 ? undefined : median(resets);
+  const json = {
+    ...setup,
+    pairs: comparison.pairs,
+    browser: result.browser,
+    durationMs,
+    ...(medianResetMs === undefined ? {} : { medianResetMs }),
+    ...analysisJson(analysis),
+    ...comparisonJson(comparison, dropPairs),
+  };
+  const rawPath = saveResult(dir, json);
+  const context: CommentContext = {
+    pairs: comparison.pairs,
+    browser: result.browser,
+    durationMs,
+    rawPath,
+    compared: { ...compared, ...(medianResetMs === undefined ? {} : { medianResetMs }) },
+    blockedHosts: blockedHosts(comparison.runs),
+  };
+  return print(args, io, analysis, context, json);
+}
+
+/**
+ * Leaves out the pairs whose CPU speed check was off (C13), then analyses the
+ * timing runs that have numbers. Warm-ups and diagnostic runs never count (C4, C11).
+ */
+function analyzeRuns(
+  result: ComparisonResult,
+  seed: string,
+  floors?: Partial<Record<TimingMetricName, number>>,
+): {
+  readonly analysis: ComparisonAnalysis;
+  readonly dropPairs: readonly { readonly flow: string; readonly pair: number }[];
+} {
+  const flagged = flagOffSpeed(result.speedChecks.map((check) => check.ms));
+  const dropPairs = result.speedChecks
+    .filter((_, index) => flagged[index] === true)
+    .map(({ flow, pair }) => ({ flow, pair }));
+  const samples: SampleRun[] = result.runs.flatMap((run) =>
+    run.kind === 'timing' && run.metrics !== undefined
+      ? [
+          {
+            flow: run.flow,
+            side: run.side,
+            pair: run.pair,
+            sequence: run.sequence,
+            metrics: run.metrics,
+          },
+        ]
+      : [],
+  );
+  const analysis = analyzeComparison(samples, {
+    seed,
+    flows: result.flows,
+    dropPairs,
+    ...(floors === undefined ? {} : { floors }),
+  });
+  return { analysis, dropPairs };
+}
+
+/** pairrun.yml's `thresholds` (lowercase names) as the analysis's floors. */
+function floorsFrom(thresholds: ThresholdFloors): Partial<Record<TimingMetricName, number>> {
+  const floors: Partial<Record<TimingMetricName, number>> = {};
+  if (thresholds.lcp !== undefined) floors.LCP = thresholds.lcp;
+  if (thresholds.cls !== undefined) floors.CLS = thresholds.cls;
+  if (thresholds.fcp !== undefined) floors.FCP = thresholds.fcp;
+  if (thresholds.ttfb !== undefined) floors.TTFB = thresholds.ttfb;
+  return floors;
+}
+
+/** Every other site any run's pages asked for (C12), sorted. */
+function blockedHosts(runs: readonly RunRecord[]): string[] {
+  return [...new Set(runs.flatMap((run) => run.blockedHosts))].sort();
+}
+
+function analysisJson(analysis: ComparisonAnalysis): Record<string, unknown> {
+  return {
     outcome: analysis.outcome,
+    ...(analysis.appFailure === undefined ? {} : { appFailure: analysis.appFailure }),
     results: analysis.results,
+    flowIssues: analysis.flowIssues,
     skipped: analysis.skipped,
+    notes: analysis.notes,
+  };
+}
+
+function comparisonJson(
+  result: ComparisonResult,
+  dropPairs: readonly { readonly flow: string; readonly pair: number }[],
+): Record<string, unknown> {
+  return {
+    startTime: result.startTime,
+    flows: result.flows,
+    speedChecks: result.speedChecks,
+    droppedPairs: dropPairs,
     runs: result.runs,
   };
 }
 
-/** Save every sample and the analysis, so every printed number can be traced (working rule 4). */
-function saveResult(
+function print(
   args: CompareArgs,
-  result: CompareRunResult,
+  io: CompareIo,
   analysis: ComparisonAnalysis,
-  durationMs: number,
-): string {
-  const stamp = new Date().toISOString().replaceAll(':', '-').replace(/\..+$/, '');
-  const dir = join(args.outDir, `compare-${stamp}`);
-  mkdirSync(dir, { recursive: true });
-  const file = join(dir, 'result.json');
-  writeFileSync(
-    file,
-    `${JSON.stringify(resultJson(args, result, analysis, durationMs), null, 2)}\n`,
+  context: CommentContext,
+  json: unknown,
+): number {
+  if (args.json) {
+    io.stdout(`${JSON.stringify(json, null, 2)}\n`);
+  } else {
+    io.stdout(formatComment(analysis, context));
+    io.stdout(`\n${summaryLine(analysis)}\n`);
+  }
+  return exitCodeFor(analysis.outcome);
+}
+
+/** A progress line per run, on stderr, so `--json` output stays clean. */
+function progress(io: CompareIo, pairs: number): (run: RunRecord) => void {
+  return (run) => {
+    const label =
+      run.kind === 'warm-up'
+        ? 'warm-up'
+        : run.kind === 'diagnostic'
+          ? `diagnostic ${String(run.pair + 1)}`
+          : `pair ${String(run.pair + 1)}/${String(pairs)}`;
+    const lcp = run.metrics?.lcp;
+    const outcome =
+      run.failure === undefined
+        ? `LCP ${lcp === undefined ? '—' : `${String(Math.round(lcp))} ms`}`
+        : `failed: ${shorten(run.failure.message, 100)}`;
+    const reset = run.resetMs === undefined ? '' : ` · reset ${String(Math.round(run.resetMs))} ms`;
+    io.stderr(
+      `  [${String(run.sequence + 1).padStart(3)}] ${run.flow} · ${label} · ${run.side.padEnd(4)} ${outcome}${reset}\n`,
+    );
+  };
+}
+
+export function exitCodeFor(outcome: Outcome): number {
+  return EXIT[outcome];
+}
+
+/** One plain line for the terminal, e.g. `⛔ LCP regression in "home page": +302 ms (+1,078%)`. */
+export function summaryLine(analysis: ComparisonAnalysis): string {
+  if (analysis.appFailure !== undefined) {
+    return `⛔ The PR's app failed (${analysis.appFailure.stage}): ${analysis.appFailure.message}`;
+  }
+  const failedInPr = analysis.flowIssues.flatMap((issue) =>
+    issue.kind === 'failed-in-pr'
+      ? [
+          `⚠️ "${issue.flow}" failed in the PR${issue.failure === undefined ? '' : `: ${shorten(issue.failure.message, 200)}`}`,
+        ]
+      : [],
   );
+  const regressions = analysis.results.flatMap((r) => {
+    if (r.kind !== 'timing' || r.verdict !== 'regression') return [];
+    if (r.scale === 'diff')
+      return [`⛔ ${r.metric} regression in "${r.flow}": +${r.shift.toFixed(3)}`];
+    const ms = Math.round(r.base * (Math.exp(r.shift) - 1));
+    const pct = Math.round(logShiftToPercent(r.shift)).toLocaleString('en-US');
+    return [
+      `⛔ ${r.metric} regression in "${r.flow}": +${ms.toLocaleString('en-US')} ms (+${pct}%)`,
+    ];
+  });
+  if (regressions.length > 0) return [...regressions, ...failedInPr].join('\n');
+  if (analysis.outcome === 'inconclusive') {
+    return [
+      ...failedInPr,
+      analysis.results.length === 0
+        ? '❔ Inconclusive: no flow could be compared on both sides.'
+        : '❔ Inconclusive: not enough evidence either way (see the table above).',
+    ].join('\n');
+  }
+  const catches = analysis.results.flatMap((r) =>
+    r.kind === 'timing' && r.metric === 'LCP'
+      ? [`LCP ${logShiftToPercent(r.delta).toFixed(1)}% in "${r.flow}"`]
+      : [],
+  );
+  return [
+    ...failedInPr,
+    `✅ Pass. Smallest change this run could catch: ${catches.join(', ') || 'see the table above'}.`,
+  ].join('\n');
+}
+
+function shorten(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/** A new folder for this comparison's files: `.pairrun/compare-2026-12-08T14-05-00`. */
+function resultDir(outDir: string): string {
+  const stamp = new Date().toISOString().replaceAll(':', '-').replace(/\..+$/, '');
+  const dir = join(outDir, `compare-${stamp}`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** Saves every sample and the analysis, so every printed number can be traced (working rule 4). */
+function saveResult(dir: string, json: unknown): string {
+  const file = join(dir, 'result.json');
+  writeFileSync(file, `${JSON.stringify(json, null, 2)}\n`);
   return relative(process.cwd(), file) || file;
 }

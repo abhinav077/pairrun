@@ -12,5 +12,7 @@ export {
   summaryLine,
   type CompareArgs,
   type CompareIo,
+  type RefArgs,
+  type UrlArgs,
 } from './compare-command.js';
 export { main, USAGE } from './main.js';

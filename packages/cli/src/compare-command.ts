@@ -20,6 +20,7 @@ import {
   DEFAULT_PAIRS,
   median,
   type ComparisonAnalysis,
+  type Finding,
   type Outcome,
   type SampleRun,
   type TimingMetricName,
@@ -31,8 +32,10 @@ import {
   compareUrls,
   flagOffSpeed,
   parseStudy,
+  QUICK_RUNS,
   studyLabel,
   type ComparisonResult,
+  type RunMode,
   type RunRecord,
   type StudySettings,
 } from '@pairrun/runner';
@@ -57,7 +60,10 @@ export class ConfigError extends Error {
 }
 
 interface CommonArgs {
-  readonly pairs: number;
+  /** `--pairs`, when given. Default: DEFAULT_PAIRS, or QUICK_RUNS in quick mode. */
+  readonly pairs?: number;
+  /** `--quick` or `--full`, when given. Two commits otherwise follow pairrun.yml's `run.mode`. */
+  readonly runMode?: RunMode;
   readonly json: boolean;
   readonly outDir: string;
 }
@@ -111,7 +117,11 @@ Two running apps (someone else started them):
                      pairrun.yml instead
 
 Options:
-  --pairs <n>        number of base/PR pairs (default ${String(DEFAULT_PAIRS)})
+  --quick            quick mode: ${String(QUICK_RUNS)} runs per side, counts only (requests, errors,
+                     bytes, new domains); no timing verdicts. Takes minutes
+  --full             a full run, even if pairrun.yml says run.mode: quick
+  --pairs <n>        number of base/PR pairs (default ${String(DEFAULT_PAIRS)}; with --quick, runs
+                     per side, 1 to ${String(QUICK_RUNS)}, default ${String(QUICK_RUNS)})
   --out <dir>        where results are saved (default .pairrun)
   --json             print the result as JSON instead of the comment
   -h, --help         show this help
@@ -135,6 +145,8 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         flow: { type: 'string' },
         allow: { type: 'string', multiple: true },
         pairs: { type: 'string' },
+        quick: { type: 'boolean' },
+        full: { type: 'boolean' },
         out: { type: 'string' },
         json: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
@@ -148,11 +160,36 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
   const v = parsed.values;
   if (v.help === true) return 'help';
 
-  const pairs = v.pairs === undefined ? DEFAULT_PAIRS : Number(v.pairs);
-  if (!Number.isInteger(pairs) || pairs < 2 || pairs > 1000) {
-    throw new ConfigError(`--pairs must be a whole number from 2 to 1000, got "${v.pairs ?? ''}"`);
+  if (v.quick === true && v.full === true) {
+    throw new ConfigError('Use either --quick or --full, not both');
   }
-  const common = { pairs, json: v.json === true, outDir: v.out ?? '.pairrun' };
+  const runMode: RunMode | undefined =
+    v.quick === true ? 'quick' : v.full === true ? 'full' : undefined;
+  const pairs = v.pairs === undefined ? undefined : Number(v.pairs);
+  if (pairs !== undefined) {
+    if (runMode === 'quick') {
+      if (!Number.isInteger(pairs) || pairs < 1 || pairs > QUICK_RUNS) {
+        throw new ConfigError(
+          `With --quick, --pairs is the runs per side: a whole number from 1 to ${String(QUICK_RUNS)}, got "${v.pairs ?? ''}"`,
+        );
+      }
+    } else {
+      // With --base and neither --quick nor --full, pairrun.yml may still say quick, where 1
+      // run per side is fine: the runner checks once it has read the file.
+      const least = runMode === 'full' || v['base-url'] !== undefined ? 2 : 1;
+      if (!Number.isInteger(pairs) || pairs < least || pairs > 1000) {
+        throw new ConfigError(
+          `--pairs must be a whole number from ${String(least)} to 1000, got "${v.pairs ?? ''}"`,
+        );
+      }
+    }
+  }
+  const common = {
+    ...(pairs === undefined ? {} : { pairs }),
+    ...(runMode === undefined ? {} : { runMode }),
+    json: v.json === true,
+    outDir: v.out ?? '.pairrun',
+  };
 
   const urlFlags = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] !== undefined);
   const refFlags = (['base', 'pr', 'config', 'keep', 'study'] as const).filter(
@@ -254,22 +291,28 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
   // everything printed or saved shows them without (spec J4).
   const baseUrl = hideCredentials(args.baseUrl);
   const prUrl = hideCredentials(args.prUrl);
-  io.stderr(`pairrun: ${String(args.pairs)} pairs, base ${baseUrl} vs PR ${prUrl}\n`);
+  const runMode = args.runMode ?? 'full';
+  const pairs = args.pairs ?? (runMode === 'quick' ? QUICK_RUNS : DEFAULT_PAIRS);
+  io.stderr(
+    `pairrun: ${runMode === 'quick' ? `quick mode, ${String(pairs)} runs per side` : `${String(pairs)} pairs`}, base ${baseUrl} vs PR ${prUrl}\n`,
+  );
   const result = await compareUrls({
     baseUrl: args.baseUrl,
     prUrl: args.prUrl,
     flowFile: args.flowFile,
-    pairs: args.pairs,
+    pairs,
+    mode: runMode,
     allow: args.allow,
     outDir: dir,
-    onRun: progress(io, args.pairs),
+    onRun: progress(io, () => ({ mode: runMode, pairs })),
     ...(signal === undefined ? {} : { signal }),
   });
-  const { analysis, dropPairs } = analyzeRuns(result, `${args.baseUrl} ${args.prUrl}`);
+  const { analysis, dropPairs } = analyzeRuns(result, `${args.baseUrl} ${args.prUrl}`, runMode);
   const durationMs = Date.now() - started;
   const json = {
     schema: RESULT_SCHEMA,
     mode: 'urls',
+    runMode,
     baseUrl,
     prUrl,
     flowFile: args.flowFile,
@@ -294,19 +337,29 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
 async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Promise<number> {
   const started = Date.now();
   const dir = resultDir(args.outDir);
+  // Known once pairrun.yml is read: it may say run.mode: quick.
+  let plan: { mode: RunMode; pairs: number } = {
+    mode: args.runMode ?? 'full',
+    pairs: args.pairs ?? DEFAULT_PAIRS,
+  };
   const result = await compareRefs({
     cwd: process.cwd(),
     base: args.base,
     pr: args.pr,
     configFile: args.configFile,
-    pairs: args.pairs,
+    ...(args.pairs === undefined ? {} : { pairs: args.pairs }),
+    defaultPairs: DEFAULT_PAIRS,
+    ...(args.runMode === undefined ? {} : { mode: args.runMode }),
+    onPlan: (planned) => {
+      plan = planned;
+    },
     outDir: dir,
     keepWorktrees: args.keep,
     study: args.study,
     log: (line) => {
       io.stderr(`${line}\n`);
     },
-    onRun: progress(io, args.pairs),
+    onRun: progress(io, () => plan),
     ...(signal === undefined ? {} : { signal }),
   });
   const durationMs = Date.now() - started;
@@ -320,6 +373,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   const setup = {
     schema: RESULT_SCHEMA,
     mode: 'refs',
+    runMode: result.mode,
     base: result.base,
     pr: result.pr,
     config: { path: result.configPath, from: result.configFrom },
@@ -331,10 +385,10 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
 
   if (result.kind === 'pr-failed') {
     const analysis = appFailureAnalysis({ stage: result.stage, message: result.message });
-    const json = { ...setup, pairs: args.pairs, durationMs, ...analysisJson(analysis) };
+    const json = { ...setup, pairs: result.pairs, durationMs, ...analysisJson(analysis) };
     const rawPath = saveResult(dir, json);
     const context: CommentContext = {
-      pairs: args.pairs,
+      pairs: result.pairs,
       browser: '',
       durationMs,
       rawPath,
@@ -347,6 +401,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   const { analysis, dropPairs } = analyzeRuns(
     comparison,
     `${result.base.sha} ${result.pr.sha}`,
+    result.mode,
     floorsFrom(result.config.thresholds),
   );
   const resets = comparison.runs.flatMap((run) =>
@@ -381,12 +436,15 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
 function analyzeRuns(
   result: ComparisonResult,
   seed: string,
+  runMode: RunMode,
   floors?: Partial<Record<TimingMetricName, number>>,
 ): {
   readonly analysis: ComparisonAnalysis;
   readonly dropPairs: readonly { readonly flow: string; readonly pair: number }[];
 } {
-  const flagged = flagOffSpeed(result.speedChecks.map((check) => check.ms));
+  // Counts don't depend on the machine's speed, so quick mode leaves no pair out.
+  const flagged =
+    runMode === 'quick' ? [] : flagOffSpeed(result.speedChecks.map((check) => check.ms));
   const dropPairs = result.speedChecks
     .filter((_, index) => flagged[index] === true)
     .map(({ flow, pair }) => ({ flow, pair }));
@@ -407,6 +465,7 @@ function analyzeRuns(
     seed,
     flows: result.flows,
     dropPairs,
+    mode: runMode,
     ...(floors === undefined ? {} : { floors }),
   });
   return { analysis, dropPairs };
@@ -432,6 +491,7 @@ function analysisJson(analysis: ComparisonAnalysis): Record<string, unknown> {
     outcome: analysis.outcome,
     ...(analysis.appFailure === undefined ? {} : { appFailure: analysis.appFailure }),
     results: analysis.results,
+    findings: analysis.findings,
     flowIssues: analysis.flowIssues,
     skipped: analysis.skipped,
     notes: analysis.notes,
@@ -468,18 +528,26 @@ function print(
 }
 
 /** A progress line per run, on stderr, so `--json` output stays clean. */
-function progress(io: CompareIo, pairs: number): (run: RunRecord) => void {
+function progress(
+  io: CompareIo,
+  plan: () => { readonly mode: RunMode; readonly pairs: number },
+): (run: RunRecord) => void {
   return (run) => {
+    const { mode, pairs } = plan();
     const label =
       run.kind === 'warm-up'
         ? 'warm-up'
         : run.kind === 'diagnostic'
           ? `diagnostic ${String(run.pair + 1)}`
-          : `pair ${String(run.pair + 1)}/${String(pairs)}`;
+          : `${mode === 'quick' ? 'run' : 'pair'} ${String(run.pair + 1)}/${String(pairs)}`;
     const lcp = run.metrics?.lcp;
+    const measured =
+      mode === 'quick'
+        ? `${String(run.metrics?.requests ?? 0)} requests`
+        : `LCP ${lcp === undefined ? '—' : `${String(Math.round(lcp))} ms`}`;
     const outcome =
       run.failure === undefined
-        ? `LCP ${lcp === undefined ? '—' : `${String(Math.round(lcp))} ms`}`
+        ? measured
         : `failed: ${shorten(hideCredentials(run.failure.message), 100)}`;
     const reset = run.resetMs === undefined ? '' : ` · reset ${String(Math.round(run.resetMs))} ms`;
     io.stderr(
@@ -518,9 +586,17 @@ export function summaryLine(analysis: ComparisonAnalysis): string {
       const pct = Math.round(logShiftToPercent(r.shift)).toLocaleString('en-US');
       return [`${icon} ${name} in "${r.flow}": +${ms.toLocaleString('en-US')} ms (+${pct}%)`];
     });
-  const regressions = worse(true);
-  const warnings = [...worse(false), ...failedInPr];
+  const found = (verdict: Finding['verdict']): string[] =>
+    analysis.findings.filter((f) => f.verdict === verdict).map(findingLine);
+  const regressions = [...worse(true), ...found('regression')];
+  const warnings = [...worse(false), ...found('warning'), ...failedInPr];
   if (regressions.length > 0) return [...regressions, ...warnings].join('\n');
+  if (analysis.mode === 'quick' && analysis.outcome === 'pass') {
+    return [
+      ...warnings,
+      `✅ Pass${warnings.length > 0 ? ' (warnings only)' : ''}. Quick mode: counts only, timing not measured.`,
+    ].join('\n');
+  }
   if (analysis.outcome === 'inconclusive') {
     return [
       ...warnings,
@@ -538,6 +614,37 @@ export function summaryLine(analysis: ComparisonAnalysis): string {
     ...warnings,
     `✅ Pass. Smallest change this run could catch: ${catches.join(', ') || 'see the table above'}.`,
   ].join('\n');
+}
+
+/** `⛔ N+1 API calls in "browse · open shop": GET /api/ratings/:id (1× → 24×)`. */
+function findingLine(finding: Finding): string {
+  const icon = finding.verdict === 'regression' ? '⛔' : '⚠️';
+  const where = finding.step === '' ? finding.flow : `${finding.flow} · ${finding.step}`;
+  const what = {
+    'n-plus-one': 'N+1 API calls',
+    'duplicate-request': 'Duplicate request',
+    'new-request': 'New request',
+    'more-requests': 'More requests',
+    'removed-request': 'Removed request',
+    'fewer-requests': 'Fewer requests',
+    'transfer-size': 'Larger download',
+    uncompressed: 'Response not compressed',
+    'lost-caching': `Lost ${finding.header ?? 'caching'} header`,
+    'new-domain': 'New third-party domain',
+    'new-error': {
+      exception: 'New uncaught exception',
+      rejection: 'New unhandled promise rejection',
+      console: 'New console error',
+      http: 'New failed response',
+      'failed-request': 'New failed request',
+    }[finding.errorKind ?? 'console'],
+  }[finding.type];
+  const change =
+    finding.type === 'new-error' || finding.type === 'new-domain'
+      ? ` (${finding.pr})`
+      : ` (${finding.base} → ${finding.pr})`;
+  const subject = finding.type === 'transfer-size' ? '' : `: ${shorten(finding.subject, 200)}`;
+  return `${icon} ${what} in "${where}"${subject}${change}`;
 }
 
 function shorten(text: string, max: number): string {

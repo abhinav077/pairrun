@@ -34,7 +34,6 @@ function result(overrides: Record<string, unknown> = {}): string {
           lcp: 400 + ((pair * 7 + sequence * 3) % 11),
           cls: 0,
           requests: 1,
-          requestKeys: ['GET /'],
         },
       });
     }

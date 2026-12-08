@@ -56,10 +56,12 @@ import {
   RANDOM_SEED,
   RUN_TIMEOUT_MS,
   keepOutOtherSites,
+  QUICK_RUNS,
   runComparison,
   throwIfStopped,
   timeLimit,
   type ComparisonResult,
+  type RunMode,
   type RunRecord,
   type Side,
   type StrayErrors,
@@ -82,7 +84,12 @@ export interface CompareRefsOptions {
   readonly pr: string;
   /** pairrun.yml's path, relative to `cwd`. */
   readonly configFile: string;
-  readonly pairs: number;
+  /** Pairs asked for (`--pairs`). Default: `defaultPairs`, or QUICK_RUNS in quick mode. */
+  readonly pairs?: number;
+  /** Pairs of a full run when `pairs` isn't given. */
+  readonly defaultPairs: number;
+  /** `--quick` or `--full`. Default: pairrun.yml's `run.mode`. */
+  readonly mode?: RunMode;
   /** Where screenshots and traces go. */
   readonly outDir: string;
   /** Keep the worktrees afterwards (to look at the builds). */
@@ -92,6 +99,8 @@ export interface CompareRefsOptions {
   /** Progress lines for the terminal. */
   readonly log: (line: string) => void;
   readonly onRun?: (run: RunRecord) => void;
+  /** Called once the mode and the number of pairs are known (they can come from pairrun.yml). */
+  readonly onPlan?: (plan: { readonly mode: RunMode; readonly pairs: number }) => void;
   /** The apps' environment. Default: pairrun's own. */
   readonly env?: NodeJS.ProcessEnv;
   /** The noise study's switches (study.ts). Default: DEFAULT_STUDY, what every comparison does. */
@@ -118,6 +127,9 @@ export interface CompareRefsSetup {
   readonly configPath: string;
   readonly configFrom: 'base' | 'pr';
   readonly config: PairrunConfig;
+  /** Full or quick (J6), and the pairs (quick: runs per side) that were planned. */
+  readonly mode: RunMode;
+  readonly pairs: number;
   readonly machine: MachineInfo;
   /** How long each side's build took, in ms. */
   readonly buildMs: Readonly<Partial<Record<Side, number>>>;
@@ -177,6 +189,20 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         `the app starts with ${config.app.mode === 'compose' ? 'Docker Compose' : 'plain commands'}`,
     );
     for (const note of config.notes) log(`pairrun: note: ${note}`);
+    const mode: RunMode = options.mode ?? config.run.mode;
+    const pairs = options.pairs ?? (mode === 'quick' ? QUICK_RUNS : options.defaultPairs);
+    if (mode === 'quick' && pairs > QUICK_RUNS) {
+      throw new UsageError(
+        `Quick mode does 1 to ${String(QUICK_RUNS)} runs per side, got ${String(pairs)} pairs` +
+          (options.mode === undefined
+            ? ` (run.mode is quick in ${configPath}; add --full for a full run)`
+            : ''),
+      );
+    }
+    if (mode === 'full' && pairs < 2) {
+      throw new UsageError(`A full run needs at least 2 pairs, got ${String(pairs)}`);
+    }
+    options.onPlan?.({ mode, pairs });
     // The noise study's switches. A CPU split needs at least two CPUs and Linux's CPU folder.
     const settings = options.study ?? DEFAULT_STUDY;
     const split = settings.cpuset ? cpuSplit() : undefined;
@@ -191,6 +217,8 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       configPath,
       configFrom,
       config,
+      mode,
+      pairs,
       machine: machineInfo(env),
     };
 
@@ -336,9 +364,11 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     checkAborted();
 
     // 5. The runs.
-    const perFlow = 2 + options.pairs + 2; // warm-ups, pairs, diagnostic runs, per side
+    const quick = mode === 'quick';
+    // Per side: a warm-up, the pairs and, in a full run, 2 diagnostic runs.
+    const perFlow = 1 + pairs + (quick ? 0 : 2);
     log(
-      `pairrun: ${String(flows.length)} flows × ${String(options.pairs)} pairs, about ${String(flows.length * perFlow * 2)} runs`,
+      `pairrun: ${String(flows.length)} flows × ${String(pairs)} ${quick ? 'quick runs per side (counts only)' : 'pairs'}, about ${String(flows.length * perFlow * 2)} runs`,
     );
     let comparison: ComparisonResult;
     try {
@@ -346,7 +376,8 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         browser,
         flows,
         sides: { base: sides.base.target(states.base), pr: sides.pr.target(states.pr) },
-        pairs: options.pairs,
+        pairs,
+        mode,
         allow: config.network.allow,
         block: settings.block,
         outDir: options.outDir,

@@ -122,6 +122,8 @@ pnpm pairrun compare --base main --pr slow-image --config examples/shop/pairrun.
 
 It prints `⛔ LCP regression in "browse"`. With `--pr main`, the same commit on both sides, it passes. It takes about 3 minutes on a laptop: two builds, then 4 flows × 20 pairs. `--pairs 8` is quicker, with wider margins.
 
+Add `--quick` for quick mode: 3 runs per side, counting requests and errors only, in about 2 minutes. On a branch with `'duplicate-request', 'console-error', 'uncaught-error'` in `PLANTED_IN_CODE` it prints a ⚠️ duplicate `GET /api/cart` in every flow, a ⚠️ new console error and a ⛔ new uncaught exception in the `open product` steps, and exits with 1.
+
 `--config examples/shop/pairrun.compose.yml` does the same with Docker Compose. Each side is its own Compose project, with no fixed ports or names, so it doesn't clash with a shop you started yourself.
 
 Good to know:

@@ -1,4 +1,4 @@
-import type { ComparisonAnalysis, FlowIssue, TimingResult } from '@pairrun/analysis';
+import type { ComparisonAnalysis, Finding, FlowIssue, TimingResult } from '@pairrun/analysis';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -52,7 +52,9 @@ const commits: CommentContext = {
 
 /** An analysis with only these parts set. */
 const analysisWith = (parts: Partial<ComparisonAnalysis>): ComparisonAnalysis => ({
+  mode: 'full',
   results: [],
+  findings: [],
   flowIssues: [],
   outcome: 'pass',
   skipped: [],
@@ -73,8 +75,8 @@ describe('formatComment', () => {
           runs: 20,
           base: 2,
           pr: 2,
-          added: [],
-          removed: [],
+          baseRange: [2, 2],
+          prRange: [2, 2],
           verdict: 'pass',
         },
       ],
@@ -102,7 +104,7 @@ describe('formatComment', () => {
     expect(text).toContain('| ✅ | home page | LCP | +1% (±0 ms) (−2% … +3%) | 5.0% |');
   });
 
-  it('shows new requests and skipped metrics', () => {
+  it('shows a changed request count and skipped metrics', () => {
     const analysis = analysisWith({
       outcome: 'inconclusive',
       skipped: ['home page · LCP: 0 usable pairs'],
@@ -114,8 +116,8 @@ describe('formatComment', () => {
           runs: 20,
           base: 2,
           pr: 3,
-          added: ['GET /api/x'],
-          removed: [],
+          baseRange: [2, 2],
+          prRange: [3, 3],
           verdict: 'warning',
         },
       ],
@@ -123,7 +125,7 @@ describe('formatComment', () => {
     const text = formatComment(analysis, context);
     expect(text).toContain('⚠️ 1 warning · ❔ 1 inconclusive');
     expect(text).toContain(
-      '| ⚠️ | home page | Requests | 2 | 3 | +1 (every run)<br>new `GET /api/x` | Requests changed |',
+      '| ⚠️ | home page | Requests | 2 | 3 | +1 (every run) | Requests changed |',
     );
     expect(text).toContain('❔ Not measured: home page · LCP: 0 usable pairs');
   });
@@ -236,7 +238,109 @@ describe('formatting helpers', () => {
     expect(formatValue(1910.4, 'ms')).toBe('1,910 ms');
   });
 
+  const finding = (parts: Partial<Finding>): Finding => ({
+    type: 'duplicate-request',
+    flow: 'browse',
+    step: 'open shop',
+    verdict: 'warning',
+    subject: 'GET /api/cart',
+    base: '1×',
+    pr: '2×',
+    ...parts,
+  });
+
+  it('shows network and error findings: blocking first, then warnings, then what was removed', () => {
+    const analysis = analysisWith({
+      outcome: 'regression',
+      findings: [
+        finding({ type: 'removed-request', verdict: 'info', subject: 'GET /api/old', pr: '0×' }),
+        finding({}),
+        finding({
+          type: 'new-error',
+          verdict: 'regression',
+          step: 'open product',
+          subject: 'TypeError: a|b <img> is undefined',
+          base: 'never',
+          pr: 'in 3 of 3 runs',
+          errorKind: 'exception',
+        }),
+        finding({
+          type: 'n-plus-one',
+          verdict: 'regression',
+          subject: 'GET /api/ratings/:id',
+          pr: '24×',
+        }),
+        finding({
+          type: 'transfer-size',
+          step: '',
+          subject: 'Bytes downloaded',
+          base: '100 KB',
+          pr: '1.7 MB',
+        }),
+        finding({
+          type: 'new-domain',
+          subject: 'cdn.chat-widget.example',
+          base: 'never',
+          pr: 'in 3 of 3 runs',
+        }),
+        finding({
+          type: 'lost-caching',
+          header: 'ETag',
+          subject: 'GET /api/list',
+          base: 'has ETag',
+          pr: 'no ETag',
+        }),
+      ],
+    });
+    const text = formatComment(analysis, context);
+    expect(text).toContain('## pairrun · ⛔ 2 regressions · ⚠️ 4 warnings · ✅ 0 passed');
+    const rows = text.split('\n').filter((line) => /^\| (⛔|⚠️|ℹ️) /.test(line));
+    expect(rows).toEqual([
+      '| ⛔ | browse · open product | Errors | never | in 3 of 3 runs | `TypeError: a\\|b &lt;img&gt; is undefined` | New uncaught exception |',
+      '| ⛔ | browse · open shop | API calls | 1× | 24× | `GET /api/ratings/:id` | N+1 API calls |',
+      '| ⚠️ | browse · open shop | Requests | 1× | 2× | `GET /api/cart` | Duplicate request |',
+      '| ⚠️ | browse | Transfer size | 100 KB | 1.7 MB | — | Larger download |',
+      '| ⚠️ | browse · open shop | Third parties | never | in 3 of 3 runs | `cdn.chat-widget.example` | New third-party domain |',
+      '| ⚠️ | browse · open shop | Caching | has ETag | no ETag | `GET /api/list` | Lost caching header |',
+      '| ℹ️ | browse · open shop | Requests | 1× | 0× | `GET /api/old` | Removed request |',
+    ]);
+    expect(text).toContain('A finding is reported only if it shows in every PR run');
+  });
+
+  it('says plainly that quick mode measured no timing (J6)', () => {
+    const count = (base: number, pr: number, range?: readonly [number, number]) =>
+      ({
+        kind: 'count',
+        flow: 'browse',
+        metric: 'Requests',
+        runs: 3,
+        ...(range === undefined ? { base, pr } : {}),
+        baseRange: range ?? [base, base],
+        prRange: range ?? [pr, pr],
+        verdict: 'pass',
+      }) as const;
+    const text = formatComment(
+      analysisWith({ mode: 'quick', results: [count(40, 40)], findings: [finding({})] }),
+      { ...context, pairs: 3 },
+    );
+    expect(text).toContain('## pairrun (quick) · ⚠️ 1 warning · ✅ 1 passed');
+    expect(text).toContain('**Quick mode: counts only, timing not measured.**');
+    expect(text).toContain('3 runs per side, alternating');
+    expect(text).not.toContain('Wilcoxon');
+    expect(text).toContain(
+      '| ✅ | browse | Requests in all | 40, unchanged (every run) | any change in every run |',
+    );
+    // A count the findings explain, and one that differs from run to run.
+    const others = formatComment(
+      analysisWith({ mode: 'quick', results: [count(40, 41), count(0, 0, [39, 41])] }),
+      context,
+    );
+    expect(others).toContain('| Requests in all | 40 → 41 (see the table above) |');
+    expect(others).toContain('| Requests in all | 39–41 → 39–41, varies between runs |');
+  });
+
   it('escapes text that could break the table or forge HTML', () => {
     expect(escape('a|b <!-- pairrun --> `x`')).toBe("a\\|b &lt;!-- pairrun --&gt; 'x'");
+    expect(escape('a\r\r## b\nc')).toBe('a ## b c');
   });
 });

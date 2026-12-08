@@ -59,8 +59,8 @@ export interface PairrunConfig {
   readonly artifacts: { readonly retentionDays?: number };
   /**
    * Plain-English notes about settings this version reads but doesn't act on
-   * yet, like "run.mode is quick, but quick mode isn't built yet: pairrun does
-   * a full run". One per setting.
+   * yet, like "run.profile is mid-phone, but that profile isn't built yet:
+   * pairrun runs without a slowdown". One per setting.
    */
   readonly notes: readonly string[];
 }
@@ -884,9 +884,6 @@ function readAppPath(r: Reader, entry: Entry | undefined, example: string): stri
 /** Notes for settings that are read but not built yet (one per setting). */
 function notesFor(run: PairrunConfig['run'], flows: readonly FlowEntry[]): string[] {
   const notes: string[] = [];
-  if (run.mode === 'quick') {
-    notes.push("run.mode is quick, but quick mode isn't built yet: pairrun does a full run");
-  }
   if (run.profile === 'mid-phone') {
     notes.push(
       "run.profile is mid-phone, but that profile isn't built yet: pairrun runs without a slowdown",

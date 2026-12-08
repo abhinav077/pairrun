@@ -1,9 +1,12 @@
 /**
  * Turns the runs of a comparison into results per flow and metric:
- * timing metrics through the paired statistics (E1–E5), request counts
- * compared exactly (E6, D2.1). Flows that didn't run on both sides are
- * reported as such (spec B), pairs run while the machine was off speed are
- * left out (C13), and values that trend with run order get a note (C9).
+ * timing metrics through the paired statistics (E1–E5), and the network and
+ * error findings from each step's exact counts (E6, D2; network-findings.ts).
+ * Flows that didn't run on both sides are reported as such (spec B), pairs run
+ * while the machine was off speed are left out (C13), and values that trend
+ * with run order get a note (C9).
+ *
+ * In quick mode (spec J6) only the counts are compared: no timing verdicts.
  */
 
 import type { RunMetrics } from '@pairrun/probes';
@@ -24,6 +27,10 @@ import { DEFAULT_FLOORS } from './defaults.js';
 
 import { describeDrift, findDrift } from './drift.js';
 import { flowIssues, type FlowIssue, type FlowOutcome } from './flow-issues.js';
+import { median } from './median.js';
+import { networkFindings, unsettledSteps, type Finding } from './network-findings.js';
+
+export { median };
 
 export type Side = 'base' | 'pr';
 
@@ -111,6 +118,7 @@ export interface TimingResult {
   readonly pBetter: number;
 }
 
+/** How many requests a flow made in all. What changed is in the findings. */
 export interface CountResult {
   readonly kind: 'count';
   readonly flow: string;
@@ -119,11 +127,14 @@ export interface CountResult {
   /** Set when every run on each side had the same count. */
   readonly base?: number;
   readonly pr?: number;
-  /** Requests (normalised) made in every PR run and no base run, and the reverse. */
-  readonly added: readonly string[];
-  readonly removed: readonly string[];
-  /** `warning` when the count changed or requests appeared or disappeared. */
-  readonly verdict: 'warning' | 'pass' | 'inconclusive';
+  /** The smallest and largest count of each side's runs. */
+  readonly baseRange: readonly [number, number];
+  readonly prRange: readonly [number, number];
+  /**
+   * `warning` only when the count changed in every run and no finding says why (results
+   * saved before M6 have no steps to look in). Otherwise the findings carry the verdicts.
+   */
+  readonly verdict: 'warning' | 'pass';
 }
 
 export type MetricResult = TimingResult | CountResult;
@@ -132,7 +143,11 @@ export type MetricResult = TimingResult | CountResult;
 export type Outcome = 'regression' | 'inconclusive' | 'pass';
 
 export interface ComparisonAnalysis {
+  /** `quick`: counts only, no timing results (spec J6). */
+  readonly mode: 'full' | 'quick';
   readonly results: readonly MetricResult[];
+  /** What the PR changed on the network, and its new errors (D2), most serious first. */
+  readonly findings: readonly Finding[];
   /** Flows that didn't simply run on both sides (spec B): failed in the PR, new UI, broken, flaky. */
   readonly flowIssues: readonly FlowIssue[];
   readonly outcome: Outcome;
@@ -163,6 +178,8 @@ export interface AnalyzeComparisonOptions {
   readonly flows?: readonly FlowOutcome[];
   /** Pairs to leave out: the CPU speed check before them was off (C13). */
   readonly dropPairs?: readonly { readonly flow: string; readonly pair: number }[];
+  /** `quick` (spec J6): compare the counts only; one pair is enough. Default `full`. */
+  readonly mode?: 'full' | 'quick';
 }
 
 /**
@@ -171,7 +188,9 @@ export interface AnalyzeComparisonOptions {
  */
 export function appFailureAnalysis(failure: AppFailure): ComparisonAnalysis {
   return {
+    mode: 'full',
     results: [],
+    findings: [],
     flowIssues: [],
     outcome: 'regression',
     skipped: [],
@@ -210,14 +229,31 @@ export function analyzeComparison(
   }
   const pending: Pending[] = [];
   const counts: CountResult[] = [];
+  const findings: Finding[] = [];
+  const unsettled: string[] = [];
+  const quick = options.mode === 'quick';
 
   for (const flow of flows) {
     const pairs = pairUp(measured.filter((r) => r.flow === flow));
-    if (pairs.length < 2) {
-      skipped.push(`${flow} · every metric: ${plural(pairs.length, 'usable pair')}`);
+    if (pairs.length < (quick ? 1 : 2)) {
+      skipped.push(
+        quick
+          ? `${flow} · every count: no run finished on both sides`
+          : `${flow} · every metric: ${plural(pairs.length, 'usable pair')}`,
+      );
       continue;
     }
-    for (const spec of TIMING_METRICS) {
+    const baseRuns = pairs.map(([b]) => b.metrics);
+    const prRuns = pairs.map(([, p]) => p.metrics);
+    const flowFindings = networkFindings(flow, baseRuns, prRuns);
+    findings.push(...flowFindings);
+    counts.push(countResult(flow, baseRuns, prRuns, flowFindings));
+    for (const { step, runs: count } of unsettledSteps([...baseRuns, ...prRuns])) {
+      unsettled.push(
+        `"${flow}"${step === '' ? '' : ` · ${step}`} kept sending requests: it didn't go quiet within 5 s in ${plural(count, 'run')}, so its counts may differ from run to run.`,
+      );
+    }
+    for (const spec of quick ? [] : TIMING_METRICS) {
       const usable = pairs.flatMap(([b, p]) => {
         const bv = b.metrics[spec.key];
         const pv = p.metrics[spec.key];
@@ -264,7 +300,6 @@ export function analyzeComparison(
         },
       });
     }
-    counts.push(countResult(flow, pairs));
   }
 
   const decisions = decideVerdicts(pending.map((p) => p.input));
@@ -286,12 +321,20 @@ export function analyzeComparison(
   const notes = [
     ...droppedNote(options.dropPairs ?? []),
     ...baseFailureNotes(options.flows ?? []),
-    ...findDrift(measured).map(describeDrift),
+    ...unsettled,
+    ...(quick ? [] : findDrift(measured).map(describeDrift)),
   ];
+  const order = { regression: 0, warning: 1, info: 2 } as const;
+  const sorted = findings
+    .map((finding, index) => ({ finding, index }))
+    .sort((a, b) => order[a.finding.verdict] - order[b.finding.verdict] || a.index - b.index)
+    .map(({ finding }) => finding);
   return {
+    mode: quick ? 'quick' : 'full',
     results,
+    findings: sorted,
     flowIssues: issues,
-    outcome: outcomeOf(timings, skipped, issues),
+    outcome: outcomeOf(timings, sorted, skipped, issues, quick, counts.length),
     skipped,
     notes,
   };
@@ -343,54 +386,61 @@ function pairUp(runs: readonly SampleRun[]): [SampleRun, SampleRun][] {
     .flatMap(([, e]) => (e.base && e.pr ? [[e.base, e.pr] as [SampleRun, SampleRun]] : []));
 }
 
-function countResult(flow: string, pairs: readonly [SampleRun, SampleRun][]): CountResult {
-  const base = pairs.map(([b]) => b.metrics);
-  const pr = pairs.map(([, p]) => p.metrics);
-  const comparison = compareCounts(
-    base.map((m) => m.requests),
-    pr.map((m) => m.requests),
-  );
-  const inEvery = (side: readonly RunMetrics[]): Set<string> => {
-    const sets = side.map((m) => new Set(m.requestKeys));
-    const first = sets[0] ?? new Set<string>();
-    return new Set([...first].filter((k) => sets.every((s) => s.has(k))));
-  };
-  const inAny = (side: readonly RunMetrics[]): Set<string> =>
-    new Set(side.flatMap((m) => m.requestKeys));
-  const added = [...inEvery(pr)].filter((k) => !inAny(base).has(k)).sort();
-  const removed = [...inEvery(base)].filter((k) => !inAny(pr).has(k)).sort();
-
-  const changed =
-    added.length > 0 ||
-    removed.length > 0 ||
-    (comparison.kind === 'exact' && comparison.change !== 0);
+function countResult(
+  flow: string,
+  base: readonly RunMetrics[],
+  pr: readonly RunMetrics[],
+  findings: readonly Finding[],
+): CountResult {
+  const baseCounts = base.map((m) => m.requests);
+  const prCounts = pr.map((m) => m.requests);
+  const comparison = compareCounts(baseCounts, prCounts);
+  const explained = findings.some((f) => REQUEST_FINDINGS.has(f.type));
+  const changed = comparison.kind === 'exact' && comparison.change !== 0;
   return {
     kind: 'count',
     flow,
     metric: 'Requests',
-    runs: pairs.length,
+    runs: base.length,
     ...(comparison.kind === 'exact' ? { base: comparison.base, pr: comparison.pr } : {}),
-    added,
-    removed,
-    verdict: changed ? 'warning' : comparison.kind === 'exact' ? 'pass' : 'inconclusive',
+    baseRange: [Math.min(...baseCounts), Math.max(...baseCounts)],
+    prRange: [Math.min(...prCounts), Math.max(...prCounts)],
+    verdict: changed && !explained ? 'warning' : 'pass',
   };
 }
 
+/** The findings that explain a change in a flow's number of requests. */
+const REQUEST_FINDINGS: ReadonlySet<Finding['type']> = new Set([
+  'n-plus-one',
+  'duplicate-request',
+  'new-request',
+  'more-requests',
+  'removed-request',
+  'fewer-requests',
+  'new-domain',
+]);
+
 /**
- * Regression if a blocking metric is worse; inconclusive if one is undecided,
- * a metric couldn't be measured, a flow is flaky, or nothing was measured at
- * all; otherwise pass (warnings don't change it, spec J7).
+ * Regression if a blocking metric is worse or a finding blocks (an N+1, a new
+ * uncaught exception); inconclusive if a blocking metric is undecided, a
+ * metric couldn't be measured, a flow is flaky, or nothing was measured at
+ * all; otherwise pass (warnings don't change it, spec J7). Quick mode has no
+ * timing metrics: it passes when at least one flow's counts were compared.
  */
 function outcomeOf(
   timings: readonly TimingResult[],
+  findings: readonly Finding[],
   skipped: readonly string[],
   issues: readonly FlowIssue[],
+  quick: boolean,
+  flowsCompared: number,
 ): Outcome {
   const blocking = timings.filter((t) => t.blocking);
   if (blocking.some((t) => t.verdict === 'regression')) return 'regression';
+  if (findings.some((f) => f.verdict === 'regression')) return 'regression';
   const decided = (v: Verdict): boolean => v === 'pass' || v === 'improvement';
   if (
-    blocking.length === 0 ||
+    (quick ? flowsCompared === 0 : blocking.length === 0) ||
     skipped.length > 0 ||
     issues.some((i) => i.verdict === 'inconclusive') ||
     blocking.some((t) => !decided(t.verdict))
@@ -398,13 +448,4 @@ function outcomeOf(
     return 'inconclusive';
   }
   return 'pass';
-}
-
-export function median(values: readonly number[]): number {
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  if (sorted.length === 0) return Number.NaN;
-  return sorted.length % 2 === 1
-    ? (sorted[mid] ?? Number.NaN)
-    : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
 }

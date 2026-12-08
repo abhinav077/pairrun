@@ -21,10 +21,10 @@
  * whole process without cleaning up.
  */
 
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { RunCollector, type RunMetrics } from '@pairrun/probes';
+import { harDocument, RunCollector, type RunMetrics, type SettleOptions } from '@pairrun/probes';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 
 import {
@@ -42,6 +42,7 @@ import type { BlockMode } from './study.js';
 
 export type Side = 'base' | 'pr';
 export type RunKind = 'warm-up' | 'timing' | 'diagnostic';
+export type RunMode = 'full' | 'quick';
 
 /** One side of a comparison: where its app is, and how to get it ready for a run. */
 export interface SideTarget {
@@ -93,6 +94,8 @@ export interface RunRecord {
   readonly blockedHosts: readonly string[];
   /** The trace file of a diagnostic run (C11). */
   readonly trace?: string;
+  /** The run's saved network file, scrubbed (I6): diagnostic runs, and every quick-mode run. */
+  readonly har?: string;
 }
 
 /**
@@ -137,8 +140,15 @@ export interface ComparisonOptions {
   readonly flows: readonly Flow[];
   readonly sides: Readonly<Record<Side, SideTarget>>;
   readonly pairs: number;
-  /** Diagnostic runs per side and flow (C11). Default 2. */
+  /**
+   * `quick` (spec J6): counts only, so no diagnostic runs, and every timing run's network
+   * file is saved instead. Default `full`.
+   */
+  readonly mode?: RunMode;
+  /** Diagnostic runs per side and flow (C11). Default 2, and 0 in quick mode. */
   readonly diagnosticRuns?: number;
+  /** The settle wait that ends every step (spec D2). Tests shorten it. */
+  readonly settle?: SettleOptions;
   /** Hosts never blocked, from `network.allow` (C12). */
   readonly allow?: readonly string[];
   /**
@@ -174,6 +184,8 @@ export interface ComparisonResult {
 export const FLAKY_SHARE = 0.1;
 /** Diagnostic runs per side and flow (C11). */
 export const DIAGNOSTIC_RUNS = 2;
+/** Runs per side and flow in quick mode (spec J6). */
+export const QUICK_RUNS = 3;
 /** Where the random numbers start (C8): each run's seed mixes it with the flow, kind and pair. */
 export const RANDOM_SEED = 20_261_208;
 /** How long any one Playwright action may take before the flow counts as failed. */
@@ -208,8 +220,12 @@ interface FlowState {
 }
 
 export async function runComparison(options: ComparisonOptions): Promise<ComparisonResult> {
-  if (!Number.isInteger(options.pairs) || options.pairs < 2) {
-    throw new Error(`pairs must be a whole number of at least 2, got ${String(options.pairs)}`);
+  // The statistics need 2 pairs; quick mode only counts, so one run per side will do.
+  const least = options.mode === 'quick' ? 1 : 2;
+  if (!Number.isInteger(options.pairs) || options.pairs < least) {
+    throw new Error(
+      `pairs must be a whole number of at least ${String(least)}, got ${String(options.pairs)}`,
+    );
   }
   const strays = catchStrayErrors();
   try {
@@ -265,6 +281,8 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
       block: options.block ?? 'route',
       ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
       saveScreenshot,
+      saveHar: kind === 'diagnostic' || (kind === 'timing' && options.mode === 'quick'),
+      settle: options.settle ?? {},
       timeoutMs: options.runTimeoutMs ?? RUN_TIMEOUT_MS,
       strays,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -315,7 +333,7 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
   }
 
   // Diagnostic runs (C11): tracing on, numbers never used for verdicts.
-  const diagnosticRuns = options.diagnosticRuns ?? DIAGNOSTIC_RUNS;
+  const diagnosticRuns = options.diagnosticRuns ?? (options.mode === 'quick' ? 0 : DIAGNOSTIC_RUNS);
   for (const flow of options.flows) {
     if (stateOf(flow).status !== 'measured') continue;
     for (let index = 0; index < diagnosticRuns; index++) {
@@ -362,6 +380,9 @@ interface RunOnceArgs {
   readonly block: BlockMode;
   readonly outDir?: string;
   readonly saveScreenshot: boolean;
+  /** Save the run's network file (HAR), scrubbed. Needs `outDir`. */
+  readonly saveHar: boolean;
+  readonly settle: SettleOptions;
   readonly timeoutMs: number;
   readonly strays: StrayErrors;
   readonly signal?: AbortSignal;
@@ -532,8 +553,10 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     // The fixed date and seeds go first, so they're in place before any other script runs.
     await context.addInitScript({ content: args.controls });
     const blocker = await keepOutOtherSites(context, args.block, origin, args.allow);
-    const collector = new RunCollector(origin);
+    const savingHar = args.saveHar && outDir !== undefined;
+    const collector = new RunCollector(origin, { har: savingHar });
     await collector.attach(context);
+    const { network } = collector;
     if (tracing) await context.tracing.start({ screenshots: true, snapshots: true });
 
     const steps: StepTiming[] = [];
@@ -546,10 +569,29 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       `pairrun: the run timed out after ${seconds(args.timeoutMs)} (the flow, or its page's last paint, never finished)`,
     );
     try {
+      // Every step ends with the settle wait (spec D2), so its requests and errors land in
+      // it on every run. What the flow does outside its steps gets the same wait at the end.
+      let settledAt = -1;
+      const settleNetwork = async (): Promise<void> => {
+        await network.settle(args.settle);
+        settledAt = performance.now();
+      };
       const body = async (): Promise<void> => {
-        await withStepRecorder(steps, () =>
-          flow.body({ page, context, browser, baseURL: target.url }),
+        await withStepRecorder(
+          steps,
+          () => flow.body({ page, context, browser, baseURL: target.url }),
+          {
+            start: (title) => {
+              network.startStep(title);
+            },
+            settle: settleNetwork,
+            end: () => {
+              network.endStep();
+            },
+          },
         );
+        // Not again if the last step has just settled and nothing has happened since.
+        if (settledAt < 0 || network.lastActivity > settledAt) await settleNetwork();
         await settle(context);
       };
       await Promise.race([body(), limit.promise, interrupted]);
@@ -581,10 +623,18 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     if (failure === undefined) {
       const { mainThreadCpu, serverCpu } = work;
       metrics = {
-        ...collector.metrics(),
+        ...(await collector.metrics()),
         ...(mainThreadCpu === undefined ? {} : { mainThreadCpu }),
         ...(serverCpu === undefined ? {} : { serverCpu }),
       };
+    }
+    // Saved after the metrics, which wait for the last response sizes.
+    let har: string | undefined;
+    if (savingHar) {
+      const dir = join(outDir, 'network');
+      mkdirSync(dir, { recursive: true });
+      har = join(dir, fileName(args, 'har'));
+      writeFileSync(har, `${JSON.stringify(harDocument(network.harEntries()), null, 1)}\n`);
     }
     record = {
       flow: flow.name,
@@ -601,6 +651,7 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
         : { stealMs: stealAfter - stealBefore }),
       blockedHosts: blocker.blockedHosts(),
       ...(trace === undefined ? {} : { trace }),
+      ...(har === undefined ? {} : { har }),
     };
   } finally {
     // Stop listening before the context closes: closing it rejects any call the flow

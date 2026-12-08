@@ -1,4 +1,4 @@
-import type { ComparisonAnalysis, TimingResult } from '@pairrun/analysis';
+import type { ComparisonAnalysis, Finding, TimingResult } from '@pairrun/analysis';
 import { DEFAULT_STUDY } from '@pairrun/runner';
 import { describe, expect, it } from 'vitest';
 
@@ -7,20 +7,40 @@ import { ConfigError, EXIT, exitCodeFor, main, parseCompareArgs, summaryLine } f
 const required = ['--base-url', 'http://localhost:3001', '--pr-url', 'http://localhost:3002'];
 
 describe('parseCompareArgs', () => {
-  it('reads the options, with 20 pairs and .pairrun by default', () => {
+  it('reads the options, with .pairrun by default and the pairs left to the mode', () => {
     expect(parseCompareArgs([...required, '--flow', 'flow.ts'])).toEqual({
       mode: 'urls',
       baseUrl: 'http://localhost:3001/',
       prUrl: 'http://localhost:3002/',
       flowFile: 'flow.ts',
       allow: [],
-      pairs: 20,
       json: false,
       outDir: '.pairrun',
     });
     expect(
       parseCompareArgs([...required, '--flow', 'f.ts', '--pairs', '30', '--json', '--out', 'x']),
     ).toMatchObject({ pairs: 30, json: true, outDir: 'x' });
+  });
+
+  it('reads --quick and --full, and checks --pairs against the mode (J6)', () => {
+    const urls = [...required, '--flow', 'f.ts'];
+    expect(parseCompareArgs([...urls, '--quick'])).toMatchObject({ runMode: 'quick' });
+    expect(parseCompareArgs([...urls, '--quick', '--pairs', '1'])).toMatchObject({
+      runMode: 'quick',
+      pairs: 1,
+    });
+    expect(parseCompareArgs(['--base', 'main', '--full'])).toMatchObject({ runMode: 'full' });
+    // Neither flag: left to pairrun.yml's run.mode, so 1 pair may still be right.
+    const plain = parseCompareArgs(['--base', 'main', '--pairs', '1']);
+    expect(plain).toMatchObject({ pairs: 1 });
+    expect(plain).not.toHaveProperty('runMode');
+    expect(() => parseCompareArgs([...urls, '--quick', '--pairs', '4'])).toThrow(
+      /runs per side: a whole number from 1 to 3/,
+    );
+    expect(() => parseCompareArgs(['--base', 'main', '--full', '--pairs', '1'])).toThrow(
+      /from 2 to 1000/,
+    );
+    expect(() => parseCompareArgs([...urls, '--quick', '--full'])).toThrow(/not both/);
   });
 
   it('rejects missing, unknown and bad options', () => {
@@ -74,7 +94,6 @@ describe('parseCompareArgs', () => {
       configFile: 'pairrun.yml',
       keep: false,
       study: DEFAULT_STUDY,
-      pairs: 20,
       json: false,
       outDir: '.pairrun',
     });
@@ -168,7 +187,9 @@ describe('outcome and summary', () => {
   });
 
   const analysisWith = (parts: Partial<ComparisonAnalysis>): ComparisonAnalysis => ({
+    mode: 'full',
     results: [],
+    findings: [],
     flowIssues: [],
     outcome: 'pass',
     skipped: [],
@@ -185,6 +206,54 @@ describe('outcome and summary', () => {
     const analysis = analysisWith({ results: [{ ...lcp, verdict: 'pass' }] });
     expect(summaryLine(analysis)).toBe(
       '✅ Pass. Smallest change this run could catch: LCP 5.0% in "home page".',
+    );
+  });
+
+  it('names blocking findings and warnings, and says what quick mode leaves out', () => {
+    const finding = (parts: Partial<Finding>): Finding => ({
+      type: 'duplicate-request',
+      flow: 'browse',
+      step: 'open shop',
+      verdict: 'warning',
+      subject: 'GET /api/cart',
+      base: '1×',
+      pr: '2×',
+      ...parts,
+    });
+    const warning = '⚠️ Duplicate request in "browse · open shop": GET /api/cart (1× → 2×)';
+    expect(summaryLine(analysisWith({ mode: 'quick', findings: [finding({})] }))).toBe(
+      `${warning}\n✅ Pass (warnings only). Quick mode: counts only, timing not measured.`,
+    );
+    expect(summaryLine(analysisWith({ mode: 'quick' }))).toBe(
+      '✅ Pass. Quick mode: counts only, timing not measured.',
+    );
+    const blocking = [
+      finding({
+        type: 'n-plus-one',
+        verdict: 'regression',
+        subject: 'GET /api/ratings/:id',
+        pr: '24×',
+      }),
+      finding({
+        type: 'new-error',
+        verdict: 'regression',
+        step: '',
+        subject: 'TypeError: x is undefined',
+        base: 'never',
+        pr: 'in 3 of 3 runs',
+        errorKind: 'exception',
+      }),
+      finding({}),
+      finding({ type: 'removed-request', verdict: 'info', subject: 'GET /api/old', pr: '0×' }),
+    ];
+    expect(
+      summaryLine(analysisWith({ mode: 'quick', outcome: 'regression', findings: blocking })),
+    ).toBe(
+      [
+        '⛔ N+1 API calls in "browse · open shop": GET /api/ratings/:id (1× → 24×)',
+        '⛔ New uncaught exception in "browse": TypeError: x is undefined (in 3 of 3 runs)',
+        warning,
+      ].join('\n'),
     );
   });
 

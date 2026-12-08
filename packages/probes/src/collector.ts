@@ -1,28 +1,23 @@
 /**
  * Collects one run's metrics from a browser context: page-speed metrics from
- * `web-vitals` (D1.1) and the requests the pages made (D2.1).
+ * `web-vitals` (D1.1), and the requests and errors of each step (D2), which
+ * its NetworkRecorder gathers.
  *
  * The context is described structurally, so this package doesn't depend on
  * Playwright and can be tested with a fake.
  */
 
-import { requestKey } from './normalize-url.js';
+import {
+  NetworkRecorder,
+  type RecordableContext,
+  type RecordableRequest,
+  type StepNetwork,
+} from './network-recorder.js';
 import { pageScript, REPORT_BINDING, type PageMetricReport } from './page-script.js';
 
-export interface CollectableRequest {
-  method(): string;
-  url(): string;
-}
-
+export type CollectableRequest = RecordableRequest;
 /** The parts of a Playwright `BrowserContext` the collector uses. */
-export interface CollectableContext {
-  exposeBinding(
-    name: string,
-    callback: (source: unknown, arg: unknown) => unknown,
-  ): Promise<unknown>;
-  addInitScript(script: { content: string }): Promise<unknown>;
-  on(event: 'request', listener: (request: CollectableRequest) => void): unknown;
-}
+export type CollectableContext = RecordableContext;
 
 export interface RunMetrics {
   /** Largest Contentful Paint of the flow's first page load, in ms. */
@@ -38,20 +33,23 @@ export interface RunMetrics {
   readonly mainThreadCpu?: number;
   /** The app server's CPU time during the run, in ms (D1.7): set by the runner, Linux only. */
   readonly serverCpu?: number;
-  /** Number of requests the pages made. */
+  /** Number of http(s) requests the pages made. */
   readonly requests: number;
-  /** Normalised `METHOD url` of each request, in order (D2.1). */
-  readonly requestKeys: readonly string[];
+  /**
+   * The requests and errors of each step (D2), in the order the steps ran. Missing in
+   * results saved before M6.
+   */
+  readonly steps?: readonly StepNetwork[];
 }
 
 export class RunCollector {
-  readonly #appOrigin: string;
   readonly #reports: PageMetricReport[] = [];
-  readonly #requestKeys: string[] = [];
+  /** The run's requests and errors; the runner tells it where each step starts and ends. */
+  readonly network: NetworkRecorder;
 
   /** `appOrigin` is the side's own origin, e.g. `http://localhost:3001`. */
-  constructor(appOrigin: string) {
-    this.#appOrigin = appOrigin;
+  constructor(appOrigin: string, options: { readonly har?: boolean } = {}) {
+    this.network = new NetworkRecorder(appOrigin, options);
   }
 
   /** Call on a fresh context, before any page opens. */
@@ -60,9 +58,7 @@ export class RunCollector {
       if (isReport(arg)) this.#reports.push(arg);
     });
     await context.addInitScript({ content: await pageScript() });
-    context.on('request', (request) => {
-      this.#requestKeys.push(requestKey(request.method(), request.url(), this.#appOrigin));
-    });
+    await this.network.attach(context);
   }
 
   /** Record a metric report directly (used by tests). */
@@ -70,7 +66,8 @@ export class RunCollector {
     this.#reports.push(report);
   }
 
-  metrics(): RunMetrics {
+  async metrics(): Promise<RunMetrics> {
+    const network = await this.network.result();
     const firstLoad = Math.min(...this.#reports.map((r) => r.timeOrigin));
     const latest = (name: string, timeOrigin: number): number | undefined =>
       this.#reports.findLast((r) => r.name === name && r.timeOrigin === timeOrigin)?.value;
@@ -85,8 +82,8 @@ export class RunCollector {
       cls,
       ...(fcp === undefined ? {} : { fcp }),
       ...(ttfb === undefined ? {} : { ttfb }),
-      requests: this.#requestKeys.length,
-      requestKeys: [...this.#requestKeys],
+      requests: network.requests,
+      steps: network.steps,
     };
   }
 }

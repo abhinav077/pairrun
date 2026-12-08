@@ -866,7 +866,6 @@ describe('parseConfig: blocking and notes', () => {
       '  profile: mid-phone',
     );
     expect(parseConfig(text).notes).toStrictEqual([
-      "run.mode is quick, but quick mode isn't built yet: pairrun does a full run",
       "run.profile is mid-phone, but that profile isn't built yet: pairrun runs without a slowdown",
       MEMORY_NOTE,
     ]);

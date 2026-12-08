@@ -11,13 +11,15 @@
 import { launchBrowser } from './browser.js';
 import { loadFlows } from './load-flows.js';
 import { hostResolverRules } from './study.js';
-import { runComparison, type ComparisonResult, type RunRecord } from './run-loop.js';
+import { runComparison, type ComparisonResult, type RunMode, type RunRecord } from './run-loop.js';
 
 export interface CompareOptions {
   readonly baseUrl: string;
   readonly prUrl: string;
   readonly flowFile: string;
   readonly pairs: number;
+  /** `quick`: counts only (spec J6). Default `full`. */
+  readonly mode?: RunMode;
   /** Hosts never blocked (C12). */
   readonly allow?: readonly string[];
   /** Where failure screenshots and traces are saved. */
@@ -58,6 +60,7 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
       sides: { base: { url: options.baseUrl }, pr: { url: options.prUrl } },
       pairs: options.pairs,
       block: 'dns',
+      ...(options.mode === undefined ? {} : { mode: options.mode }),
       ...(options.allow === undefined ? {} : { allow: options.allow }),
       ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
       ...(options.onRun === undefined ? {} : { onRun: options.onRun }),

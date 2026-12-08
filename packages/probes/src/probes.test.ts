@@ -1,13 +1,21 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  harDocument,
+  isSecretName,
+  NetworkRecorder,
+  normalizeMessage,
   normalizeUrl,
   pageScript,
+  REJECTION_BINDING,
   REPORT_BINDING,
   requestKey,
   RunCollector,
+  scrubHeaders,
+  scrubUrl,
   type CollectableContext,
-  type CollectableRequest,
+  type RecordableRequest,
+  type RecordableResponse,
 } from './index.js';
 
 describe('normalizeUrl', () => {
@@ -72,11 +80,97 @@ describe('normalizeUrl', () => {
   });
 });
 
+/**
+ * A stand-in for Playwright's browser context: it keeps the listeners and
+ * bindings, and the tests fire the events themselves.
+ */
+function fakeContext(): {
+  context: CollectableContext;
+  bindings: Map<string, (source: unknown, arg: unknown) => unknown>;
+  scripts: string[];
+  emit: (event: string, payload: unknown) => void;
+} {
+  const listeners = new Map<string, ((payload: never) => void)[]>();
+  const bindings = new Map<string, (source: unknown, arg: unknown) => unknown>();
+  const scripts: string[] = [];
+  const context = {
+    exposeBinding: (name: string, callback: (source: unknown, arg: unknown) => unknown) => {
+      bindings.set(name, callback);
+      return Promise.resolve();
+    },
+    addInitScript: ({ content }: { content: string }) => {
+      scripts.push(content);
+      return Promise.resolve();
+    },
+    on: (event: string, listener: (payload: never) => void) => {
+      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+    },
+  } as CollectableContext;
+  const emit = (event: string, payload: unknown): void => {
+    for (const listener of listeners.get(event) ?? []) listener(payload as never);
+  };
+  return { context, bindings, scripts, emit };
+}
+
+interface FakeRequestOptions {
+  method?: string;
+  body?: string;
+  status?: number;
+  headers?: Record<string, string>;
+  bytes?: number;
+  failure?: string;
+  requestHeaders?: Record<string, string>;
+}
+
+/** Fires a whole request: started, answered, and finished or failed. */
+function request(
+  emit: (event: string, payload: unknown) => void,
+  url: string,
+  options: FakeRequestOptions = {},
+): RecordableRequest {
+  const req: RecordableRequest = {
+    method: () => options.method ?? 'GET',
+    url: () => url,
+    postData: () => options.body ?? null,
+    headers: () => options.requestHeaders ?? {},
+    failure: () => (options.failure === undefined ? null : { errorText: options.failure }),
+    sizes: () => Promise.resolve({ responseBodySize: options.bytes ?? 0 }),
+  };
+  emit('request', req);
+  if (options.failure !== undefined) {
+    emit('requestfailed', req);
+    return req;
+  }
+  const response: RecordableResponse = {
+    status: () => options.status ?? 200,
+    statusText: () => 'OK',
+    headers: () => options.headers ?? {},
+    request: () => req,
+  };
+  emit('response', response);
+  emit('requestfinished', req);
+  return req;
+}
+
+const APP = 'http://localhost:3001';
+const NO_WAIT = { quietMs: 0, extraMs: 0 };
+
+async function recorder(options: { har?: boolean } = {}): Promise<{
+  network: NetworkRecorder;
+  emit: (event: string, payload: unknown) => void;
+  bindings: Map<string, (source: unknown, arg: unknown) => unknown>;
+}> {
+  const { context, emit, bindings } = fakeContext();
+  const network = new NetworkRecorder(APP, options);
+  await network.attach(context);
+  return { network, emit, bindings };
+}
+
 describe('RunCollector', () => {
-  it('takes the last LCP of the first page load and sums CLS over loads', () => {
-    const c = new RunCollector('http://localhost:3001');
+  it('takes the last LCP of the first page load and sums CLS over loads', async () => {
+    const c = new RunCollector(APP);
     const r = (name: string, value: number, timeOrigin: number): void => {
-      c.record({ name, value, timeOrigin, url: 'http://localhost:3001/' });
+      c.record({ name, value, timeOrigin, url: `${APP}/` });
     };
     r('LCP', 100, 1000);
     r('LCP', 250, 1000); // a later, larger candidate replaces the first
@@ -84,45 +178,338 @@ describe('RunCollector', () => {
     r('FCP', 90, 1000);
     r('LCP', 999, 2000); // second page load: not the flow's first LCP
     r('CLS', 0.01, 2000);
-    const m = c.metrics();
+    const m = await c.metrics();
     expect(m.lcp).toBe(250);
     expect(m.fcp).toBe(90);
     expect(m.cls).toBeCloseTo(0.06, 10);
     expect(m.ttfb).toBeUndefined();
   });
 
-  it('reports CLS 0 and no LCP when nothing was reported', () => {
-    const m = new RunCollector('http://x').metrics();
-    expect(m).toEqual({ cls: 0, requests: 0, requestKeys: [] });
+  it('reports CLS 0 and no LCP when nothing was reported', async () => {
+    const m = await new RunCollector('http://x').metrics();
+    expect(m).toEqual({ cls: 0, requests: 0, steps: [{ step: '', requests: [], errors: [] }] });
   });
 
   it('wires a context: binding, init script and request events', async () => {
-    let binding: ((source: unknown, arg: unknown) => unknown) | undefined;
-    let onRequest: ((request: CollectableRequest) => void) | undefined;
-    let script = '';
-    const context: CollectableContext = {
-      exposeBinding: (name, callback) => {
-        expect(name).toBe(REPORT_BINDING);
-        binding = callback;
-        return Promise.resolve();
-      },
-      addInitScript: ({ content }) => {
-        script = content;
-        return Promise.resolve();
-      },
-      on: (_event, listener) => {
-        onRequest = listener;
-      },
-    };
-    const c = new RunCollector('http://localhost:3001');
+    const { context, bindings, scripts, emit } = fakeContext();
+    const c = new RunCollector(APP);
     await c.attach(context);
 
-    binding?.({}, { name: 'LCP', value: 300, timeOrigin: 1, url: 'http://localhost:3001/' });
-    binding?.({}, { name: 'LCP', value: 'bad' }); // ignored
-    onRequest?.({ method: () => 'GET', url: () => 'http://localhost:3001/hero.png' });
+    const report = bindings.get(REPORT_BINDING);
+    report?.({}, { name: 'LCP', value: 300, timeOrigin: 1, url: `${APP}/` });
+    report?.({}, { name: 'LCP', value: 'bad' }); // ignored
+    request(emit, `${APP}/hero.png`, { bytes: 1500 });
 
-    expect(script).toContain('webVitals.onLCP');
-    expect(c.metrics()).toMatchObject({ lcp: 300, requests: 1, requestKeys: ['GET /hero.png'] });
+    expect(scripts.join('\n')).toContain('webVitals.onLCP');
+    expect(await c.metrics()).toMatchObject({
+      lcp: 300,
+      requests: 1,
+      steps: [{ step: '', requests: [{ key: 'GET /hero.png', count: 1, same: 1, bytes: 1500 }] }],
+    });
+  });
+});
+
+describe('NetworkRecorder', () => {
+  it('files each request under the step it started in, in step order', async () => {
+    const { network, emit } = await recorder();
+    request(emit, `${APP}/favicon.ico`);
+    network.startStep('open shop');
+    request(emit, `${APP}/`);
+    request(emit, `${APP}/api/cart`);
+    network.endStep();
+    network.startStep('open product');
+    request(emit, `${APP}/products/12`);
+    network.endStep();
+
+    const { requests, steps } = await network.result();
+    expect(requests).toBe(4);
+    expect(steps.map((s) => [s.step, s.requests.map((r) => r.key)])).toEqual([
+      ['', ['GET /favicon.ico']],
+      ['open shop', ['GET /', 'GET /api/cart']],
+      ['open product', ['GET /products/:id']],
+    ]);
+  });
+
+  it('leaves out the outside-steps entry when nothing happened there', async () => {
+    const { network, emit } = await recorder();
+    network.startStep('load');
+    request(emit, `${APP}/`);
+    network.endStep();
+    expect((await network.result()).steps.map((s) => s.step)).toEqual(['load']);
+  });
+
+  it('tells the very same request repeated from requests that only share a key (D2.2)', async () => {
+    const { network, emit } = await recorder();
+    request(emit, `${APP}/api/cart`);
+    request(emit, `${APP}/api/cart`);
+    request(emit, `${APP}/api/products/1`);
+    request(emit, `${APP}/api/products/2`);
+    request(emit, `${APP}/api/products/3`);
+    request(emit, `${APP}/api/search?q=a`, { method: 'POST', body: '{"page":1}' });
+    request(emit, `${APP}/api/search?q=a`, { method: 'POST', body: '{"page":2}' });
+
+    const [step] = (await network.result()).steps;
+    expect(step?.requests.map((r) => [r.key, r.count, r.same])).toEqual([
+      ['GET /api/cart', 2, 2],
+      ['GET /api/products/:id', 3, 1],
+      ['POST /api/search?q', 2, 1],
+    ]);
+  });
+
+  it('sums sizes and notes compression, caching and other hosts (D2.4, D2.5)', async () => {
+    const { network, emit } = await recorder();
+    const text = { 'content-type': 'text/html; charset=utf-8' };
+    request(emit, `${APP}/big`, { headers: text, bytes: 5000 });
+    request(emit, `${APP}/small`, { headers: text, bytes: 500 });
+    request(emit, `${APP}/zipped`, { headers: { ...text, 'content-encoding': 'br' }, bytes: 5000 });
+    request(emit, `${APP}/photo.png`, { headers: { 'content-type': 'image/png' }, bytes: 90_000 });
+    request(emit, `${APP}/cached.css`, {
+      headers: { 'cache-control': 'max-age=60', etag: '"a"' },
+    });
+    request(emit, 'https://cdn.example.com/widget.js');
+    request(emit, 'data:text/plain,hello'); // never leaves the browser
+
+    const { requests, steps } = await network.result();
+    expect(requests).toBe(6);
+    const byKey = new Map(steps[0]?.requests.map((r) => [r.key, r]));
+    expect(byKey.get('GET /big')).toEqual({
+      key: 'GET /big',
+      count: 1,
+      same: 1,
+      bytes: 5000,
+      cacheable: true,
+      uncompressed: true,
+    });
+    expect(byKey.get('GET /small')?.uncompressed).toBeUndefined();
+    expect(byKey.get('GET /zipped')?.uncompressed).toBeUndefined();
+    expect(byKey.get('GET /photo.png')?.uncompressed).toBeUndefined();
+    expect(byKey.get('GET /cached.css')).toMatchObject({
+      cacheable: true,
+      cacheControl: true,
+      etag: true,
+    });
+    expect(byKey.get('GET cdn.example.com/widget.js')?.host).toBe('cdn.example.com');
+  });
+
+  it('records errors of every kind, normalised and counted (D2.7)', async () => {
+    const { network, emit, bindings } = await recorder();
+    network.startStep('open product');
+    emit('console', { type: () => 'log', text: () => 'hello' });
+    emit('console', {
+      type: () => 'error',
+      text: () =>
+        `Could not save order 81234\n    at save (${APP}/_next/static/chunks/a1b2c3d4e5.js:1:2)`,
+    });
+    emit('console', { type: () => 'error', text: () => 'Could not save order 99999' });
+    emit('console', {
+      type: () => 'error',
+      text: () => 'Failed to load resource: the server responded with a status of 404 (Not Found)',
+    });
+    emit('weberror', {
+      error: () => ({
+        name: 'TypeError',
+        message: "Cannot read properties of undefined (reading 'track')",
+      }),
+    });
+    emit('weberror', { error: () => ({ name: 'Error', message: 'payment declined' }) });
+    void bindings.get(REJECTION_BINDING)?.({}, 'payment declined');
+    // The browser reads a string reason with a colon as an error named "Payment".
+    emit('weberror', { error: () => ({ name: 'Payment', message: 'card refused' }) });
+    void bindings.get(REJECTION_BINDING)?.({}, 'Payment: card refused');
+    // Not a match for the TypeError above, though its text contains the word.
+    void bindings.get(REJECTION_BINDING)?.({}, 'undefined');
+    request(emit, `${APP}/api/orders/7`, { status: 404 });
+    request(emit, `${APP}/api/slow`, { failure: 'net::ERR_CONNECTION_REFUSED' });
+    // Not errors: a request cut off by leaving the page, and another site that pairrun blocks.
+    request(emit, `${APP}/api/prefetch`, { failure: 'net::ERR_ABORTED' });
+    request(emit, 'https://cdn.example.com/x.js', { failure: 'net::ERR_NAME_NOT_RESOLVED' });
+    network.endStep();
+
+    const [step] = (await network.result()).steps;
+    expect(step?.errors).toEqual([
+      { kind: 'console', message: 'Could not save order N', count: 2 },
+      {
+        kind: 'exception',
+        message: "TypeError: Cannot read properties of undefined (reading 'track')",
+        count: 1,
+      },
+      {
+        kind: 'failed-request',
+        message: 'GET /api/slow (net::ERR_CONNECTION_REFUSED)',
+        count: 1,
+      },
+      { kind: 'http', message: '404 GET /api/orders/:id', count: 1 },
+      { kind: 'rejection', message: 'Payment: card refused', count: 1 },
+      { kind: 'rejection', message: 'payment declined', count: 1 },
+    ]);
+  });
+
+  it('settles once every request has been answered and the quiet time has passed', async () => {
+    const { network, emit } = await recorder();
+    const req: RecordableRequest = { method: () => 'GET', url: () => `${APP}/api/slow` };
+    emit('request', req);
+    let settled = false;
+    const wait = network.settle({ quietMs: 30, extraMs: 10 }).then((result) => {
+      settled = true;
+      return result;
+    });
+    await new Promise((done) => setTimeout(done, 80));
+    expect(settled).toBe(false); // still waiting for its response
+    const answered = performance.now();
+    // The response is enough: a body the page never reads may "finish" much later.
+    emit('response', { status: () => 200, headers: () => ({}), request: () => req });
+    expect(await wait).toBe(true);
+    expect(performance.now() - answered).toBeGreaterThanOrEqual(38);
+  });
+
+  it('uses Content-Length for a body the browser never reported the size of', async () => {
+    const { network, emit } = await recorder();
+    const req: RecordableRequest = { method: () => 'GET', url: () => `${APP}/api/beacon` };
+    emit('request', req);
+    emit('response', {
+      status: () => 200,
+      headers: () => ({ 'content-length': '2048', 'content-type': 'text/plain' }),
+      request: () => req,
+    });
+    expect((await network.result()).steps[0]?.requests).toEqual([
+      {
+        key: 'GET /api/beacon',
+        count: 1,
+        same: 1,
+        bytes: 2048,
+        cacheable: true,
+        uncompressed: true,
+      },
+    ]);
+  });
+
+  it('gives up on a page that never goes quiet, and marks the step', async () => {
+    const { network, emit } = await recorder();
+    network.startStep('live prices');
+    emit('request', { method: () => 'GET', url: () => `${APP}/api/stream` });
+    expect(await network.settle({ quietMs: 10, extraMs: 0, timeoutMs: 40 })).toBe(false);
+    network.endStep();
+    // The stuck request doesn't hold up the next wait.
+    expect(await network.settle(NO_WAIT)).toBe(true);
+    expect((await network.result()).steps.find((s) => s.step === 'live prices')?.unsettled).toBe(
+      true,
+    );
+  });
+
+  it('keeps scrubbed entries for a network file only when asked (I6)', async () => {
+    const plain = await recorder();
+    request(plain.emit, `${APP}/`);
+    expect(plain.network.harEntries()).toEqual([]);
+
+    const { network, emit } = await recorder({ har: true });
+    request(emit, `http://user:pw@localhost:3001/api/me?page=2&access_token=abc`, {
+      requestHeaders: {
+        cookie: 'sid=1',
+        authorization: 'Bearer x',
+        accept: '*/*',
+        'x-api-key': 'k',
+      },
+      headers: { 'set-cookie': 'sid=2', 'content-type': 'application/json', 'x-session-id': 's' },
+      bytes: 321,
+    });
+    await network.result();
+    const [entry] = network.harEntries();
+    expect(entry).toMatchObject({
+      method: 'GET',
+      url: 'http://localhost:3001/api/me?page=2',
+      requestHeaders: [{ name: 'accept', value: '*/*' }],
+      responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+      status: 200,
+      mimeType: 'application/json',
+      bodySize: 321,
+    });
+    const text = JSON.stringify(harDocument(network.harEntries()));
+    for (const secret of ['sid=', 'Bearer', 'abc', 'pw@', '"k"'])
+      expect(text).not.toContain(secret);
+    expect(text).toContain('"version":"1.2"');
+  });
+});
+
+describe('scrubbing (I6)', () => {
+  it('removes cookies, auth headers and anything named like a secret', () => {
+    expect(
+      scrubHeaders({
+        Cookie: 'a=1',
+        'Set-Cookie': 'a=2',
+        Authorization: 'Bearer x',
+        'X-Auth-Token': 't',
+        'x-csrf-token': 'c',
+        'api-key': 'k',
+        'X-Session': 's',
+        'client-secret': 's',
+        'Cache-Control': 'no-store',
+        accept: 'text/html',
+      }),
+    ).toEqual([
+      { name: 'accept', value: 'text/html' },
+      { name: 'Cache-Control', value: 'no-store' },
+    ]);
+    expect(isSecretName('sessionId')).toBe(true);
+    expect(isSecretName('keep-alive')).toBe(false);
+  });
+
+  it('removes secret query parameters and credentials from URLs', () => {
+    expect(
+      scrubUrl('https://u:p@shop.test/cb?code=1&id_token=x&apiKey=y&password=z&sig=s&page=2'),
+    ).toBe('https://shop.test/cb?page=2');
+    // After `#`, and in a URL inside another parameter's value.
+    expect(scrubUrl('https://shop.test/cb?next=/b?jwt=abc#access_token=abc&state=1')).toBe(
+      'https://shop.test/cb?next=/b?jwt#access_token&state=1',
+    );
+    // URLs inside header values lose the values too, wherever they sit.
+    expect(
+      scrubHeaders({
+        referer: 'http://localhost:3001/reset?token=abc&step=2',
+        location: '/cb?access_token=abc&next=home',
+        link: '</orders?otp=123456&page=2>; rel=next',
+        refresh: '0;url=api/a?X-Amz-Credential=abc',
+        accept: 'a?b',
+      }),
+    ).toEqual([
+      { name: 'accept', value: 'a?b' },
+      { name: 'link', value: '</orders?otp&page=2>; rel=next' },
+      { name: 'location', value: '/cb?access_token&next=home' },
+      { name: 'referer', value: 'http://localhost:3001/reset?token&step=2' },
+      { name: 'refresh', value: '0;url=api/a?X-Amz-Credential' },
+    ]);
+    expect(scrubUrl('not a url')).toBe('not a url');
+  });
+});
+
+describe('normalizeMessage', () => {
+  it('keeps the first line and normalises URLs, IDs and long numbers', () => {
+    expect(
+      normalizeMessage(
+        `Order 81234 failed at ${APP}/api/orders/81234?t=5.\n    at fn (${APP}/a.js:1:2)`,
+        APP,
+      ),
+    ).toBe('Order N failed at /api/orders/:id?t.');
+    expect(
+      normalizeMessage(`ChunkLoadError: ${APP}/_next/static/chunks/285k5pe9welk1.js:12:345`, APP),
+    ).toBe('ChunkLoadError: /_next/static/chunks/:hash.js');
+    expect(normalizeMessage('user 0f8fad5b-d9cb-469f-a165-70867728950e gone')).toBe(
+      'user :id gone',
+    );
+    expect(normalizeMessage('status 404')).toBe('status 404');
+    // A path without a host, and a lone carriage return (a line ending on GitHub).
+    expect(normalizeMessage('Request to /api/reset/81234?token=s3cret failed.')).toBe(
+      'Request to /api/reset/:id?token failed.',
+    );
+    // Query values the URL and path rules don't reach, and a secret with no `?` before it.
+    expect(normalizeMessage('GET api/reset?token=s3cret&step=2 failed')).toBe(
+      'GET api/reset?token&step failed',
+    );
+    expect(normalizeMessage('wss://shop.test/live?jwt=abc closed [/api/x?sid=9]')).toBe(
+      'wss://shop.test/live?jwt closed [/api/x?sid]',
+    );
+    expect(normalizeMessage('token=s3cret rejected, retries=3')).toBe('token rejected, retries=3');
+    expect(normalizeMessage('first\r## second')).toBe('first');
+    expect(normalizeMessage('x'.repeat(400))).toHaveLength(300);
   });
 });
 

@@ -93,6 +93,34 @@ describe('createTestFunction', () => {
     expect(steps.map((s) => s.name)).toEqual(['boom']);
   });
 
+  it('calls the hooks around top-level steps only, and skips the settle wait when a step throws', async () => {
+    const test = createTestFunction(() => undefined);
+    const calls: string[] = [];
+    const hooks = {
+      start: (title: string) => calls.push(`start ${title}`),
+      settle: () => {
+        calls.push('settle');
+        return Promise.resolve();
+      },
+      end: () => calls.push('end'),
+    };
+    await withStepRecorder(
+      [],
+      async () => {
+        await test.step('outer', async () => {
+          await test.step('inner', () => undefined);
+        });
+        await test
+          .step('fails', () => {
+            throw new Error('no button');
+          })
+          .catch(() => undefined);
+      },
+      hooks,
+    );
+    expect(calls).toEqual(['start outer', 'settle', 'end', 'start fails', 'end']);
+  });
+
   it('applies test.use({ storageState }) to its whole file or group, wherever it is', () => {
     const flows: Flow[] = [];
     const target: FlowTarget = { file: 'f.ts', flows };

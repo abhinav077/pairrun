@@ -1,0 +1,483 @@
+/* System fonts only: the shop makes no requests to other sites. */
+
+:root {
+  --bg: #f7f4ef;
+  --surface: #ffffff;
+  --text: #1d1b18;
+  --muted: #6b655c;
+  --border: #e6e0d6;
+  --accent: #1f3a34;
+  --accent-text: #ffffff;
+  --highlight: #f3dfd3;
+  --star: #c98a1b;
+  --error: #b42318;
+  --radius: 12px;
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+a {
+  color: var(--accent);
+}
+
+h1,
+h2,
+h3 {
+  line-height: 1.2;
+}
+
+.container {
+  max-width: 1120px;
+  margin-inline: auto;
+  padding-inline: 1rem;
+}
+
+.main {
+  padding-block: 1.5rem 3rem;
+  min-height: 70vh;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Header */
+
+.header {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.header-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 2rem;
+  min-height: 4rem;
+}
+
+.logo {
+  font-weight: 700;
+  font-size: 1.15rem;
+  text-decoration: none;
+  color: var(--text);
+}
+
+.header nav ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.header nav a,
+.header-actions a {
+  color: var(--text);
+  text-decoration: none;
+}
+
+.header nav a:hover,
+.header-actions a:hover {
+  text-decoration: underline;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  margin-left: auto;
+}
+
+.badge {
+  display: inline-flex;
+  justify-content: center;
+  min-width: 1.6rem;
+  margin-left: 0.4rem;
+  padding: 0 0.45rem;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+/* Home */
+
+.promo {
+  /* Reserved space: the banner arrives after the page shows, and a fixed
+     height keeps the page from jumping when it does, at any screen width.
+     Text too long for it is cut short (below) rather than growing the box. */
+  height: 9.5rem;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  margin-bottom: 1.5rem;
+  padding: 1.75rem 2rem;
+  border-radius: var(--radius);
+  background: var(--highlight);
+}
+
+.promo h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1.6rem;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.promo p {
+  /* At most two lines, ending in "…" if there's more. */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.hero {
+  position: relative;
+}
+
+.hero-image {
+  width: 100%;
+  border-radius: var(--radius);
+}
+
+.hero-text {
+  position: absolute;
+  left: 1.5rem;
+  bottom: 1.5rem;
+  max-width: 28rem;
+  padding: 1rem 1.25rem;
+  border-radius: var(--radius);
+  background: rgb(255 255 255 / 0.88);
+}
+
+.hero-text h1 {
+  margin: 0 0 0.25rem;
+  font-size: 1.75rem;
+}
+
+.hero-text p {
+  margin: 0;
+}
+
+.section-title {
+  margin: 2.5rem 0 1rem;
+  font-size: 1.4rem;
+}
+
+.page-title {
+  margin: 0.5rem 0 1.25rem;
+  font-size: 2rem;
+}
+
+/* Product grid */
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 1.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.card {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.card-link {
+  color: var(--text);
+  text-decoration: none;
+}
+
+.card-link:hover h3 {
+  text-decoration: underline;
+}
+
+.card img {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+}
+
+.card h3 {
+  margin: 0.75rem 1rem 0.25rem;
+  font-size: 1rem;
+}
+
+.card-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin: 0 1rem 1rem;
+}
+
+.price {
+  font-weight: 600;
+}
+
+.price.large {
+  font-size: 1.5rem;
+}
+
+.stars {
+  color: var(--star);
+}
+
+/* Product page */
+
+.breadcrumb {
+  margin-bottom: 1rem;
+  color: var(--muted);
+}
+
+.product {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 2.5rem;
+  align-items: start;
+}
+
+.product-info h1 {
+  margin: 0 0 0.5rem;
+  font-size: 2rem;
+}
+
+.gallery {
+  margin: 0;
+  overflow: hidden;
+  border-radius: var(--radius);
+}
+
+.gallery img {
+  width: 100%;
+  transition: transform 0.3s ease;
+}
+
+.gallery:hover img {
+  transform: scale(var(--zoom, 1));
+}
+
+.reviews ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.reviews li {
+  padding-block: 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.reviews li p {
+  margin: 0.2rem 0;
+}
+
+/* Buttons and forms */
+
+.button {
+  display: inline-block;
+  padding: 0.75rem 1.4rem;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-text);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.button.secondary {
+  margin-top: 2rem;
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+}
+
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.form {
+  display: grid;
+  gap: 1rem;
+  max-width: 28rem;
+}
+
+.form label {
+  display: grid;
+  gap: 0.3rem;
+  font-weight: 600;
+}
+
+.form input,
+.form textarea {
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  font: inherit;
+  font-weight: 400;
+}
+
+.error {
+  margin: 0;
+  color: var(--error);
+}
+
+.narrow {
+  max-width: 28rem;
+}
+
+/* Cart, checkout, orders */
+
+/* Around each table: on a narrow screen the table scrolls sideways inside
+   it, instead of the whole page. */
+.table-scroll {
+  margin-bottom: 1rem;
+  overflow-x: auto;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+}
+
+.table th,
+.table td {
+  padding: 0.75rem;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.subtotal {
+  font-size: 1.15rem;
+}
+
+.checkout {
+  display: grid;
+  grid-template-columns: 1fr 22rem;
+  gap: 2.5rem;
+  align-items: start;
+}
+
+.summary {
+  padding: 1.25rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.summary h2 {
+  margin-top: 0;
+  font-size: 1.2rem;
+}
+
+.summary ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.summary li {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-block: 0.3rem;
+}
+
+.footer {
+  padding-block: 2rem;
+  color: var(--muted);
+}
+
+@media (max-width: 760px) {
+  .product,
+  .checkout {
+    grid-template-columns: 1fr;
+  }
+
+  .hero-text {
+    position: static;
+    max-width: none;
+    margin-top: 0.75rem;
+    padding: 0;
+    background: none;
+  }
+
+  /* Narrow screens wrap the promotion onto more lines: smaller text, up to
+     four lines, and a height that fits them. */
+  .promo {
+    height: 10.75rem;
+    padding: 1.25rem;
+  }
+
+  .promo h2 {
+    font-size: 1.4rem;
+  }
+
+  .promo p {
+    -webkit-line-clamp: 4;
+    font-size: 1rem;
+  }
+}
+
+@media (max-width: 480px) {
+  .table th,
+  .table td {
+    padding: 0.6rem 0.4rem;
+  }
+}

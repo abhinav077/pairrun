@@ -4,7 +4,8 @@ import { defineConfig } from 'eslint/config';
 import tseslint from 'typescript-eslint';
 
 export default defineConfig(
-  { ignores: ['**/dist/', '**/coverage/', '**/*.tsbuildinfo'] },
+  // The example shop has its own ESLint config and dependencies (examples/shop).
+  { ignores: ['**/dist/', '**/coverage/', '**/*.tsbuildinfo', 'examples/shop/'] },
   eslint.configs.recommended,
   tseslint.configs.strictTypeChecked,
   tseslint.configs.stylisticTypeChecked,

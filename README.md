@@ -28,6 +28,24 @@ A flow is a plain Playwright test file. Each `test(...)` is one flow. Flows can 
 
 Exit codes: 0 pass, 1 blocking regression, 2 inconclusive, 3 pairrun error, 4 bad options. Raw samples go to `.pairrun/`.
 
+## Example app
+
+[`examples/shop`](examples/shop) is a small Next.js and Postgres shop with nine performance bugs planted in it, each switched on with an environment variable: a slow image, a layout shift, a slow click, a duplicate request, N+1 queries, a console error, an uncaught error, a memory leak and a third-party script. pairrun's tests and demos run against it; [its README](examples/shop/README.md) explains how to run it and how to see each bug in DevTools.
+
+Set the shop up with [the plain commands in its README](examples/shop/README.md#with-plain-commands): it needs a build, a seeded database and `examples/shop/.env`. Then run a clean copy and one with the slow image, and compare them:
+
+```bash
+cd examples/shop
+PORT=3011 npm start &
+PORT=3012 PLANT=slow-image npm start &
+cd ../..
+
+pnpm pairrun compare --base-url http://localhost:3011 --pr-url http://localhost:3012 \
+  --flow examples/shop/perf/browse.spec.ts --pairs 20
+```
+
+It prints `⛔ LCP regression in "browse"`, and lists the swapped image requests.
+
 ## Development
 
 Needs Node 22.18+ and pnpm.

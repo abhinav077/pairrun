@@ -5,6 +5,12 @@ build/
 coverage/
 *.tsbuildinfo
 .turbo/
+.next/
+next-env.d.ts
+
+# Playwright output
+test-results/
+playwright-report/
 
 # pairrun run output (traces, HARs, samples)
 .pairrun/

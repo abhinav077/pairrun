@@ -29,6 +29,7 @@ import {
   isolateModel,
   loadComposeModel,
   pauseContainers,
+  studyModel,
   unpauseContainers,
   type ComposeModel,
 } from './compose.js';
@@ -50,6 +51,7 @@ import {
   type AppProcess,
 } from './processes.js';
 import type { Side, SideTarget } from './run-loop.js';
+import { onCpus } from './study.js';
 
 /** Where a side failed: building, starting, seeding, logging in (auth.setup), or during the runs. */
 export type Stage = 'build' | 'start' | 'seed' | 'login' | 'run';
@@ -86,6 +88,20 @@ export interface AppSideOptions {
   readonly cleanup: Cleanup;
   /** Aborted on Ctrl-C: a running build or seed is stopped at once. */
   readonly signal?: AbortSignal;
+  /** The noise study's settings for this side (study.ts). Default: none of them. */
+  readonly study?: SideStudy;
+}
+
+/** What the noise study changes about a side (study.ts). */
+export interface SideStudy {
+  /** Freeze the side while the other one runs (C10). Default true. */
+  readonly pause?: boolean;
+  /** Run the app and its services on these CPUs, e.g. `2,3` (C6). */
+  readonly cpus?: string;
+  /** The database's data folder in memory. */
+  readonly ramDisk?: boolean;
+  /** Compose health checks every second while starting, then hourly. */
+  readonly quietHealthchecks?: boolean;
 }
 
 /** Longest a build may take. */
@@ -182,7 +198,13 @@ export class AppSide {
       expose,
       ...(database === undefined ? {} : { databaseService: database }),
     });
-    this.#model = isolated.model;
+    const study = this.#options.study ?? {};
+    this.#model = studyModel(isolated.model, {
+      ...(study.cpus === undefined ? {} : { cpuset: study.cpus }),
+      ...(database === undefined ? {} : { databaseService: database }),
+      ramDisk: study.ramDisk === true,
+      quietHealthchecks: study.quietHealthchecks === true,
+    });
     this.#warnings = isolated.warnings;
     this.#project = new ComposeProject(
       this.#options.project,
@@ -192,7 +214,7 @@ export class AppSide {
     // Added before anything exists, so the images a build makes go too when the comparison ends
     // before start() (the other side's build failed, or Ctrl-C).
     this.#addComposeCleanup(this.#project);
-    await this.#project.write(isolated.model);
+    await this.#project.write(this.#model);
     if (app.mode === 'commands') await this.#startCompose();
   }
 
@@ -248,7 +270,8 @@ export class AppSide {
     }
 
     const port = await freePort();
-    const child = startProcess(app.start, {
+    const cpus = this.#options.study?.cpus;
+    const child = startProcess(cpus === undefined ? app.start : onCpus(cpus, app.start), {
       cwd: appDir,
       env: { ...this.#appEnv(), PORT: String(port) },
     });
@@ -298,7 +321,12 @@ export class AppSide {
   async snapshot(): Promise<void> {
     await this.#freezeApp();
     await this.#database?.snapshot();
-    await this.#freezeServices();
+    if (this.#pauses()) {
+      await this.#freezeServices();
+    } else {
+      this.#process?.resume();
+      await unpauseContainers(this.#appContainers);
+    }
   }
 
   /** What the run loop needs: the address, the saved login, and the hooks around each run. */
@@ -337,6 +365,9 @@ export class AppSide {
 
   /** Unfreeze, reset the database, then one warm-up request through the app (C5, C10). */
   async #beforeRun(): Promise<{ readonly resetMs?: number }> {
+    // Without pausing between runs (a noise study setting), the app is still frozen during the
+    // reset (C5), so the reset is the same either way.
+    if (!this.#pauses()) await this.#freezeApp();
     await unpauseContainers(this.#serviceContainers);
     const resetMs = await this.#database?.reset();
     this.#process?.resume();
@@ -346,8 +377,14 @@ export class AppSide {
   }
 
   async #afterRun(): Promise<void> {
+    if (!this.#pauses()) return;
     await this.#freezeApp();
     await this.#freezeServices();
+  }
+
+  /** Whether the side is frozen while the other one runs (C10); off only in the noise study. */
+  #pauses(): boolean {
+    return this.#options.study?.pause ?? true;
   }
 
   async #freezeApp(): Promise<void> {

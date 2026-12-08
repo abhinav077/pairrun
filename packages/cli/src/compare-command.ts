@@ -29,8 +29,11 @@ import {
   compareRefs,
   compareUrls,
   flagOffSpeed,
+  parseStudy,
+  studyLabel,
   type ComparisonResult,
   type RunRecord,
+  type StudySettings,
 } from '@pairrun/runner';
 import { logShiftToPercent } from '@pairrun/stats';
 
@@ -75,6 +78,8 @@ export interface RefArgs extends CommonArgs {
   readonly configFile: string;
   /** Keep the two checkouts afterwards. */
   readonly keep: boolean;
+  /** The noise study's switches (`--study`); DEFAULT_STUDY when not given. */
+  readonly study: StudySettings;
 }
 
 export type CompareArgs = UrlArgs | RefArgs;
@@ -90,6 +95,9 @@ Two commits (builds, starts and seeds both, as pairrun.yml says):
   --pr <ref>         the commit to check (default HEAD; commit your changes first)
   --config <file>    pairrun.yml's path (default pairrun.yml)
   --keep             keep the two checkouts in pairrun's cache folder afterwards
+  --study <settings> for the noise study only: turn pairrun's noise techniques
+                     off or change them, e.g. pause=off,block=dns,cpuset=on,
+                     ramdisk=on,healthchecks=quiet (saved in result.json)
 
 Two running apps (someone else started them):
   --base-url <url>   the base version of the app
@@ -119,6 +127,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         pr: { type: 'string' },
         config: { type: 'string' },
         keep: { type: 'boolean' },
+        study: { type: 'string' },
         'base-url': { type: 'string' },
         'pr-url': { type: 'string' },
         flow: { type: 'string' },
@@ -144,7 +153,9 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
   const common = { pairs, json: v.json === true, outDir: v.out ?? '.pairrun' };
 
   const urlFlags = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] !== undefined);
-  const refFlags = (['base', 'pr', 'config', 'keep'] as const).filter((k) => v[k] !== undefined);
+  const refFlags = (['base', 'pr', 'config', 'keep', 'study'] as const).filter(
+    (k) => v[k] !== undefined,
+  );
   if (urlFlags.length > 0 && refFlags.length > 0) {
     throw new ConfigError(
       `Use either --base (two commits) or --base-url, --pr-url and --flow (two running apps), not both: got --${refFlags[0] ?? ''} and --${urlFlags[0] ?? ''}`,
@@ -181,7 +192,16 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
     pr: v.pr ?? 'HEAD',
     configFile: v.config ?? 'pairrun.yml',
     keep: v.keep === true,
+    study: studySettings(v.study),
   };
+}
+
+function studySettings(text: string | undefined): StudySettings {
+  try {
+    return parseStudy(text ?? '');
+  } catch (error) {
+    throw new ConfigError(error instanceof Error ? error.message : String(error));
+  }
 }
 
 /** The same host names pairrun.yml's network.allow takes: example.com or *.example.com. */
@@ -280,6 +300,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     pairs: args.pairs,
     outDir: dir,
     keepWorktrees: args.keep,
+    study: args.study,
     log: (line) => {
       io.stderr(`${line}\n`);
     },
@@ -303,6 +324,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     startMode: result.config.app.mode,
     machine: result.machine,
     buildMs: result.buildMs,
+    study: { label: studyLabel(result.study), ...result.study },
   };
 
   if (result.kind === 'pr-failed') {

@@ -10,9 +10,11 @@ import {
   browserControlScript,
   hostAllowed,
   runSeed,
+  watchUnresolvedHosts,
   type RoutableContext,
 } from './browser-controls.js';
 import { launchBrowser } from './browser.js';
+import { hostResolverRules } from './study.js';
 
 /** 1 January 2026, 12:00 UTC: the date every test page starts at. */
 const START_TIME = Date.UTC(2026, 0, 1, 12);
@@ -597,6 +599,22 @@ describe('in a real browser', () => {
       await context.close();
     }
   }, 30_000);
+
+  it("with block: dns, the other site's name doesn't resolve, the page still loads, and the host is listed", async () => {
+    const { browser: dnsBrowser } = await launchBrowser({ args: [hostResolverRules([])] });
+    try {
+      const context = await dnsBrowser.newContext();
+      const watcher = watchUnresolvedHosts(context);
+      const page = await context.newPage();
+      await page.goto(`${origin}/`);
+      expect(await page.evaluate('window.loaded')).toBe(true);
+      expect(await page.evaluate('window.widget')).not.toBe('loaded');
+      expect(watcher.blockedHosts()).toEqual(['third.example']);
+      expect(watcher.blockedRequests()).toBe(1);
+    } finally {
+      await dnsBrowser.close();
+    }
+  }, 60_000);
 
   it('gives a reload new numbers, and a fresh context the same numbers again', async () => {
     if (browser === undefined) throw new Error('the browser did not start');

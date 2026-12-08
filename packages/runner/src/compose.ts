@@ -276,6 +276,70 @@ export function isolateModel(
   };
 }
 
+/** The noise study's changes to a Compose model (study.ts). */
+export interface StudyRewrite {
+  /** Every service runs on these CPUs (`cpuset`), e.g. `2,3`. */
+  readonly cpuset?: string;
+  /** The database service, whose data folder becomes a `tmpfs` when `ramDisk` is set. */
+  readonly databaseService?: string;
+  readonly ramDisk?: boolean;
+  /** Health checks every second while starting (`start_interval`), then once an hour. */
+  readonly quietHealthchecks?: boolean;
+}
+
+/** How long a container may take to become healthy under quiet health checks: longer than `up` waits. */
+const QUIET_START_PERIOD = '10m0s';
+const QUIET_INTERVAL = '1h0m0s';
+
+/**
+ * Applies the noise study's settings to an isolated model. A pure function, like isolateModel;
+ * with no settings the model comes back as it is.
+ */
+export function studyModel(model: ComposeModel, rewrite: StudyRewrite): ComposeModel {
+  const services = Object.fromEntries(
+    Object.entries(model.services).map(([name, service]) => {
+      let next: ComposeService = service;
+      if (rewrite.cpuset !== undefined) next = { ...next, cpuset: rewrite.cpuset };
+      if (rewrite.ramDisk === true && name === rewrite.databaseService) next = inMemoryData(next);
+      if (rewrite.quietHealthchecks === true) next = quietHealthcheck(next);
+      return [name, next];
+    }),
+  );
+  return { ...model, services };
+}
+
+/** The database's data folder as a `tmpfs` instead of whatever held it. */
+function inMemoryData(service: ComposeService): ComposeService {
+  const dataFolder = postgresDataFolder(service);
+  const mounts = service.volumes ?? [];
+  const holdsData = (mount: unknown): boolean =>
+    isRecord(mount) &&
+    typeof mount['target'] === 'string' &&
+    holdsDatabaseData(mount['target'], dataFolder);
+  const kept = mounts.filter((mount) => !holdsData(mount));
+  const replaced = mounts.flatMap((mount) =>
+    holdsData(mount) && isRecord(mount) ? [{ type: 'tmpfs', target: mount['target'] }] : [],
+  );
+  const tmpfs = replaced.length > 0 ? replaced : [{ type: 'tmpfs', target: dataFolder }];
+  return { ...service, volumes: [...kept, ...tmpfs] };
+}
+
+/** A health check that runs every second (or its own interval) while starting, then hourly. */
+function quietHealthcheck(service: ComposeService): ComposeService {
+  const check = service['healthcheck'];
+  if (!isRecord(check) || check['disable'] === true) return service;
+  const interval = typeof check['interval'] === 'string' ? check['interval'] : '1s';
+  return {
+    ...service,
+    healthcheck: {
+      ...check,
+      start_interval: check['start_interval'] ?? interval,
+      start_period: QUIET_START_PERIOD,
+      interval: QUIET_INTERVAL,
+    },
+  };
+}
+
 /** Throws a plain error when the model has no service by this name. */
 function requireService(model: ComposeModel, service: string, what: string, fix: string): void {
   if (Object.hasOwn(model.services, service)) return;

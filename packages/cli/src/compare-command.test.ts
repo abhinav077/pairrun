@@ -1,4 +1,5 @@
 import type { ComparisonAnalysis, TimingResult } from '@pairrun/analysis';
+import { DEFAULT_STUDY } from '@pairrun/runner';
 import { describe, expect, it } from 'vitest';
 
 import { ConfigError, EXIT, exitCodeFor, main, parseCompareArgs, summaryLine } from './index.js';
@@ -72,6 +73,7 @@ describe('parseCompareArgs', () => {
       pr: 'HEAD',
       configFile: 'pairrun.yml',
       keep: false,
+      study: DEFAULT_STUDY,
       pairs: 20,
       json: false,
       outDir: '.pairrun',
@@ -89,6 +91,18 @@ describe('parseCompareArgs', () => {
         '8',
       ]),
     ).toMatchObject({ pr: 'slow-image', configFile: 'pairrun.compose.yml', keep: true, pairs: 8 });
+  });
+
+  it('reads the noise study switches, and refuses unknown ones as a config error', () => {
+    expect(
+      parseCompareArgs(['--base', 'main', '--study', 'pause=off,block=dns,cpuset=on']),
+    ).toMatchObject({ study: { ...DEFAULT_STUDY, pause: false, block: 'dns', cpuset: true } });
+    expect(() => parseCompareArgs(['--base', 'main', '--study', 'turbo=off'])).toThrow(
+      /"turbo=off" isn't a setting/,
+    );
+    expect(() => parseCompareArgs(['--base-url', 'http://a', '--study', 'pause=off'])).toThrow(
+      /either --base/,
+    );
   });
 
   it('asks for --base, and refuses a mix of the two ways', () => {

@@ -24,7 +24,7 @@ import { parseConfig, type PairrunConfig } from '@pairrun/config';
 import type { Browser, BrowserContext } from '@playwright/test';
 
 import { AppSide, AppStageError, pidFileOf, stopLeftoverApp, type Stage } from './app-side.js';
-import { blockThirdParties, browserControlScript } from './browser-controls.js';
+import { browserControlScript } from './browser-controls.js';
 import { launchBrowser } from './browser.js';
 import { Cleanup } from './cleanup.js';
 import { ComposeProject } from './compose.js';
@@ -42,10 +42,20 @@ import { loadFlowSources, loadFlows, type FlowSource } from './load-flows.js';
 import { machineInfo, type MachineInfo } from './machine.js';
 import { scrubLine } from './processes.js';
 import {
+  DEFAULT_STUDY,
+  cpuSplit,
+  hostResolverRules,
+  pinThisProcess,
+  type BlockMode,
+  type CpuSplit,
+  type StudySettings,
+} from './study.js';
+import {
   catchStrayErrors,
   errorMessage,
   RANDOM_SEED,
   RUN_TIMEOUT_MS,
+  keepOutOtherSites,
   runComparison,
   throwIfStopped,
   timeLimit,
@@ -84,6 +94,14 @@ export interface CompareRefsOptions {
   readonly onRun?: (run: RunRecord) => void;
   /** The apps' environment. Default: pairrun's own. */
   readonly env?: NodeJS.ProcessEnv;
+  /** The noise study's switches (study.ts). Default: DEFAULT_STUDY, what every comparison does. */
+  readonly study?: StudySettings;
+}
+
+/** The noise study's switches as this comparison applied them. */
+export interface AppliedStudy extends StudySettings {
+  /** The CPUs Chrome and the apps got, when `cpuset` was on and this machine allowed it. */
+  readonly cpus?: CpuSplit;
 }
 
 export interface CommitInfo {
@@ -103,6 +121,7 @@ export interface CompareRefsSetup {
   readonly machine: MachineInfo;
   /** How long each side's build took, in ms. */
   readonly buildMs: Readonly<Partial<Record<Side, number>>>;
+  readonly study: AppliedStudy;
 }
 
 export type CompareRefsResult =
@@ -158,7 +177,15 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         `the app starts with ${config.app.mode === 'compose' ? 'Docker Compose' : 'plain commands'}`,
     );
     for (const note of config.notes) log(`pairrun: note: ${note}`);
+    // The noise study's switches. A CPU split needs at least two CPUs and Linux's CPU folder.
+    const settings = options.study ?? DEFAULT_STUDY;
+    const split = settings.cpuset ? cpuSplit() : undefined;
+    if (settings.cpuset && split === undefined) {
+      log("pairrun: note: cpuset=on, but this machine's CPUs can't be split; running without it");
+    }
+    const study: AppliedStudy = { ...settings, ...(split === undefined ? {} : { cpus: split }) };
     const setup = {
+      study,
       base: { ref: options.base, sha: baseSha, tip },
       pr: { ref: options.pr, sha: prSha },
       configPath,
@@ -192,6 +219,12 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         env,
         cleanup,
         ...(signal === undefined ? {} : { signal }),
+        study: {
+          pause: settings.pause,
+          ...(split === undefined ? {} : { cpus: split.apps }),
+          ramDisk: settings.ramDisk,
+          quietHealthchecks: settings.healthchecks === 'quiet',
+        },
       });
     }
 
@@ -260,7 +293,14 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const { flows, setupFlows } = loaded;
     checkAborted();
 
-    const { browser, description } = await launchBrowser({ handleSignals: false });
+    // With cpuset, pairrun moves to the browser's CPUs first, so Chrome starts there too.
+    if (split !== undefined && !pinThisProcess(split.browser)) {
+      log("pairrun: note: taskset couldn't move pairrun and Chrome to their own CPUs");
+    }
+    const { browser, description } = await launchBrowser({
+      handleSignals: false,
+      ...(settings.block === 'dns' ? { args: [hostResolverRules(config.network.allow)] } : {}),
+    });
     cleanup.add('close the browser', () => browser.close());
 
     // 4. Log in once per side (B3), then copy each database to its template (A4).
@@ -274,6 +314,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
             setupFlows,
             url: sides[side].url,
             allow: config.network.allow,
+            block: settings.block,
             strays,
             ...(signal === undefined ? {} : { signal }),
           });
@@ -307,6 +348,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         sides: { base: sides.base.target(states.base), pr: sides.pr.target(states.pr) },
         pairs: options.pairs,
         allow: config.network.allow,
+        block: settings.block,
         outDir: options.outDir,
         ...(options.onRun === undefined ? {} : { onRun: options.onRun }),
         ...(signal === undefined ? {} : { signal }),
@@ -354,6 +396,7 @@ interface LogInArgs {
   readonly setupFlows: readonly Flow[];
   readonly url: string;
   readonly allow: readonly string[];
+  readonly block: BlockMode;
   readonly strays: StrayErrors;
   readonly signal?: AbortSignal;
 }
@@ -383,7 +426,7 @@ async function logIn(args: LogInArgs): Promise<StorageState> {
     await context.addInitScript({
       content: browserControlScript({ startTime: Date.now(), seed: RANDOM_SEED }),
     });
-    await blockThirdParties(context, { appOrigin: new URL(url).origin, allow: args.allow });
+    await keepOutOtherSites(context, args.block, new URL(url).origin, args.allow);
     const page = await context.newPage();
     for (const flow of setupFlows) {
       const open = context;

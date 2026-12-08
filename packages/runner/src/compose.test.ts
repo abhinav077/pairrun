@@ -14,6 +14,7 @@ import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -31,8 +32,11 @@ import {
   ComposeError,
   ComposeProject,
   composeVersion,
+  hideStatements,
+  imageCommand,
   isolateModel,
   loadComposeModel,
+  parseImageCommand,
   pauseContainers,
   unpauseContainers,
   type ComposeModel,
@@ -434,6 +438,112 @@ describe('isolateModel', () => {
 // ---------------------------------------------------------------------------
 // ComposeError and ComposeProject without Docker
 
+describe('parseImageCommand', () => {
+  it('reads a JSON list of words, and null as no command', () => {
+    expect(parseImageCommand('["postgres"]\n')).toEqual(['postgres']);
+    expect(parseImageCommand('["postgres","-c","wal_level=logical"]')).toEqual([
+      'postgres',
+      '-c',
+      'wal_level=logical',
+    ]);
+    expect(parseImageCommand('null\n')).toEqual([]);
+  });
+
+  it('is undefined for anything else', () => {
+    expect(parseImageCommand('')).toBeUndefined();
+    expect(parseImageCommand('"postgres"')).toBeUndefined();
+    expect(parseImageCommand('[1, 2]')).toBeUndefined();
+    expect(parseImageCommand('Error response from daemon: No such image')).toBeUndefined();
+  });
+});
+
+describe('hideStatements', () => {
+  const PREFIX = '1765224000.010 [77] 8121 shop';
+
+  it('drops statement lines, in both ways Postgres logs a query, and says how many', () => {
+    const lines = [
+      'web-1  | GET /products 200',
+      `db-1   | ${PREFIX} LOG:  duration: 0.5 ms  statement: INSERT INTO users (email, password_hash) VALUES ('alice@example.com', '$2b$10$abcdefghijklmnopqrstuv')`,
+      `db-1   | ${PREFIX} LOG:  duration: 0.1 ms  parse <unnamed>: SELECT * FROM sessions WHERE sid = 'f3a9c0ffee'`,
+      `db-1   | ${PREFIX} LOG:  duration: 0.1 ms  bind <unnamed>: SELECT * FROM sessions WHERE sid = 'f3a9c0ffee'`,
+      `db-1   | ${PREFIX} LOG:  duration: 0.1 ms  execute by-sid: SELECT * FROM sessions WHERE sid = 'f3a9c0ffee'`,
+      `db-1   | ${PREFIX} LOG:  checkpoint starting: time`,
+      // What log_statement writes, should a project turn it on itself.
+      "db-1   | 2026-12-08 10:00:00.000 UTC [77] LOG:  statement: SELECT 'bob@example.com'",
+    ];
+    const hidden = hideStatements(lines);
+    expect(hidden).toEqual([
+      'web-1  | GET /products 200',
+      'db-1   | [pairrun left out 4 statement lines: SQL can hold user data]',
+      `db-1   | ${PREFIX} LOG:  checkpoint starting: time`,
+      'db-1   | [pairrun left out 1 statement line: SQL can hold user data]',
+    ]);
+    expect(hidden.join('\n')).not.toMatch(/example\.com|c0ffee|\$2b\$/);
+  });
+
+  it('drops the further lines of a query written over several lines', () => {
+    const hidden = hideStatements([
+      `db-1   | ${PREFIX} LOG:  duration: 0.5 ms  statement: SELECT *`,
+      "db-1   | \tFROM users WHERE email = 'alice@example.com'",
+      `db-1   | ${PREFIX} LOG:  duration: 0.5 ms  statement: SELECT 1`,
+      `db-1   | ${PREFIX} LOG:  database system is ready to accept connections`,
+    ]);
+    expect(hidden).toEqual([
+      'db-1   | [pairrun left out 3 statement lines: SQL can hold user data]',
+      `db-1   | ${PREFIX} LOG:  database system is ready to accept connections`,
+    ]);
+  });
+
+  it("drops a statement's further lines even when its first line is cut off or another service's line comes between", () => {
+    const hidden = hideStatements([
+      // The tail began in the middle of a statement.
+      "db-1   | \tVALUES ('alice@example.com')",
+      `db-1   | ${PREFIX} LOG:  duration: 0.5 ms  statement: INSERT INTO users (email)`,
+      'web-1  | GET / 200',
+      "db-1   | \tVALUES ('bob@example.com')",
+    ]);
+    expect(hidden.join('\n')).not.toMatch(/example\.com/);
+    expect(hidden).toContain('web-1  | GET / 200');
+  });
+
+  it("hides the SQL and row values Postgres quotes below an error, and keeps the error's own line", () => {
+    const hidden = hideStatements([
+      `db-1   | ${PREFIX} ERROR:  duplicate key value violates unique constraint "users_email_key"`,
+      `db-1   | ${PREFIX} DETAIL:  Key (email)=(alice@example.com) already exists.`,
+      `db-1   | ${PREFIX} CONTEXT:  SQL statement "UPDATE users SET name = 'Alice Smith'"`,
+      `db-1   | ${PREFIX} STATEMENT:  INSERT INTO users (email)`,
+      "db-1   | \tVALUES ('alice@example.com')",
+      `db-1   | ${PREFIX} FATAL:  data directory "/var/lib/postgresql/data" has invalid permissions`,
+      `db-1   | ${PREFIX} DETAIL:  Permissions should be u=rwx (0700) or u=rwx,g=rx (0750).`,
+    ]);
+    expect(hidden).toEqual([
+      `db-1   | ${PREFIX} ERROR:  duplicate key value violates unique constraint "users_email_key"`,
+      `db-1   | ${PREFIX} DETAIL:  [hidden by pairrun: SQL can hold user data]`,
+      `db-1   | ${PREFIX} CONTEXT:  [hidden by pairrun: SQL can hold user data]`,
+      `db-1   | ${PREFIX} STATEMENT:  [hidden by pairrun: SQL can hold user data]`,
+      'db-1   | [pairrun left out 1 statement line: SQL can hold user data]',
+      `db-1   | ${PREFIX} FATAL:  data directory "/var/lib/postgresql/data" has invalid permissions`,
+      `db-1   | ${PREFIX} DETAIL:  Permissions should be u=rwx (0700) or u=rwx,g=rx (0750).`,
+    ]);
+  });
+
+  it("counts each container's statement lines by themselves, and leaves other lines untouched", () => {
+    const lines = [
+      `db-1     | ${PREFIX} LOG:  duration: 0.5 ms  statement: SELECT 1`,
+      `cache-1  | ${PREFIX} LOG:  duration: 0.5 ms  statement: SELECT 2`,
+      'web-1    | LOG: duration of the request: 12 ms',
+      'no container in front of this line',
+    ];
+    expect(hideStatements(lines)).toEqual([
+      'db-1     | [pairrun left out 1 statement line: SQL can hold user data]',
+      'cache-1  | [pairrun left out 1 statement line: SQL can hold user data]',
+      'web-1    | LOG: duration of the request: 12 ms',
+      'no container in front of this line',
+    ]);
+    expect(hideStatements([])).toEqual([]);
+  });
+});
+
 describe('ComposeError', () => {
   it('scrubs its message and every line of its tail', () => {
     const error = new ComposeError(
@@ -501,7 +611,8 @@ describe('ComposeProject', () => {
  * A stand-in for docker. It notes its arguments (the last call's in args, one line per call in
  * calls) and a few settings in $FAKE_DOCKER_DIR, then acts
  * as $FAKE_DOCKER says: fail (prints a secret, then an error), no-compose (as docker without the
- * Compose plugin), hang (never ends), or else succeed (prints a version number).
+ * Compose plugin), hang (never ends), print (prints $FAKE_DOCKER_OUTPUT), or else succeed (prints
+ * a version number).
  */
 const FAKE_DOCKER = `#!/bin/sh
 printf '%s\\n' "$@" > "$FAKE_DOCKER_DIR/args"
@@ -521,6 +632,10 @@ case "$FAKE_DOCKER" in
     ;;
   hang)
     exec sleep 30
+    ;;
+  print)
+    printf '%s\\n' "$FAKE_DOCKER_OUTPUT"
+    exit 0
     ;;
 esac
 echo '2.40.3'
@@ -547,12 +662,13 @@ describe.skipIf(process.platform === 'win32')('talking to docker (a stand-in doc
   });
 
   /** An environment in which `docker` is the stand-in, acting as `mode` says. */
-  function fakeEnv(mode: string): NodeJS.ProcessEnv {
+  function fakeEnv(mode: string, output = ''): NodeJS.ProcessEnv {
     return {
       ...process.env,
       PATH: `${folder}:/usr/bin:/bin`,
       FAKE_DOCKER: mode,
       FAKE_DOCKER_DIR: folder,
+      FAKE_DOCKER_OUTPUT: output,
     };
   }
 
@@ -599,6 +715,57 @@ describe.skipIf(process.platform === 'win32')('talking to docker (a stand-in doc
     expect(readFileSync(join(folder, 'env'), 'utf8')).toBe(
       'COMPOSE_ANSI=never COMPOSE_PROGRESS=plain DOCKER_CLI_HINTS=false\n',
     );
+  });
+
+  it("keeps the SQL Postgres logged out of the services' last log lines", async () => {
+    const project = new ComposeProject('pairrun-test-fake', 'fake.json', {
+      cwd: folder,
+      env: fakeEnv(
+        'print',
+        [
+          'web-1  | listening, password=hunter2',
+          "db-1   | 1765224000.010 [77] 0 shop LOG:  duration: 0.5 ms  statement: INSERT INTO users (email) VALUES ('alice@example.com')",
+          'db-1   | 1765224000.020 [77] 0 shop FATAL:  the database system is shutting down',
+        ].join('\n'),
+      ),
+      scrub: (line) => line.replaceAll('hunter2', '***'),
+    });
+    const lines = await project.logs();
+    expect(lines).toEqual([
+      'web-1  | listening, password=***',
+      'db-1   | [pairrun left out 1 statement line: SQL can hold user data]',
+      'db-1   | 1765224000.020 [77] 0 shop FATAL:  the database system is shutting down',
+    ]);
+    expect(lastArgs().slice(5)).toEqual(['logs', '--no-color', '--tail', '50']);
+  });
+
+  it("downloads only the services' images asked for", async () => {
+    await fakeProject('ok').pull(['db']);
+    expect(lastArgs().slice(5)).toEqual(['pull', 'db']);
+    rmSync(join(folder, 'calls'), { force: true });
+    await fakeProject('ok').pull([]);
+    expect(existsSync(join(folder, 'calls'))).toBe(false);
+    const error = await composeError(fakeProject('fail').pull(['db']));
+    expect(error.message).toMatch(
+      /^Docker Compose couldn't download the images of the Compose project pairrun-test-fake: /,
+    );
+  });
+
+  it("reads an image's start command, and gives undefined when docker can't say", async () => {
+    expect(await imageCommand('postgres:17', fakeEnv('print', '["postgres"]'))).toEqual([
+      'postgres',
+    ]);
+    expect(lastArgs()).toEqual([
+      'image',
+      'inspect',
+      '--format',
+      '{{json .Config.Cmd}}',
+      'postgres:17',
+    ]);
+    // An image without a CMD prints null.
+    expect(await imageCommand('scratchy', fakeEnv('print', 'null'))).toEqual([]);
+    // The image isn't on this machine: docker fails.
+    expect(await imageCommand('missing', fakeEnv('fail'))).toBeUndefined();
   });
 
   it("passes exec's environment variables as -e options", async () => {

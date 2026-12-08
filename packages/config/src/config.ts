@@ -78,6 +78,12 @@ interface AppCommon {
     readonly service: string;
     /** From `url_env`: the variable that holds the database's address. Default 'DATABASE_URL'. */
     readonly urlEnv: string;
+    /**
+     * Whether pairrun counts the database's queries (spec D3). For that it adds a few logging
+     * flags to the database service's command. Set to false to leave the database command alone
+     * and switch the query probe off. Default true.
+     */
+    readonly queries: boolean;
   };
   /** Names of environment variables the app needs (I5). Default none. */
   readonly secrets: readonly string[];
@@ -204,7 +210,7 @@ const APP_KEYS = [
   'secrets',
   'database',
 ] as const;
-const DATABASE_KEYS = ['service', 'url_env'] as const;
+const DATABASE_KEYS = ['service', 'url_env', 'queries'] as const;
 const FLOW_KEYS = ['file', 'url', 'memory'] as const;
 const AUTH_KEYS = ['setup'] as const;
 const NETWORK_KEYS = ['allow'] as const;
@@ -620,7 +626,8 @@ function readDatabase(r: Reader, entry: Entry | undefined): AppCommon['database'
   );
   const service = r.text(serviceEntry, 'the name of a service in the Compose file, like db');
   const urlEnv = readEnvName(r, database.get('url_env')) ?? DEFAULT_URL_ENV;
-  return service === undefined ? undefined : { service, urlEnv };
+  const queries = r.flag(database.get('queries')) ?? true;
+  return service === undefined ? undefined : { service, urlEnv, queries };
 }
 
 function readEnvNames(r: Reader, entry: Entry | undefined): string[] | undefined {

@@ -14,6 +14,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
   compareRefs,
+  comparisonProbe,
+  probeNotes,
   processStart,
   takeLock,
   UsageError,
@@ -349,5 +351,63 @@ describe('takeLock', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('probeNotes', () => {
+  it('says nothing when both sides count queries, or the app has no database', () => {
+    expect(probeNotes({ base: { on: true }, pr: { on: true } })).toEqual([]);
+    expect(probeNotes({ base: undefined, pr: undefined })).toEqual([]);
+  });
+
+  it('gives one run-log line for each side that is off, with its reason', () => {
+    expect(probeNotes({ base: { on: true }, pr: { on: false, reason: 'pr is off' } })).toEqual([
+      'pairrun: note: database queries are not counted on pr: pr is off',
+    ]);
+    expect(
+      probeNotes({
+        base: { on: false, reason: 'base is off' },
+        pr: { on: false, reason: 'pr is off' },
+      }),
+    ).toEqual([
+      'pairrun: note: database queries are not counted on base: base is off',
+      'pairrun: note: database queries are not counted on pr: pr is off',
+    ]);
+  });
+
+  it('still gives a line when a side is off without a reason', () => {
+    expect(probeNotes({ base: { on: false }, pr: { on: true } })).toEqual([
+      "pairrun: note: database queries are not counted on base: the database's log isn't being read",
+    ]);
+  });
+
+  it('after the runs, only reports a side that went off since the start', () => {
+    const atStart = { base: { on: false, reason: 'base is off' }, pr: { on: true } };
+    expect(probeNotes(atStart, atStart)).toEqual([]);
+    const atEnd = { ...atStart, pr: { on: false, reason: 'docker logs kept ending' } };
+    expect(probeNotes(atEnd, atStart)).toEqual([
+      'pairrun: note: database queries are not counted on pr: docker logs kept ending',
+    ]);
+  });
+});
+
+describe('comparisonProbe', () => {
+  it('is on only when both sides count queries, and gives the first reason otherwise', () => {
+    expect(comparisonProbe({ on: true }, { on: true })).toEqual({ on: true });
+    expect(comparisonProbe({ on: false, reason: 'base is off' }, { on: true })).toEqual({
+      on: false,
+      reason: 'base is off',
+    });
+    expect(comparisonProbe({ on: true }, { on: false, reason: 'pr is off' })).toEqual({
+      on: false,
+      reason: 'pr is off',
+    });
+    expect(
+      comparisonProbe({ on: false, reason: 'base is off' }, { on: false, reason: 'pr is off' }),
+    ).toEqual({ on: false, reason: 'base is off' });
+  });
+
+  it('is undefined when the app has no database', () => {
+    expect(comparisonProbe(undefined, undefined)).toBeUndefined();
   });
 });

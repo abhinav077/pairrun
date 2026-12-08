@@ -33,7 +33,9 @@ export type FindingType =
   | 'uncompressed'
   | 'lost-caching'
   | 'new-domain'
-  | 'new-error';
+  | 'new-error'
+  | 'query-n-plus-one'
+  | 'more-queries';
 
 /** `regression` blocks; `warning` doesn't; `info` is only worth knowing (a removed request). */
 export type FindingVerdict = 'regression' | 'warning' | 'info';
@@ -44,7 +46,10 @@ export interface Finding {
   /** The step's title; `''` when the flow has no steps, or it happened outside them. */
   readonly step: string;
   readonly verdict: FindingVerdict;
-  /** What it's about: a request (`GET /api/cart`), a host, or an error message. */
+  /**
+   * What it's about: a request (`GET /api/cart`), a host, an error message, or a query's
+   * shape (`SELECT * FROM ratings WHERE product_id = ?`).
+   */
   readonly subject: string;
   /** What each side did, in a few words: `1×`, `6×`, `120 KB`, `in 3 of 3 runs`. */
   readonly base: string;
@@ -53,6 +58,12 @@ export interface Finding {
   readonly errorKind?: ErrorKind;
   /** For `lost-caching`: the header that went missing. */
   readonly header?: 'Cache-Control' | 'ETag';
+  /** For the database findings (D3; query-findings.ts): the request the queries ran during. */
+  readonly route?: string;
+  /** For the database findings: how many more queries the PR's typical run made than base's. */
+  readonly extraQueries?: number;
+  /** For the database findings: how much longer they took, in ms (D3's "took"). */
+  readonly extraMs?: number;
 }
 
 /** N+1 API calls (D2.3): this many requests or more, where base made at most N_PLUS_ONE_BASE. */
@@ -335,7 +346,7 @@ function range(values: readonly number[]): [number, number] {
 }
 
 /** `2×`, or `2–3×` when the runs differ. */
-function times(min: number, max: number): string {
+export function times(min: number, max: number): string {
   return min === max ? `${String(min)}×` : `${String(min)}–${String(max)}×`;
 }
 

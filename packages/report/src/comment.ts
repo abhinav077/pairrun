@@ -3,14 +3,17 @@
  * later the Action posts the same text on the PR.
  */
 
-import type {
-  AppFailure,
-  ComparisonAnalysis,
-  CountResult,
-  Finding,
-  FlowIssue,
-  MetricResult,
-  TimingResult,
+import {
+  QUERY_COUNT_MIN,
+  QUERY_COUNT_SHARE,
+  type AppFailure,
+  type ComparisonAnalysis,
+  type CountResult,
+  type CrossProbeLink,
+  type Finding,
+  type FlowIssue,
+  type MetricResult,
+  type TimingResult,
 } from '@pairrun/analysis';
 import { logShiftToPercent } from '@pairrun/stats';
 
@@ -19,6 +22,8 @@ export const COMMENT_MARKER = '<!-- pairrun -->';
 export const MAX_VISIBLE_ROWS = 10;
 /** A flow's error is cut to this many characters in the table. */
 const MAX_ERROR_CHARS = 160;
+/** Of a long query's text, this many characters are kept from its end (see shortenMiddle). */
+const QUERY_TAIL_CHARS = 40;
 
 export interface CommentContext {
   readonly pairs: number;
@@ -65,7 +70,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   for (const result of analysis.results) {
     const row = visibleRow(result);
     if (row) visible.push(row);
-    else passed.push(passedRow(result));
+    else passed.push(passedRow(result, analysis.findings));
   }
   for (const finding of analysis.findings) visible.push(findingRow(finding));
   for (const issue of analysis.flowIssues) {
@@ -76,8 +81,11 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
 
   const lines: string[] = [COMMENT_MARKER, `## ${headline(analysis)}`, ''];
   if (analysis.mode === 'quick' && analysis.appFailure === undefined) {
+    const counted = hasQueries(analysis)
+      ? 'Requests, errors and database queries'
+      : 'Requests and errors';
     lines.push(
-      '**Quick mode: counts only, timing not measured.** Requests and errors were counted; page speed needs a full run.',
+      `**Quick mode: counts only, timing not measured.** ${counted} were counted; page speed needs a full run.`,
       '',
     );
   }
@@ -96,6 +104,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     lines.push('');
   }
   const remarks = [
+    ...analysis.links.map(linkLine),
     ...(nothingMeasured(analysis)
       ? ['❔ No flow could be compared on both sides, so nothing was measured.']
       : []),
@@ -127,6 +136,25 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     '</details>',
   );
   return `${lines.join('\n')}\n`;
+}
+
+/** Some flow's database queries were counted on both sides (D3). */
+function hasQueries(analysis: ComparisonAnalysis): boolean {
+  return analysis.results.some((r) => r.kind === 'count' && r.metric === 'Queries');
+}
+
+/**
+ * The cross-probe sentence (F5):
+ * "🔗 **browse · open shop:** LCP +310 ms; this step's database queries took 270 ms longer (41 more queries)."
+ *
+ * It says what is measured: how much longer the step's queries took in all.
+ * That can include queries base already ran that got slower, so it doesn't
+ * claim the extra queries alone took that long.
+ */
+function linkLine(link: CrossProbeLink): string {
+  const where = link.step === '' ? link.flow : `${link.flow} · ${link.step}`;
+  const queries = `${link.extraQueries.toLocaleString('en-US')} more ${link.extraQueries === 1 ? 'query' : 'queries'}`;
+  return `🔗 **${escape(where)}:** ${link.metric} ${signed(link.shiftMs)} ms; this step's database queries took ${Math.round(link.extraMs).toLocaleString('en-US')} ms longer (${queries}).`;
 }
 
 /** No result at all, and the run is inconclusive: every flow was skipped, broken or left out. */
@@ -184,7 +212,7 @@ function stageWords(stage: AppFailure['stage']): string {
 function appFailureLines(failure: AppFailure, context: CommentContext): string[] {
   const base =
     context.compared.kind === 'commits'
-      ? `Base (\`${escape(context.compared.base.ref)}\`) did fine`
+      ? `Base (\`${escapeCode(context.compared.base.ref)}\`) did fine`
       : 'Base did fine';
   return [
     `**The PR's app ${stageWords(failure.stage)}**, so nothing was measured. ${base}, so it's the PR.`,
@@ -204,11 +232,11 @@ function visibleRow(result: MetricResult): Row | undefined {
       order: 1,
       cells: [
         escape(result.flow),
-        'Requests',
+        result.metric,
         String(result.base ?? '—'),
         String(result.pr ?? '—'),
         `${signed((result.pr ?? 0) - (result.base ?? 0))} (every run)`,
-        'Requests changed',
+        `${result.metric} changed`,
       ],
     };
   }
@@ -246,6 +274,8 @@ const FINDING_WORDS: Readonly<Record<Finding['type'], readonly [string, string]>
   'lost-caching': ['Caching', 'Lost caching header'],
   'new-domain': ['Third parties', 'New third-party domain'],
   'new-error': ['Errors', 'New error'],
+  'query-n-plus-one': ['Database', 'N+1 queries'],
+  'more-queries': ['Database', 'More queries'],
 };
 
 const ERROR_WORDS = {
@@ -256,7 +286,7 @@ const ERROR_WORDS = {
   'failed-request': 'New failed request',
 } as const;
 
-/** A network or error finding (D2): ⛔ if it blocks, ⚠️ if it warns, ℹ️ if it's only worth knowing. */
+/** A network, error (D2) or database (D3) finding: ⛔ if it blocks, ⚠️ if it warns, ℹ️ if it's only worth knowing. */
 function findingRow(finding: Finding): Row {
   const [metric, label] = FINDING_WORDS[finding.type];
   const meta = {
@@ -264,8 +294,16 @@ function findingRow(finding: Finding): Row {
     warning: { icon: '⚠️', order: 1 },
     info: { icon: 'ℹ️', order: 3 },
   }[finding.verdict];
+  // A database finding also says which request its queries ran during, when that's known (F1).
+  const during = finding.route === undefined ? '' : ` · during \`${escapeCode(finding.route)}\``;
   const subject =
-    finding.type === 'transfer-size' ? '—' : `\`${escape(shorten(finding.subject))}\``;
+    finding.type === 'transfer-size'
+      ? '—'
+      : finding.type === 'more-queries'
+        ? `+${plural(finding.extraQueries ?? 0, 'query', 'queries')}${during}`
+        : finding.type === 'query-n-plus-one'
+          ? `\`${escapeCode(shortenMiddle(finding.subject)) || '(empty statement)'}\`${during}`
+          : `\`${escapeCode(shorten(finding.subject))}\`${during}`;
   return {
     icon: meta.icon,
     order: meta.order,
@@ -285,11 +323,12 @@ function findingRow(finding: Finding): Row {
  * error (spec B). Flows that aren't compared get a line under the table instead.
  */
 function flowIssueRow(issue: FlowIssue): Row | undefined {
-  const error = issue.failure === undefined ? '—' : `\`${escape(shorten(issue.failure.message))}\``;
+  const error =
+    issue.failure === undefined ? '—' : `\`${escapeCode(shorten(issue.failure.message))}\``;
   const screenshot =
     issue.failure?.screenshot === undefined
       ? ''
-      : `<br>screenshot: \`${escape(issue.failure.screenshot)}\``;
+      : `<br>screenshot: \`${escapeCode(issue.failure.screenshot)}\``;
   if (issue.kind === 'failed-in-pr') {
     const how =
       issue.runs.pr === 0
@@ -330,7 +369,7 @@ function flowIssueRow(issue: FlowIssue): Row | undefined {
 /** The line for a flow that isn't compared: new UI, or broken on both sides. */
 function notComparedLine(issue: FlowIssue): string | undefined {
   const error =
-    issue.failure === undefined ? '' : ` Error: \`${escape(shorten(issue.failure.message))}\``;
+    issue.failure === undefined ? '' : ` Error: \`${escapeCode(shorten(issue.failure.message))}\``;
   if (issue.kind === 'new-ui') {
     return `⏭️ New UI: "${escape(issue.flow)}" doesn't run on base, so it wasn't compared.${error}`;
   }
@@ -340,8 +379,8 @@ function notComparedLine(issue: FlowIssue): string | undefined {
   return undefined;
 }
 
-function passedRow(result: MetricResult): Row {
-  if (result.kind === 'count') return countPassedRow(result);
+function passedRow(result: MetricResult, findings: readonly Finding[]): Row {
+  if (result.kind === 'count') return countPassedRow(result, findings);
   return {
     icon: result.verdict === 'improvement' ? '🟢' : '✅',
     order: 0,
@@ -349,19 +388,44 @@ function passedRow(result: MetricResult): Row {
   };
 }
 
-function countPassedRow(result: CountResult): Row {
+/**
+ * The folded row for a flow's requests or database queries in all.
+ *
+ * The two differ in what a changed count means. A changed number of requests
+ * always has a row in the table above (a finding, or the count's own warning).
+ * A changed number of queries may have none: a database finding needs 5 more
+ * queries or 20% more in one step, so 12 → 14 is simply below the limit, and
+ * the row must not point at a table row that isn't there.
+ */
+function countPassedRow(result: CountResult, findings: readonly Finding[]): Row {
+  const n = (value: number): string => value.toLocaleString('en-US');
   const span = ([min, max]: readonly [number, number]): string =>
-    min === max ? String(min) : `${String(min)}–${String(max)}`;
+    min === max ? n(min) : `${n(min)}–${n(max)}`;
+  const queries = result.metric === 'Queries';
+  const explained =
+    !queries ||
+    findings.some(
+      (f) => f.flow === result.flow && (f.type === 'query-n-plus-one' || f.type === 'more-queries'),
+    );
   const change =
     result.base === undefined || result.pr === undefined
       ? `${span(result.baseRange)} → ${span(result.prRange)}, varies between runs`
       : result.base === result.pr
-        ? `${String(result.pr)}, unchanged (every run)`
-        : `${String(result.base)} → ${String(result.pr)} (see the table above)`;
+        ? `${n(result.pr)}, unchanged (every run)`
+        : `${n(result.base)} → ${n(result.pr)}${
+            explained
+              ? ' (see the table above)'
+              : result.pr > result.base
+                ? ', below the limit'
+                : ', fewer (every run)'
+          }`;
+  const couldCatch = queries
+    ? `+${String(QUERY_COUNT_MIN)} queries or +${String(Math.round(QUERY_COUNT_SHARE * 100))}% in a step, in every run`
+    : 'any change in every run';
   return {
     icon: '✅',
     order: 0,
-    cells: [escape(result.flow), 'Requests in all', change, 'any change in every run'],
+    cells: [escape(result.flow), `${result.metric} in all`, change, couldCatch],
   };
 }
 
@@ -386,7 +450,7 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
   }
   if (compared.kind === 'urls') {
     lines.push(
-      `Two URLs: base \`${escape(compared.baseUrl)}\`, PR \`${escape(compared.prUrl)}\`. They may not run on the same machine, so expect more noise than a full run.`,
+      `Two URLs: base \`${escapeCode(compared.baseUrl)}\`, PR \`${escapeCode(compared.prUrl)}\`. They may not run on the same machine, so expect more noise than a full run.`,
     );
   } else {
     const start = compared.startMode === 'compose' ? 'Docker Compose' : 'plain commands';
@@ -395,12 +459,12 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
         ? ''
         : ` Before each run the database was reset from its seeded copy (median ${String(Math.round(compared.medianResetMs))} ms).`;
     lines.push(
-      `Base: \`${escape(compared.base.ref)}\` at merge base \`${escape(compared.base.sha.slice(0, 7))}\`; PR: \`${escape(compared.pr.ref)}\` at \`${escape(compared.pr.sha.slice(0, 7))}\`. Started with ${start}; the side not being measured was paused.${reset}`,
+      `Base: \`${escapeCode(compared.base.ref)}\` at merge base \`${escapeCode(compared.base.sha.slice(0, 7))}\`; PR: \`${escapeCode(compared.pr.ref)}\` at \`${escapeCode(compared.pr.sha.slice(0, 7))}\`. Started with ${start}; the side not being measured was paused.${reset}`,
     );
   }
   const blocked = context.blockedHosts ?? [];
   if (blocked.length > 0 && analysis.appFailure === undefined) {
-    const shown = blocked.slice(0, 5).map((host) => `\`${escape(host)}\``);
+    const shown = blocked.slice(0, 5).map((host) => `\`${escapeCode(host)}\``);
     const more = blocked.length > 5 ? `, and ${String(blocked.length - 5)} more` : '';
     lines.push(
       `Third parties blocked on both sides: ${plural(blocked.length, 'domain')} (${shown.join(', ')}${more}).`,
@@ -416,8 +480,13 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
       'Requests and errors are exact counts per flow step (each step waits until the network is quiet). A finding is reported only if it shows in every PR run and in no base run; a new error, in at least half of the PR runs and no base run.',
     );
   }
+  if (hasQueries(analysis)) {
+    lines.push(
+      "Database queries are counted per flow step from Postgres's statement log; a query's shape is its text with the values stripped. The time after a count (`24× · 14 ms`) is how long those queries kept the page waiting: each query's own time plus the wait until the next one, up to 10 ms.",
+    );
+  }
   lines.push(
-    `Took ${formatDuration(context.durationMs)}${context.rawPath === undefined ? '' : ` · raw samples: \`${escape(context.rawPath)}\``}`,
+    `Took ${formatDuration(context.durationMs)}${context.rawPath === undefined ? '' : ` · raw samples: \`${escapeCode(context.rawPath)}\``}`,
   );
   return lines;
 }
@@ -466,12 +535,23 @@ function signed(value: number, digits = 0): string {
   return `${rounded > 0 ? '+' : '−'}${text}`;
 }
 
-function plural(n: number, word: string): string {
-  return `${String(n)} ${word}${n === 1 ? '' : 's'}`;
+function plural(n: number, word: string, many = `${word}s`): string {
+  return `${String(n)} ${n === 1 ? word : many}`;
 }
 
 function shorten(text: string): string {
   return text.length > MAX_ERROR_CHARS ? `${text.slice(0, MAX_ERROR_CHARS - 1)}…` : text;
+}
+
+/**
+ * A long query cut in the middle, not at the end. A query's shape that was cut
+ * for length ends in a `#hash` that tells it from other long queries, and for
+ * most long queries the end is the FROM and WHERE part, which says what the
+ * query is. Cutting the end off would show two such queries as the same text.
+ */
+function shortenMiddle(text: string): string {
+  if (text.length <= MAX_ERROR_CHARS) return text;
+  return `${text.slice(0, MAX_ERROR_CHARS - QUERY_TAIL_CHARS - 3)} … ${text.slice(-QUERY_TAIL_CHARS)}`;
 }
 
 function formatDuration(ms: number): string {
@@ -480,7 +560,23 @@ function formatDuration(ms: number): string {
   return `${String(Math.floor(seconds / 60))} min ${String(seconds % 60)} s`;
 }
 
-/** Keep table cells and HTML intact: escape Markdown table pipes and HTML. */
+/**
+ * For text inside a code span (backticks): only what can break the span or the
+ * table row is replaced. `<`, `>` and `&` stay as they are: a code span can't
+ * hold HTML, and GitHub shows `&lt;` inside one as typed, which would garble a
+ * query like `total >= ?`.
+ */
+function escapeCode(text: string): string {
+  return text
+    .replaceAll('|', '\\|')
+    .replaceAll('`', "'")
+    .replace(/[\r\n]+/g, ' ');
+}
+
+/**
+ * Keep table cells and HTML intact: escape Markdown table pipes and HTML. For
+ * text outside backticks; inside them, use escapeCode.
+ */
 export function escape(text: string): string {
   return (
     text

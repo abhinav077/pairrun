@@ -703,6 +703,99 @@ describe('DatabaseSnapshots snapshot and reset', () => {
   });
 });
 
+describe('DatabaseSnapshots.logMarker and show', () => {
+  it('sends a marker as a simple query, with no values', async () => {
+    const { server, snapshots } = await connectFake();
+    const before = server.statements.length;
+    await snapshots.logMarker("SELECT 'pairrun:mark:abc:0'");
+    expect(server.since(before)).toEqual(["SELECT 'pairrun:mark:abc:0'"]);
+    expect(server.values.at(-1)).toBeUndefined();
+  });
+
+  it('puts each marker on the connection before it returns, so un-awaited markers keep their order', async () => {
+    const { server, snapshots } = await connectFake();
+    const before = server.statements.length;
+    const first = snapshots.logMarker("SELECT 'pairrun:mark:abc:0'");
+    const second = snapshots.logMarker("SELECT 'pairrun:mark:abc:1'");
+    // Nothing has been awaited yet: both are already with the client, in order.
+    expect(server.since(before)).toEqual([
+      "SELECT 'pairrun:mark:abc:0'",
+      "SELECT 'pairrun:mark:abc:1'",
+    ]);
+    await Promise.all([first, second]);
+  });
+
+  it('rejects when the marker query fails, and after close()', async () => {
+    const { snapshots } = await connectFake({
+      onQuery: (text) => {
+        if (text.startsWith('SELECT')) throw pgError('42601', 'syntax error');
+      },
+    });
+    await expect(snapshots.logMarker('SELECT oops')).rejects.toThrow('syntax error');
+    await snapshots.close();
+    await expect(snapshots.logMarker("SELECT 'x'")).rejects.toThrow(
+      'the connection to Postgres is closed',
+    );
+  });
+
+  it('reads a setting with SHOW', async () => {
+    const { server, snapshots } = await connectFake({
+      rows: (text) =>
+        text === 'SHOW log_min_duration_statement'
+          ? [{ log_min_duration_statement: '0' }]
+          : undefined,
+    });
+    expect(await snapshots.show('log_min_duration_statement')).toBe('0');
+    expect(server.statements.at(-1)).toBe('SHOW log_min_duration_statement');
+    expect(await snapshots.show('compute_query_id')).toBeUndefined();
+  });
+
+  it('opens one new connection when a marker and a reset both find the connection broken', async () => {
+    // The server is gone for a while: the connection breaks, and new ones are refused.
+    let down = false;
+    const server = new FakeServer({
+      onConnect: () => {
+        if (down) throw pgError('ECONNREFUSED', 'connect ECONNREFUSED 127.0.0.1:55432');
+      },
+    });
+    const snapshots = await DatabaseSnapshots.connect(ACCESS, {
+      createClient: server.createClient,
+      timeoutMs: 30_000,
+    });
+    await snapshots.snapshot();
+    down = true;
+    server.clients[0]?.emitError(new Error('Connection terminated unexpectedly'));
+
+    // A marker is sent and not awaited, as QueryLog does; it starts to reconnect.
+    const marker = snapshots.logMarker("SELECT 'pairrun:mark:abc:0'");
+    await vi.waitFor(() => {
+      expect(server.clients.length).toBeGreaterThanOrEqual(2);
+    });
+    // The next run's reset starts while the marker is still reconnecting.
+    const reset = snapshots.reset();
+    await new Promise((done) => setTimeout(done, 50));
+    down = false;
+    await marker;
+    await reset;
+
+    // Both ran on the same new connection, which is the one close() ends: none is left open.
+    const used = server.clients.filter((client) => client.statements.length > 0);
+    expect(used).toHaveLength(2);
+    expect(used[1]?.statements).toEqual(["SELECT 'pairrun:mark:abc:0'", ...RESET]);
+    await snapshots.close();
+    expect(server.clients.filter((client) => !client.ended)).toEqual([]);
+  });
+
+  it("refuses a setting name that isn't lowercase letters and underscores, before any SQL", async () => {
+    const { server, snapshots } = await connectFake();
+    const before = server.statements.length;
+    await expect(snapshots.show('all; DROP DATABASE shop')).rejects.toThrow(
+      /isn't a Postgres setting's name/,
+    );
+    expect(server.since(before)).toEqual([]);
+  });
+});
+
 describe('DatabaseSnapshots.close', () => {
   it('drops the template and ends the connection', async () => {
     const { server, snapshots } = await connectFake();

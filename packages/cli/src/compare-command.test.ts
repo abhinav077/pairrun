@@ -1,7 +1,9 @@
 import type { ComparisonAnalysis, Finding, TimingResult } from '@pairrun/analysis';
+import { formatComment } from '@pairrun/report';
 import { DEFAULT_STUDY } from '@pairrun/runner';
 import { describe, expect, it } from 'vitest';
 
+import { analysisJson, withProbeNote } from './compare-command.js';
 import { ConfigError, EXIT, exitCodeFor, main, parseCompareArgs, summaryLine } from './index.js';
 
 const required = ['--base-url', 'http://localhost:3001', '--pr-url', 'http://localhost:3002'];
@@ -190,6 +192,7 @@ describe('outcome and summary', () => {
     mode: 'full',
     results: [],
     findings: [],
+    links: [],
     flowIssues: [],
     outcome: 'pass',
     skipped: [],
@@ -255,6 +258,95 @@ describe('outcome and summary', () => {
         warning,
       ].join('\n'),
     );
+  });
+
+  it('names the database findings', () => {
+    const findings: Finding[] = [
+      {
+        type: 'query-n-plus-one',
+        flow: 'browse',
+        step: 'open shop',
+        verdict: 'regression',
+        subject: 'SELECT * FROM ratings WHERE product_id = ?',
+        base: '1×',
+        pr: '24× · 14 ms',
+        route: 'GET /products',
+        extraQueries: 23,
+        extraMs: 13.6,
+      },
+      {
+        type: 'more-queries',
+        flow: 'browse',
+        step: 'open cart',
+        verdict: 'warning',
+        subject: 'Database queries',
+        base: '5×',
+        pr: '7×',
+        extraQueries: 2,
+        extraMs: 0,
+      },
+    ];
+    expect(summaryLine(analysisWith({ outcome: 'regression', findings }))).toBe(
+      [
+        '⛔ N+1 queries in "browse · open shop": SELECT * FROM ratings WHERE product_id = ? (1× → 24× · 14 ms)',
+        '⚠️ More queries in "browse · open cart" (5× → 7×)',
+      ].join('\n'),
+    );
+  });
+
+  it('keeps the end of a long query, which tells it from another long one', () => {
+    const columns = Array.from({ length: 30 }, (_, i) => `"orders"."column_${String(i)}"`).join(
+      ', ',
+    );
+    const line = (where: string): string =>
+      summaryLine(
+        analysisWith({
+          outcome: 'regression',
+          findings: [
+            {
+              type: 'query-n-plus-one',
+              flow: 'browse',
+              step: '',
+              verdict: 'regression',
+              subject: `select ${columns} from "orders" where "orders"."${where}" = ?`,
+              base: '0×',
+              pr: '24×',
+            },
+          ],
+        }),
+      );
+    expect(line('user_id')).toMatch(/ … .*where "orders"\."user_id" = \? \(0× → 24×\)$/);
+    expect(line('user_id')).not.toBe(line('product_id'));
+  });
+
+  it("says in the comment and the JSON when the database's queries weren't counted (D3)", () => {
+    const analysis = analysisWith({ results: [{ ...lcp, verdict: 'pass' }], notes: ['a note'] });
+    const comment = (a: ComparisonAnalysis): string =>
+      formatComment(a, {
+        pairs: 20,
+        browser: 'chrome 158',
+        durationMs: 65_000,
+        compared: { kind: 'urls', baseUrl: 'http://a.test', prUrl: 'http://b.test' },
+      });
+    // Off, with the reason the runner gave.
+    const reason = "the db service's command isn't one pairrun can add flags to";
+    const off = withProbeNote(analysis, { on: false, reason });
+    const note = `Database queries weren't counted: ${reason}`;
+    expect(off.notes).toEqual(['a note', note]);
+    expect(comment(off)).toContain(`ℹ️ ${note}\n`);
+    expect(analysisJson(off)['notes']).toEqual(['a note', note]);
+    // Off, with no reason known: still said.
+    const bare = withProbeNote(analysis, { on: false });
+    expect(bare.notes).toEqual(['a note', "Database queries weren't counted."]);
+    expect(comment(bare)).toContain("ℹ️ Database queries weren't counted.\n");
+    expect(JSON.stringify(analysisJson(bare))).toContain("Database queries weren't counted.");
+    // On, or an app without a database: nothing to say.
+    for (const probe of [{ on: true }, undefined]) {
+      const same = withProbeNote(analysis, probe);
+      expect(same.notes).toEqual(['a note']);
+      expect(comment(same)).not.toContain("weren't counted");
+      expect(JSON.stringify(analysisJson(same))).not.toContain("weren't counted");
+    }
   });
 
   it('names a flow that failed in the PR, and a PR app that failed', () => {

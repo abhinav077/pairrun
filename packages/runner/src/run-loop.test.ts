@@ -2,10 +2,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import type { RunQueries } from '@pairrun/probes';
 import type { Browser } from '@playwright/test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { runStep, type Flow, type FlowBody, type StorageState } from './flow-api.js';
+import type { QueryRecorder } from './query-log.js';
 import { catchStrayErrors, runComparison, type RunRecord, type SideTarget } from './run-loop.js';
 
 /**
@@ -487,12 +489,13 @@ describe('runComparison', () => {
   });
 
   /** A whole request, fired on the fake context a flow got. */
-  const fire = (context: unknown, url: string): void => {
+  const fire = (context: unknown, url: string, resourceType?: string): void => {
     const { emit } = context as { emit: (event: string, payload: unknown) => void };
     const request = {
       method: () => 'GET',
       url: () => url,
       headers: () => ({ cookie: 'sid=secret', accept: '*/*' }),
+      ...(resourceType === undefined ? {} : { resourceType: () => resourceType }),
     };
     emit('request', request);
     emit('response', {
@@ -552,6 +555,127 @@ describe('runComparison', () => {
     expect(duration('open product')).toBeGreaterThanOrEqual(55);
     // The nested step doesn't wait again.
     expect(duration('inner')).toBeLessThan(40);
+  });
+
+  /** A fake database probe: it writes down what the run loop asks of it. */
+  const fakeQueries = (
+    calls: string[],
+    finish: () => Promise<RunQueries | undefined>,
+  ): (() => QueryRecorder) => {
+    return () => {
+      calls.push('begin');
+      return {
+        mark: (step) => {
+          calls.push(`mark "${step}"`);
+        },
+        finish: (requests) => {
+          calls.push(`finish with ${requests.map((request) => request.key).join(', ')}`);
+          return finish();
+        },
+      };
+    };
+  };
+
+  const QUERIES: RunQueries = {
+    steps: [{ step: 'open shop', queries: [{ sql: 'SELECT ?', count: 2, ms: 1 }], ms: 1 }],
+  };
+
+  it('marks every top-level step for the database probe, and adds its queries to the metrics (D3)', async () => {
+    const { browser } = fakeBrowser();
+    const calls: string[] = [];
+    // The steps of `stepped`, then one request from the page's own code, which could run queries.
+    const withApiCall: FlowBody = async (fixtures) => {
+      await stepped(fixtures);
+      fire(fixtures.context, `${fixtures.baseURL}/api/stock`, 'fetch');
+    };
+    const result = await runComparison({
+      settle: FAST_SETTLE,
+      browser,
+      flows: [flow('browse', withApiCall)],
+      sides: {
+        base: {
+          url: 'http://base.test:1',
+          queries: fakeQueries(calls, () => Promise.resolve(QUERIES)),
+        },
+        // A side without a database probe.
+        pr: { url: 'http://pr.test:1', queries: () => undefined },
+      },
+      pairs: 1,
+      mode: 'quick',
+    });
+    const [base, pr] = result.runs.filter((run) => run.kind === 'timing');
+    expect(base?.metrics?.queries).toEqual(QUERIES);
+    expect(pr?.metrics).toBeDefined();
+    expect(pr?.metrics?.queries).toBeUndefined();
+    // One warm-up and one timing run on base, each: a mark where a step starts, '' where it ends.
+    const oneRun = [
+      'begin',
+      'mark "open shop"',
+      'mark ""',
+      'mark "open product"',
+      'mark ""',
+      // The requests that could have run queries (spec F1); files the page loads are left out.
+      'finish with GET /api/stock',
+    ];
+    expect(calls).toEqual([...oneRun, ...oneRun]);
+  });
+
+  it('never fails a run because of the database probe', async () => {
+    const { browser } = fakeBrowser();
+    const broken = (): never => {
+      throw new Error('the log is gone');
+    };
+    const result = await runComparison({
+      settle: FAST_SETTLE,
+      browser,
+      flows: [flow('browse', stepped)],
+      sides: {
+        // Starting the recording throws.
+        base: { url: 'http://base.test:1', queries: broken },
+        // Marking throws, and finishing rejects.
+        pr: {
+          url: 'http://pr.test:1',
+          queries: () => ({
+            mark: broken,
+            finish: () => Promise.reject(new Error('the log is gone')),
+          }),
+        },
+      },
+      pairs: 1,
+      mode: 'quick',
+    });
+    for (const run of result.runs) {
+      expect(run.failure).toBeUndefined();
+      expect(run.metrics?.requests).toBe(4);
+      expect(run.metrics?.queries).toBeUndefined();
+    }
+  });
+
+  it('stops the recording of a failed flow, and throws its queries away', async () => {
+    const { browser } = fakeBrowser();
+    const calls: string[] = [];
+    const result = await runComparison({
+      settle: FAST_SETTLE,
+      browser,
+      flows: [flow('checkout', failOn('pr'))],
+      sides: {
+        base: { url: 'http://base.test:1' },
+        pr: {
+          url: 'http://pr.test:1',
+          queries: fakeQueries(calls, () => Promise.resolve(QUERIES)),
+        },
+      },
+      pairs: 1,
+      mode: 'quick',
+    });
+    const failed = result.runs.filter((run) => run.side === 'pr');
+    expect(failed.length).toBeGreaterThan(0);
+    for (const run of failed) {
+      expect(run.failure?.message).toMatch(/no button on pr/);
+      expect(run.metrics).toBeUndefined();
+    }
+    expect(calls.filter((call) => call === 'begin').length).toBe(failed.length);
+    expect(calls.filter((call) => call.startsWith('finish')).length).toBe(failed.length);
   });
 
   it('quick mode: no diagnostic runs, one run per side allowed, network files saved scrubbed', async () => {

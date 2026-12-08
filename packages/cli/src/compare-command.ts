@@ -19,6 +19,7 @@ import {
   appFailureAnalysis,
   DEFAULT_PAIRS,
   median,
+  totalQueries,
   type ComparisonAnalysis,
   type Finding,
   type Outcome,
@@ -398,12 +399,14 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   }
 
   const { comparison } = result;
-  const { analysis, dropPairs } = analyzeRuns(
+  const analyzed = analyzeRuns(
     comparison,
     `${result.base.sha} ${result.pr.sha}`,
     result.mode,
     floorsFrom(result.config.thresholds),
   );
+  const { dropPairs } = analyzed;
+  const analysis = withProbeNote(analyzed.analysis, result.databaseProbe);
   const resets = comparison.runs.flatMap((run) =>
     run.kind === 'timing' && run.resetMs !== undefined ? [run.resetMs] : [],
   );
@@ -427,6 +430,26 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     blockedHosts: blockedHosts(comparison.runs),
   };
   return print(args, io, analysis, context, json);
+}
+
+/**
+ * The analysis, with a note when the app has a database but its queries
+ * couldn't be counted (D3): the comment then has no database rows, and without
+ * the note nothing would say why. `probe` is undefined when the app has no
+ * database; then, and when the probe is on, the analysis is returned as it is.
+ */
+export function withProbeNote(
+  analysis: ComparisonAnalysis,
+  probe: { readonly on: boolean; readonly reason?: string } | undefined,
+): ComparisonAnalysis {
+  if (probe === undefined || probe.on) return analysis;
+  return {
+    ...analysis,
+    notes: [
+      ...analysis.notes,
+      `Database queries weren't counted${probe.reason === undefined ? '.' : `: ${probe.reason}`}`,
+    ],
+  };
 }
 
 /**
@@ -486,12 +509,14 @@ function blockedHosts(runs: readonly RunRecord[]): string[] {
   return [...new Set(runs.flatMap((run) => run.blockedHosts))].sort();
 }
 
-function analysisJson(analysis: ComparisonAnalysis): Record<string, unknown> {
+/** The analysis as it is saved in result.json and printed by `--json`. */
+export function analysisJson(analysis: ComparisonAnalysis): Record<string, unknown> {
   return {
     outcome: analysis.outcome,
     ...(analysis.appFailure === undefined ? {} : { appFailure: analysis.appFailure }),
     results: analysis.results,
     findings: analysis.findings,
+    links: analysis.links,
     flowIssues: analysis.flowIssues,
     skipped: analysis.skipped,
     notes: analysis.notes,
@@ -543,7 +568,7 @@ function progress(
     const lcp = run.metrics?.lcp;
     const measured =
       mode === 'quick'
-        ? `${String(run.metrics?.requests ?? 0)} requests`
+        ? `${String(run.metrics?.requests ?? 0)} requests${queriesWords(run.metrics?.queries)}`
         : `LCP ${lcp === undefined ? '—' : `${String(Math.round(lcp))} ms`}`;
     const outcome =
       run.failure === undefined
@@ -554,6 +579,13 @@ function progress(
       `  [${String(run.sequence + 1).padStart(3)}] ${run.flow} · ${label} · ${run.side.padEnd(4)} ${outcome}${reset}\n`,
     );
   };
+}
+
+/** `, 12 queries` for the progress line, when the run recorded its database queries (D3). */
+function queriesWords(queries: Parameters<typeof totalQueries>[0] | undefined): string {
+  if (queries === undefined) return '';
+  const total = totalQueries(queries);
+  return `, ${String(total)} ${total === 1 ? 'query' : 'queries'}`;
 }
 
 export function exitCodeFor(outcome: Outcome): number {
@@ -631,6 +663,8 @@ function findingLine(finding: Finding): string {
     uncompressed: 'Response not compressed',
     'lost-caching': `Lost ${finding.header ?? 'caching'} header`,
     'new-domain': 'New third-party domain',
+    'query-n-plus-one': 'N+1 queries',
+    'more-queries': 'More queries',
     'new-error': {
       exception: 'New uncaught exception',
       rejection: 'New unhandled promise rejection',
@@ -643,12 +677,27 @@ function findingLine(finding: Finding): string {
     finding.type === 'new-error' || finding.type === 'new-domain'
       ? ` (${finding.pr})`
       : ` (${finding.base} → ${finding.pr})`;
-  const subject = finding.type === 'transfer-size' ? '' : `: ${shorten(finding.subject, 200)}`;
+  const subject =
+    finding.type === 'transfer-size' || finding.type === 'more-queries'
+      ? ''
+      : finding.type === 'query-n-plus-one'
+        ? `: ${shortenMiddle(finding.subject, 200)}`
+        : `: ${shorten(finding.subject, 200)}`;
   return `${icon} ${what} in "${where}"${subject}${change}`;
 }
 
 function shorten(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * A long query cut in the middle, keeping its last 40 characters: the end of a
+ * long query's shape is its FROM and WHERE part, or the `#hash` that tells it
+ * from other long queries. Cut at the end, two such queries would read the same.
+ */
+function shortenMiddle(text: string, max: number): string {
+  const tail = 40;
+  return text.length > max ? `${text.slice(0, max - tail - 3)} … ${text.slice(-tail)}` : text;
 }
 
 /**

@@ -8,12 +8,22 @@
 
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 import type { AppConfig } from '@pairrun/config';
+import { POSTGRES_LOG_FLAGS } from '@pairrun/probes';
+import pg from 'pg';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { AppSide, AppStageError } from './app-side.js';
@@ -98,6 +108,10 @@ async function rejection(promise: Promise<unknown>): Promise<unknown> {
   );
 }
 
+function pause(ms: number): Promise<void> {
+  return new Promise((done) => setTimeout(done, ms));
+}
+
 async function imageExists(image: string): Promise<boolean> {
   try {
     await execFileAsync('docker', ['image', 'inspect', image]);
@@ -106,6 +120,10 @@ async function imageExists(image: string): Promise<boolean> {
     return false;
   }
 }
+
+/** Only used when it's already on this machine: tests download nothing. */
+const POSTGRES_IMAGE = 'postgres:17-alpine';
+const postgresImage = dockerAvailable && (await imageExists(POSTGRES_IMAGE));
 
 /** A container that stops at once on SIGTERM (alpine's sleep as PID 1 would ignore it). */
 const SLEEPER = `['sh', '-c', 'trap "exit 0" TERM; sleep 300 & wait']`;
@@ -181,7 +199,207 @@ describe('AppSide without Docker', () => {
   );
 });
 
+describe('AppSide.databaseProbe before anything starts', () => {
+  const DATABASE = { service: 'db', urlEnv: 'DATABASE_URL', queries: true };
+  // Reading the Compose file needs no daemon, and with Compose mode prepare() starts nothing.
+  const env = { ...process.env, DOCKER_HOST: 'unix:///nonexistent/docker.sock' };
+  const composeFile = (db: string): string =>
+    `services:\n  web:\n    image: alpine\n  db:\n    image: postgres:17-alpine\n${db}`;
+
+  it('is undefined for an app without a database', async () => {
+    const { side } = makeSide(commandsApp(), {});
+    await side.prepare();
+    expect(side.databaseProbe).toBeUndefined();
+  });
+
+  it.skipIf(!composeInstalled)(
+    "adds the logging flags to the database's command, and is off until the database has started",
+    { timeout: 60_000 },
+    async () => {
+      const { side, cleanup, workDir } = makeSide(
+        composeApp({ database: DATABASE }),
+        { 'docker-compose.yml': composeFile('    command: ["-c", "fsync=off"]\n') },
+        { env },
+      );
+      await side.prepare();
+      const written = JSON.parse(readFileSync(join(workDir, 'pr.compose.json'), 'utf8')) as {
+        services: Record<string, { command?: string[] }>;
+      };
+      expect(written.services['db']?.command?.slice(0, 4)).toEqual([
+        '-c',
+        'fsync=off',
+        '-c',
+        'log_min_duration_statement=0',
+      ]);
+      expect(written.services['web']?.command ?? null).toBeNull();
+      expect(side.databaseProbe).toEqual({ on: false });
+      await cleanup.runAll();
+    },
+  );
+
+  it.skipIf(!composeInstalled)(
+    "leaves a database service without a command as it is until its image's start command is known",
+    { timeout: 60_000 },
+    async () => {
+      const { side, cleanup, workDir } = makeSide(
+        composeApp({ database: DATABASE }),
+        { 'docker-compose.yml': composeFile('') },
+        { env },
+      );
+      await side.prepare();
+      const written = JSON.parse(readFileSync(join(workDir, 'pr.compose.json'), 'utf8')) as {
+        services: Record<string, { command?: string[] | null }>;
+      };
+      // Not `postgres` plus the flags: that would replace whatever the image itself runs.
+      // The decision is made when the side starts, from the image (see the Docker test below).
+      expect(written.services['db']?.command ?? null).toBeNull();
+      expect(side.databaseProbe).toEqual({ on: false });
+      await cleanup.runAll();
+    },
+  );
+
+  it.skipIf(!composeInstalled)(
+    'is off, with the reason, when pairrun.yml says queries: false',
+    { timeout: 60_000 },
+    async () => {
+      const { side, cleanup, workDir } = makeSide(
+        composeApp({ database: { ...DATABASE, queries: false } }),
+        { 'docker-compose.yml': composeFile('') },
+        { env },
+      );
+      await side.prepare();
+      const written = JSON.parse(readFileSync(join(workDir, 'pr.compose.json'), 'utf8')) as {
+        services: Record<string, { command?: string[] | null }>;
+      };
+      expect(written.services['db']?.command ?? null).toBeNull();
+      expect(side.databaseProbe).toEqual({
+        on: false,
+        reason: 'app.database.queries is false in pairrun.yml',
+      });
+      await cleanup.runAll();
+    },
+  );
+
+  it.skipIf(!composeInstalled)(
+    'is off, with the reason, when the database service runs a command of its own',
+    { timeout: 60_000 },
+    async () => {
+      const { side, cleanup } = makeSide(
+        composeApp({ database: DATABASE }),
+        { 'docker-compose.yml': composeFile('    command: ["/start-db.sh"]\n') },
+        { env },
+      );
+      await side.prepare();
+      expect(side.databaseProbe?.on).toBe(false);
+      expect(side.databaseProbe?.reason).toMatch(
+        /^the "db" service runs its own command \(\/start-db\.sh\).*-c log_min_duration_statement=0/,
+      );
+      await cleanup.runAll();
+    },
+  );
+});
+
 describe.skipIf(!dockerAvailable)('AppSide with Docker Compose', { timeout: 120_000 }, () => {
+  it.skipIf(!postgresImage)(
+    'counts the queries of a run: the statement log is on, and markers file them under steps',
+    async () => {
+      const { side, cleanup, log, workDir } = makeSide(
+        commandsApp({
+          start: 'node server.mjs',
+          services: 'docker-compose.db.yml',
+          database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true },
+        }),
+        {
+          'server.mjs': `import { createServer } from 'node:http';
+createServer((request, response) => response.end('ok')).listen(Number(process.env.PORT));
+`,
+          // No command: the common case. pairrun reads the image's own (`postgres`) and adds to it.
+          'docker-compose.db.yml': `services:
+  db:
+    image: ${POSTGRES_IMAGE}
+    environment:
+      POSTGRES_PASSWORD: pw
+`,
+        },
+      );
+      try {
+        // With plain commands, prepare() starts the database.
+        await side.prepare();
+        expect(side.databaseProbe).toEqual({ on: true });
+        const file = join(workDir, 'pr.compose.json');
+        const written = JSON.parse(readFileSync(file, 'utf8')) as {
+          services: Record<string, { command?: string[] }>;
+        };
+        expect(written.services['db']?.command).toEqual(['postgres', ...POSTGRES_LOG_FLAGS]);
+        await side.start();
+
+        // An app's own connection, as the shop's would be: not pairrun's.
+        const project = new ComposeProject(projects.at(-1) ?? '', file, {
+          cwd: workDir,
+          env: process.env,
+        });
+        const app = new pg.Client({
+          host: '127.0.0.1',
+          port: await project.hostPort('db', 5432),
+          user: 'postgres',
+          password: 'pw',
+          database: 'postgres',
+          application_name: 'shop app',
+        });
+        await app.connect();
+        // Anything the app sent before the run (the driver's own start-up) isn't the run's.
+        await app.query('select 0');
+
+        const recorder = side.target().queries?.();
+        expect(recorder).toBeDefined();
+        recorder?.mark('open shop');
+        // mark() doesn't wait for its marker to be logged, and this test's queries are on
+        // another connection: give each marker a moment, so the order in the log is certain.
+        await pause(50);
+        try {
+          // The two ways a driver sends a query: as text only (Postgres logs one `statement:`
+          // line), and with separate values (three lines: parse, bind, execute).
+          await app.query('select 1 as one');
+          await app.query('select $1::int as two', [2]);
+          // A transaction's own statements are bookkeeping, not queries of the app.
+          await app.query('begin');
+          await app.query('select $1::text as three', ['3']);
+          await app.query('commit');
+        } finally {
+          await app.end();
+        }
+        await pause(50);
+        recorder?.mark('');
+        const queries = await recorder?.finish([]);
+        expect(queries?.perFlow).toBeUndefined();
+        // Each query once under its step, whichever way it was sent. Not counted: `select 0`
+        // (before the run), `begin` and `commit`, and pairrun's own markers.
+        const steps = queries?.steps ?? [];
+        expect(
+          steps
+            .filter((entry) => entry.step !== '')
+            .map((entry) => [entry.step, entry.queries.map((query) => [query.sql, query.count])]),
+        ).toEqual([
+          [
+            'open shop',
+            [
+              ['select ? as one', 1],
+              ['select ?::int as two', 1],
+              ['select ?::text as three', 1],
+            ],
+          ],
+        ]);
+        // Nothing ran outside the step.
+        expect(
+          steps.filter((entry) => entry.step === '').flatMap((entry) => entry.queries),
+        ).toEqual([]);
+      } finally {
+        await cleanup.runAll();
+      }
+      expect(log).toEqual([]);
+    },
+  );
+
   it('removes the built images and the Compose file when the comparison ends before start()', async () => {
     const { side, cleanup, log, workDir } = makeSide(composeApp(), {
       'docker-compose.yml': `services:\n  web:\n    build: .\n    command: ${SLEEPER}\n`,
@@ -210,7 +428,7 @@ describe.skipIf(!dockerAvailable)('AppSide with Docker Compose', { timeout: 120_
     const { side, cleanup, log, workDir } = makeSide(
       commandsApp({
         services: 'docker-compose.db.yml',
-        database: { service: 'db', urlEnv: 'DATABASE_URL' },
+        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true },
       }),
       { 'docker-compose.db.yml': services },
     );

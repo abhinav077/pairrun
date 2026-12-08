@@ -203,6 +203,11 @@ export class DatabaseSnapshots {
   readonly #closing = new AbortController();
   #connection: Connection;
   /**
+   * The reconnect that is under way, if any. Steps that find the connection broken while it
+   * runs wait for this one instead of opening a connection of their own (see #step).
+   */
+  #reconnecting: Promise<void> | undefined;
+  /**
    * What reset() runs after the drop: the CREATE DATABASE that copies the template back, then
    * the statements that put back the database's own properties. Made by snapshot(), so it's
    * undefined until there's a template to copy.
@@ -307,6 +312,34 @@ export class DatabaseSnapshots {
       );
     }
     return performance.now() - started;
+  }
+
+  /**
+   * Runs one marker query for the database probe (spec D3): a `SELECT '…'` whose only purpose
+   * is to show up in the database's statement log, where it marks the start or end of a step.
+   * It's a simple query (text only, no values), so Postgres logs it as one `statement:` line.
+   *
+   * The query is put on the connection before this method returns, not some time later.
+   * Callers rely on that: they send several markers without awaiting each one, and the
+   * markers must reach the database in the order they were sent.
+   */
+  async logMarker(sql: string): Promise<void> {
+    // #step calls its function at once, and pg queues a query as soon as query() is called.
+    await this.#step((client) => client.query(sql));
+  }
+
+  /**
+   * Reads one server setting with SHOW, such as `log_min_duration_statement`. Resolves with
+   * its value as text, or undefined when the server gave none. A setting's name can't be
+   * passed as a query value, so it's only written into the SQL when it's lowercase letters
+   * and underscores.
+   */
+  async show(name: string): Promise<string | undefined> {
+    if (!/^[a-z_]+$/.test(name)) {
+      throw new Error(`pairrun: "${name}" isn't a Postgres setting's name`);
+    }
+    const { rows } = await this.#step((client) => client.query(`SHOW ${name}`));
+    return stringField(rows[0], name);
   }
 
   /**
@@ -454,7 +487,18 @@ export class DatabaseSnapshots {
       return await run(connection.client);
     } catch (error) {
       if (this.#closing.signal.aborted || !connectionLost(connection, error)) throw error;
-      await this.#reconnect();
+      // Two steps can fail on the same broken connection: markers aren't awaited (logMarker),
+      // so one can still be reconnecting when the next reset starts. Only one of them may
+      // open the new connection. If each opened its own, the first would be overwritten
+      // without being ended, and its open socket would keep pairrun from exiting.
+      // - `connection === this.#connection`: nobody has replaced the broken connection yet.
+      // - `??=`: start a reconnect only if none is under way; otherwise share that one.
+      if (connection === this.#connection) {
+        this.#reconnecting ??= this.#reconnect().finally(() => {
+          this.#reconnecting = undefined;
+        });
+      }
+      await this.#reconnecting;
       return await run(this.#connection.client);
     }
   }

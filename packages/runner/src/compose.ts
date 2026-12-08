@@ -697,6 +697,27 @@ export class ComposeProject {
   }
 
   /**
+   * Downloads the images of `services` (`docker compose pull <services…>`), which `up` would
+   * otherwise do itself. For callers that need to look at an image before the project starts.
+   * Rejects with ComposeError.
+   */
+  async pull(services: readonly string[]): Promise<void> {
+    if (services.length === 0) return;
+    const result = await this.#compose(['pull', ...services], {
+      timeoutMs: UP_EXTRA_MS,
+      signal: this.#signal,
+    });
+    if (!succeeded(result)) {
+      throw failure(
+        `Docker Compose couldn't download the images of ${this.#label()}`,
+        result,
+        "The last lines of Compose's output show why.",
+        this.#scrub,
+      );
+    }
+  }
+
+  /**
    * Starts the services and waits until each is running, or healthy if it has a health check:
    * `up --detach --wait --wait-timeout <s> --force-recreate --remove-orphans --no-build
    * [services…]`. `timeoutSec` (default 120) bounds the wait, not the image downloads before it.
@@ -828,6 +849,7 @@ export class ComposeProject {
   /**
    * The last `lines` lines (default 50) of each service's logs, scrubbed
    * (`logs --no-color --tail N`). Each line starts with its container, as in "web-1  | ready".
+   * SQL that Postgres logged is left out (hideStatements): these lines go to the run log.
    */
   async logs(lines = TAIL_LINES): Promise<string[]> {
     const result = await this.#compose(['logs', '--no-color', '--tail', String(lines)], {
@@ -842,7 +864,7 @@ export class ComposeProject {
         this.#scrub,
       );
     }
-    return splitLines(result.stdout).map(this.#scrub);
+    return hideStatements(splitLines(result.stdout)).map(this.#scrub);
   }
 
   /** Runs `docker compose -p <name> -f <file> <args>` in the project's folder. */
@@ -969,6 +991,86 @@ export class ComposeProject {
   #label(): string {
     return `the Compose project ${this.name}`;
   }
+}
+
+/** `db-1  | ` at the start of a `docker compose logs` line, then the container's own line. */
+const COMPOSE_LOG_LINE = /^(\S+\s*\| ?)?(.*)$/s;
+/**
+ * A Postgres statement-log line: `LOG:  duration: 0.5 ms  statement: …`, or `parse <name>:`,
+ * `bind <name>:`, `execute <name>:` for a query sent with separate values. With the database
+ * probe on (spec D3), Postgres writes one for every query. Without the duration it's what
+ * `log_statement` writes, if a project turns that on itself.
+ */
+const STATEMENT_LINE =
+  /\bLOG: {2}(?:duration: [\d.]+ ms {2})?(?:statement|parse|bind|execute)\b[^:]*:/;
+/**
+ * The lines Postgres adds below an error: group 1 is everything up to and including the
+ * label, group 2 the label, group 3 the text after it.
+ */
+const ERROR_EXTRA = /^(.*?\b(STATEMENT|QUERY|DETAIL|CONTEXT): {2})(.*)$/s;
+/**
+ * Which of those quote SQL or row values. `STATEMENT:` (the failed statement) and `QUERY:`
+ * (an inner one) always do. `DETAIL:` and `CONTEXT:` do when they start like this, as in
+ * `DETAIL:  Key (email)=(alice@example.com) already exists.`; other details, such as why
+ * the server can't start, stay readable.
+ */
+const QUOTES_DATA: Readonly<Record<string, RegExp>> = {
+  STATEMENT: /^/,
+  QUERY: /^/,
+  DETAIL: /^(?:Key \(|Failing row contains|parameters:)/i,
+  CONTEXT: /^(?:SQL statement|unnamed portal|portal )/i,
+};
+const HIDDEN = '[hidden by pairrun: SQL can hold user data]';
+
+/**
+ * Takes the SQL that Postgres logged out of log lines (as `docker compose logs` prints them)
+ * before they're shown in the run log, which is public on a public repository (spec I6).
+ *
+ * Why: with the database probe on, the database's log holds the full text of every query the
+ * app sent. Values written into the SQL itself, such as
+ * `INSERT INTO users (email) VALUES ('alice@example.com')`, are user data, and scrubbing
+ * secrets doesn't catch them.
+ *
+ * - Statement lines (`LOG:  duration: … statement: …`) are dropped; each run of them is
+ *   replaced by one line saying how many were left out, so the tail stays readable.
+ * - `STATEMENT:` and `QUERY:` lines, and `DETAIL:`/`CONTEXT:` lines that quote values or SQL,
+ *   keep their label and lose their text.
+ * - A query written over several lines continues on lines that start with a tab: those go
+ *   with the line they belong to.
+ *
+ * Everything else stays: start-up messages, `ERROR:` and `FATAL:` lines, other services' logs.
+ */
+export function hideStatements(lines: readonly string[]): string[] {
+  const kept: string[] = [];
+  /** The run of statement lines being dropped: the container prefix they had, and how many. */
+  let dropped: { readonly prefix: string; count: number } | undefined;
+  const endRun = (): void => {
+    if (dropped === undefined) return;
+    const what = dropped.count === 1 ? 'statement line' : 'statement lines';
+    kept.push(
+      `${dropped.prefix}[pairrun left out ${String(dropped.count)} ${what}: SQL can hold user data]`,
+    );
+    dropped = undefined;
+  };
+  for (const line of lines) {
+    const [, prefix = '', text = ''] = COMPOSE_LOG_LINE.exec(line) ?? [];
+    // A line starting with a tab continues a multi-line log entry: in Postgres's log, the rest
+    // of a statement. It's always left out: the tail can start in the middle of a statement,
+    // and another service's line can come in between, so whether its first line was hidden
+    // can't be known for sure.
+    if (text.startsWith('\t') || STATEMENT_LINE.test(text)) {
+      if (dropped !== undefined && dropped.prefix !== prefix) endRun();
+      dropped ??= { prefix, count: 0 };
+      dropped.count += 1;
+      continue;
+    }
+    endRun();
+    const [, upToLabel = '', label = '', rest = ''] = ERROR_EXTRA.exec(text) ?? [];
+    const hidden = QUOTES_DATA[label]?.test(rest) === true;
+    kept.push(hidden ? `${prefix}${upToLabel}${HIDDEN}` : line);
+  }
+  endRun();
+  return kept;
 }
 
 /** What `docker compose ps --format json` says about one container. */
@@ -1119,6 +1221,42 @@ export async function containerPid(
   if (!succeeded(result)) return undefined;
   const pid = Number(result.stdout.trim());
   return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+}
+
+/**
+ * The start command baked into an image on this machine (its CMD, read with `docker image
+ * inspect`): what a container of it runs when the Compose file gives no `command`. `[]` when
+ * the image has none; undefined when the image isn't on this machine or docker can't say.
+ * Only reads; never downloads anything.
+ */
+export async function imageCommand(
+  image: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<readonly string[] | undefined> {
+  const result = await runDocker(['image', 'inspect', '--format', '{{json .Config.Cmd}}', image], {
+    env,
+    scrub: unchanged,
+    timeoutMs: QUERY_TIMEOUT_MS,
+    keepStdout: true,
+  });
+  return succeeded(result) ? parseImageCommand(result.stdout) : undefined;
+}
+
+/**
+ * What `{{json .Config.Cmd}}` printed: a JSON list of words, or `null` for an image without
+ * a CMD (read as an empty list). Undefined for anything else.
+ */
+export function parseImageCommand(output: string): readonly string[] | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(output);
+  } catch {
+    return undefined;
+  }
+  if (value === null) return [];
+  if (!Array.isArray(value)) return undefined;
+  const words: unknown[] = value;
+  return words.every((word): word is string => typeof word === 'string') ? words : undefined;
 }
 
 /** Whether each container is paused (`docker inspect`), or undefined when docker can't say. */

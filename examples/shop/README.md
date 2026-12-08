@@ -73,17 +73,20 @@ Switch the regression on, open http://localhost:3000 in Chrome, and open DevTool
 - **n-plus-one:** start the server with `LOG_QUERIES=1` as well, and open the home page. The server's terminal prints every query, including one ratings query per product.
 - **console-error** and **uncaught-error:** open any product page and look at the Console panel.
 - **memory-leak:** go from the home page to a product and back a few times, using the shop's own links (a reload frees everything). In the Console, the list `getEventListeners(window).resize` gets one more entry per visit, and heap snapshots in the Memory panel grow by about 1 MB per visit.
-- **third-party-script:** the Network panel shows a request to `cdn.chat-widget.example`. That domain is reserved and never exists, so here the request fails. `npm run check:planted` answers requests to other sites with an empty response, so there it doesn't count as an error. pairrun will do the same once it blocks third-party requests (planned, not built yet).
+- **third-party-script:** the Network panel shows a request to `cdn.chat-widget.example`. That domain is reserved and never exists, so here the request fails. `npm run check:planted` answers requests to other sites with an empty response, so there it doesn't count as an error. pairrun does the same, and lists the blocked sites in its comment.
 
 ## Flows
 
-`perf/` holds three user flows, written as plain Playwright tests:
+`perf/` holds four user flows, written as plain Playwright tests:
 
 - `browse`: home, a category, a product.
-- `checkout`: a product, add to cart, the cart, checkout, place the order.
+- `checkout`: a product, add to cart, the cart, checkout, place the order, as a guest.
 - `login`: log in with the demo account, open a past order.
+- `account`: open the account page and a past order, already logged in.
 
-Each `test.step` is one measured step, and pairrun runs these files as they are. To run them yourself:
+Each `test.step` is one measured step, and pairrun runs these files as they are. `login.setup.ts` logs in once and saves the login, so the flows start logged in. `login` and `checkout` opt out with `test.use({ storageState: { cookies: [], origins: [] } })`.
+
+To run them yourself:
 
 ```bash
 npx playwright install chromium   # once
@@ -91,6 +94,41 @@ npm run test:flows
 ```
 
 This starts the built app on port 3100. To use an app that's already running, set `BASE_URL`, for example `BASE_URL=http://localhost:3000 npm run test:flows`.
+
+## Compare two commits with pairrun
+
+`pairrun.yml` tells pairrun how to build, start and seed the shop, which flows to run, and how to log in. With it, pairrun compares two commits by itself:
+
+1. It checks both out into its cache folder (`~/.cache/pairrun`). Your own folder and branches aren't touched.
+2. It builds and starts each one, with its own database, and seeds both.
+3. It logs in on each, then saves each seeded database as a template.
+4. It runs the flows on both sides in alternating pairs. Before every run it resets that side's database from the template (about 0.15 s here) and pauses the other side.
+5. It removes everything afterwards.
+
+You need Docker (for the databases) and Chrome: Google Chrome, or Playwright's own Chromium. From the repository's top folder:
+
+```bash
+pnpm install && pnpm build
+pnpm exec playwright install chromium   # once, unless Google Chrome is installed
+
+# A branch with the slow image planted in the code:
+git switch -c slow-image
+# in examples/shop/src/lib/planted.ts: const PLANTED_IN_CODE: readonly Regression[] = ['slow-image'];
+git commit -am "Plant the slow image"
+git switch -
+
+pnpm pairrun compare --base main --pr slow-image --config examples/shop/pairrun.yml
+```
+
+It prints `⛔ LCP regression in "browse"`. With `--pr main`, the same commit on both sides, it passes. It takes about 3 minutes on a laptop: two builds, then 4 flows × 20 pairs. `--pairs 8` is quicker, with wider margins.
+
+`--config examples/shop/pairrun.compose.yml` does the same with Docker Compose. Each side is its own Compose project, with no fixed ports or names, so it doesn't clash with a shop you started yourself.
+
+Good to know:
+
+- pairrun compares commits, not your working folder: commit your changes first. `--pr` is `HEAD` unless you say otherwise.
+- With plain commands, each side's app listens on a free port, on every network interface, as `next start` does.
+- `--keep` keeps the two checkouts afterwards, to look at the builds.
 
 ## Checks
 

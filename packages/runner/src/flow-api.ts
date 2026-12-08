@@ -1,14 +1,14 @@
 /**
  * The small part of Playwright Test that flows can use (spec B1): `test`,
- * `test.step`, `test.describe`, `expect`, and the `page`, `context`, `browser`
- * and `baseURL` fixtures. A flow file still runs unchanged under
- * `npx playwright test`; pairrun runs it with its own loop so it controls the
- * browser, the order of runs and what's measured.
+ * `test.step`, `test.describe`, `test.use` (only `storageState`), `expect`, and
+ * the `page`, `context`, `browser` and `baseURL` fixtures. A flow file still runs
+ * unchanged under `npx playwright test`; pairrun runs it with its own loop so it
+ * controls the browser, the order of runs and what's measured.
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-import type { Browser, BrowserContext, Page } from '@playwright/test';
+import type { Browser, BrowserContext, BrowserContextOptions, Page } from '@playwright/test';
 
 export interface FlowFixtures {
   readonly page: Page;
@@ -19,11 +19,25 @@ export interface FlowFixtures {
 
 export type FlowBody = (fixtures: FlowFixtures) => Promise<void>;
 
+/** Saved browser state: cookies and local storage, as Playwright's `storageState()` returns it. */
+export type StorageState = Exclude<BrowserContextOptions['storageState'], string | undefined>;
+
+/**
+ * Options a flow file sets with `test.use(…)`. pairrun supports `storageState`
+ * only, which is what a flow needs to start logged out when the others start
+ * logged in (spec B3): `test.use({ storageState: { cookies: [], origins: [] } })`.
+ */
+export interface FlowUse {
+  readonly storageState?: StorageState;
+}
+
 /** One `test(...)` in a flow file. Its full title is the flow's name. */
 export interface Flow {
   readonly name: string;
   readonly file: string;
   readonly body: FlowBody;
+  /** What `test.use(…)` set for this flow's file or describe group. */
+  readonly use: FlowUse;
 }
 
 export interface StepTiming {
@@ -45,10 +59,28 @@ export async function withStepRecorder<T>(steps: StepTiming[], body: () => Promi
   return runScope.run({ started: performance.now(), steps }, body);
 }
 
+/**
+ * Runs one step and records how long it took, even when it throws. This is
+ * `test.step`; pairrun's own one-step flows (spec B4) use it too.
+ */
+export async function runStep<T>(title: string, body: () => T | Promise<T>): Promise<T> {
+  const scope = runScope.getStore();
+  const start = performance.now();
+  try {
+    return await body();
+  } finally {
+    if (scope !== undefined) {
+      const end = performance.now();
+      scope.steps.push({ name: title, start: start - scope.started, duration: end - start });
+    }
+  }
+}
+
 export interface TestFunction {
   (title: string, body: FlowBody): void;
   step: <T>(title: string, body: () => T | Promise<T>) => Promise<T>;
   describe: (title: string, body: () => void) => void;
+  use: (options: Readonly<Record<string, unknown>>) => void;
 }
 
 /** Where `test(...)` calls go while a flow file is loading. */
@@ -57,13 +89,31 @@ export interface FlowTarget {
   readonly flows: Flow[];
 }
 
+/** The `test.use` options of one file or describe group, filled in while the file loads. */
+interface UseScope {
+  storageState?: StorageState;
+}
+
 /**
  * A `test` that records each `test(...)` call into the current target. Calls
  * outside loading (no target) are an error.
  */
 export function createTestFunction(target: () => FlowTarget | undefined): TestFunction {
   const titles: string[] = [];
+  // Open describe groups, innermost last. The file's own scope is kept per target.
+  const groups: UseScope[] = [];
+  const fileScopes = new WeakMap<FlowTarget, UseScope>();
   const currentFile = (): string => target()?.file ?? 'a flow file';
+
+  const fileScope = (current: FlowTarget): UseScope => {
+    let scope = fileScopes.get(current);
+    if (scope === undefined) {
+      scope = {};
+      fileScopes.set(current, scope);
+    }
+    return scope;
+  };
+
   const test = ((title: string, body: FlowBody): void => {
     const current = target();
     if (current === undefined) {
@@ -73,42 +123,92 @@ export function createTestFunction(target: () => FlowTarget | undefined): TestFu
     if (typeof body !== 'function') {
       throw new Error(`pairrun: test("${title}") needs a function body (in ${file})`);
     }
-    flows.push({ name: [...titles, title].join(' › '), file, body });
+    // Playwright applies test.use to its whole file or group, wherever the call
+    // is, so the options are read once loading has finished, not now.
+    const scopes = [fileScope(current), ...groups];
+    flows.push({
+      name: [...titles, title].join(' › '),
+      file,
+      body,
+      get use(): FlowUse {
+        return mergeScopes(scopes);
+      },
+    });
   }) as TestFunction;
 
-  test.step = async <T>(title: string, body: () => T | Promise<T>): Promise<T> => {
-    const scope = runScope.getStore();
-    const start = performance.now();
-    try {
-      return await body();
-    } finally {
-      if (scope !== undefined) {
-        const end = performance.now();
-        scope.steps.push({ name: title, start: start - scope.started, duration: end - start });
-      }
-    }
-  };
+  test.step = runStep;
 
   test.describe = (title: string, body: () => void): void => {
     titles.push(title);
+    groups.push({});
     try {
       body();
     } finally {
       titles.pop();
+      groups.pop();
+    }
+  };
+
+  test.use = (options: Readonly<Record<string, unknown>>): void => {
+    const current = target();
+    if (current === undefined) {
+      throw new Error('pairrun: test.use() called outside of loading a flow file');
+    }
+    const scope = groups.at(-1) ?? fileScope(current);
+    for (const [key, value] of Object.entries(options)) {
+      if (key !== 'storageState') {
+        throw new Error(
+          `pairrun: test.use({ ${key} }) isn't supported in flows yet (in ${current.file}). ` +
+            'Only storageState is, for example test.use({ storageState: { cookies: [], origins: [] } }).',
+        );
+      }
+      scope.storageState = checkStorageState(value, current.file);
     }
   };
 
   const unsupported = (name: string) => (): never => {
     throw new Error(
       `pairrun: test.${name} isn't supported in flows yet (in ${currentFile()}). ` +
-        'Supported: test, test.step, test.describe, expect, and the page, context, browser and baseURL fixtures.',
+        'Supported: test, test.step, test.describe, test.use({ storageState }), expect, and the page, context, browser and baseURL fixtures.',
     );
   };
-  for (const name of ['only', 'skip', 'fixme', 'fail', 'slow', 'use', 'extend']) {
+  for (const name of ['only', 'skip', 'fixme', 'fail', 'slow', 'extend']) {
     Object.defineProperty(test, name, { value: unsupported(name) });
   }
   for (const name of ['beforeEach', 'afterEach', 'beforeAll', 'afterAll', 'setTimeout', 'info']) {
     Object.defineProperty(test, name, { value: unsupported(name) });
   }
   return test;
+}
+
+/** The options of a flow's scopes, outermost first: inner groups win. */
+function mergeScopes(scopes: readonly UseScope[]): FlowUse {
+  let storageState: StorageState | undefined;
+  for (const scope of scopes) storageState = scope.storageState ?? storageState;
+  return storageState === undefined ? {} : { storageState };
+}
+
+/**
+ * A storage state given inline, as `{ cookies: [...], origins: [...] }`. A file
+ * path isn't supported: where Playwright looks for it depends on its config.
+ */
+function checkStorageState(value: unknown, file: string): StorageState {
+  if (typeof value === 'string') {
+    throw new Error(
+      `pairrun: test.use({ storageState: '${value}' }) uses a file, which pairrun can't read yet (in ${file}). ` +
+        "Give the state inline, or let pairrun.yml's auth.setup log in.",
+    );
+  }
+  const state = value as { cookies?: unknown; origins?: unknown } | null;
+  if (
+    typeof state !== 'object' ||
+    state === null ||
+    !Array.isArray(state.cookies) ||
+    !Array.isArray(state.origins)
+  ) {
+    throw new Error(
+      `pairrun: test.use({ storageState }) needs { cookies: [...], origins: [...] } (in ${file}).`,
+    );
+  }
+  return value as StorageState;
 }

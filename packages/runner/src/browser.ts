@@ -12,14 +12,25 @@ export interface LaunchedBrowser {
   readonly description: string;
 }
 
-export async function launchBrowser(): Promise<LaunchedBrowser> {
+export interface LaunchOptions {
+  /**
+   * Let Playwright close the browser and exit on Ctrl-C (its default). Off when
+   * pairrun handles Ctrl-C itself, so its own cleanup (containers, worktrees)
+   * runs before it exits.
+   */
+  readonly handleSignals?: boolean;
+}
+
+export async function launchBrowser(options: LaunchOptions = {}): Promise<LaunchedBrowser> {
+  const signals = options.handleSignals ?? true;
+  const launch = { handleSIGINT: signals, handleSIGTERM: signals, handleSIGHUP: signals };
   try {
-    const browser = await chromium.launch();
+    const browser = await chromium.launch(launch);
     return { browser, description: `chromium ${browser.version()}` };
   } catch (bundledError) {
     if (!String(bundledError).includes("Executable doesn't exist")) throw bundledError;
     try {
-      const browser = await chromium.launch({ channel: 'chrome' });
+      const browser = await chromium.launch({ ...launch, channel: 'chrome' });
       return { browser, description: `chrome ${browser.version()}` };
     } catch {
       throw new Error(

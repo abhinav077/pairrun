@@ -1,0 +1,56 @@
+name: Noise study
+
+# The A/A noise study (spec H7, M5): every noise study setting on GitHub's own
+# machines, each machine running all of them (scripts/noise-study.sh). Started
+# by hand, or by pushing a branch named noise-study/<anything>. Public repos
+# get 4-CPU machines and free minutes; private repos get 2-CPU machines and
+# pay from their free monthly minutes, so they run 2 machines instead of 6.
+#
+# Read the results with: pairrun calibrate-report <the downloaded artifacts>
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['noise-study/**']
+
+permissions:
+  contents: read
+
+jobs:
+  aa:
+    name: A/A study (machine ${{ matrix.machine }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ fromJSON(github.event.repository.private && '[1, 2]' || '[1, 2, 3, 4, 5, 6]') }}
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: The machine
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread|MHz' || true
+          cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo 'no cpufreq'
+          docker version --format 'docker {{.Server.Version}}'
+      - name: Every setting, the same commit on both sides
+        # The machine number rotates the order of the settings.
+        run: scripts/noise-study.sh --first-round ${{ matrix.machine }} --rounds 1 --pairs 40 --out noise/machine-${{ matrix.machine }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: noise-${{ github.event.repository.private && 'private' || 'public' }}-machine-${{ matrix.machine }}
+          path: noise/**/result.json
+          retention-days: 30

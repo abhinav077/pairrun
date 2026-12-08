@@ -142,8 +142,9 @@ export interface ComparisonOptions {
   /** Hosts never blocked, from `network.allow` (C12). */
   readonly allow?: readonly string[];
   /**
-   * How other sites are kept out (C12; noise study, study.ts). Default `route`. With `dns` the
-   * browser must have been launched with hostResolverRules().
+   * How other sites are kept out (C12; study.ts). Both comparisons pass `dns` and launch the
+   * browser with hostResolverRules(), which `dns` needs. Default `route`, which works with any
+   * browser.
    */
   readonly block?: BlockMode;
   /** Where screenshots and traces are saved. Nothing is saved when it's missing. */

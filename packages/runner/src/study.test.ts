@@ -29,7 +29,7 @@ describe('parseStudy and studyLabel', () => {
     });
     expect(studyLabel(all)).toBe('pause=off,block=off,cpuset=on,ramdisk=on,healthchecks=quiet');
     expect(studyLabel(DEFAULT_STUDY)).toBe('default');
-    expect(studyLabel(parseStudy('block=dns,pause=on'))).toBe('block=dns');
+    expect(studyLabel(parseStudy('block=route,pause=on'))).toBe('block=route');
   });
 
   it('refuses unknown names and values', () => {

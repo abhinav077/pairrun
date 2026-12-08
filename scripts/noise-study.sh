@@ -35,7 +35,7 @@ compose=examples/shop/pairrun.compose.yml
 settings=(
   "$plain|default"
   "$plain|pause=off"
-  "$plain|block=dns"
+  "$plain|block=route"
   "$plain|block=off"
   "$plain|cpuset=on"
   "$plain|ramdisk=on"

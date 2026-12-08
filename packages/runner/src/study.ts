@@ -5,10 +5,12 @@
  *
  * - `pause`: freeze the idle side between its runs (C10). Off: it keeps
  *   running (its app is still frozen during its own database reset, as C5 says).
- * - `block`: how other sites are kept out (C12). `route`: Playwright answers
- *   them with an empty 204 (the browser's HTTP cache is then off); `dns`:
- *   Chrome can't resolve their names (`--host-resolver-rules`), so they fail
- *   at once, and the cache stays on; `off`: nothing is blocked.
+ * - `block`: how other sites are kept out (C12). `dns`, the default since the
+ *   M5 study: Chrome can't resolve their names (`--host-resolver-rules`), so
+ *   they fail at once, and the cache stays on; `route`: Playwright answers
+ *   them with an empty 204 (the browser's HTTP cache is then off, and every
+ *   request is intercepted, which made LCP about 14% noisier); `off`: nothing
+ *   is blocked.
  * - `cpuset`: Chrome (with pairrun) and the apps (with their services) on
  *   separate CPU cores (C6), with `taskset` and Compose's `cpuset`. Linux only.
  * - `ramDisk`: the database's data folder in memory (`tmpfs`), so resets and
@@ -35,7 +37,7 @@ export interface StudySettings {
 /** What every normal comparison does. */
 export const DEFAULT_STUDY: StudySettings = {
   pause: true,
-  block: 'route',
+  block: 'dns',
   cpuset: false,
   ramDisk: false,
   healthchecks: 'as-is',
@@ -169,10 +171,11 @@ export function onCpus(cpus: string, command: string): string {
 }
 
 /**
- * Chrome's flag for `block: dns`: every host name fails to resolve, except the app's own
- * (localhost, 127.0.0.1, ::1) and the `network.allow` patterns.
+ * Chrome's flag for `block: dns`: every host name fails to resolve, except localhost and the
+ * names in `allow`: `network.allow`'s patterns and, for two running apps (J4), their own hosts.
  */
 export function hostResolverRules(allow: readonly string[]): string {
+  // An address (an IP) never goes through name resolution, so only names need excluding.
   const keep = ['localhost', '127.0.0.1', '[::1]', ...allow];
   return `--host-resolver-rules=MAP * ~NOTFOUND, ${keep.map((host) => `EXCLUDE ${host}`).join(', ')}`;
 }

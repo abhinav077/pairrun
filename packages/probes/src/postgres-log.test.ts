@@ -163,9 +163,51 @@ describe('parsePostgresLog', () => {
       { ...at(2502, 8), queryId: '5', phase: 'parse', durationMs: 0.3, sql: 'select $1' },
       { ...at(2502, 8), queryId: '5', phase: 'bind', durationMs: 0.4, sql: 'select $1' },
       { ...at(2502, 8), queryId: '5', phase: 'execute', durationMs: 0.5, sql: 'select $1' },
-      { ...at(2503, 8), queryId: '5', phase: 'execute', durationMs: 0.6, sql: 'select $1' },
+      // A further batch of rows of the query above: marked, so it isn't counted as a query.
+      {
+        ...at(2503, 8),
+        queryId: '5',
+        phase: 'execute',
+        durationMs: 0.6,
+        sql: 'select $1',
+        fetch: true,
+      },
       { ...at(2504, 8, 'LOG app'), queryId: '5', durationMs: 0.7, sql: "select ' ERROR:  x'" },
     ]);
+  });
+
+  it('reads a statement whose name has colons or a space', () => {
+    const line = (message: string): string =>
+      `1.000 [7] 0 app LOG:  duration: 0.100 ms  ${message}`;
+    const read = (message: string): unknown =>
+      parsePostgresLog(line(message)).map((s) => [s.phase, s.sql, s.fetch]);
+    expect(read('execute user:by-id: select 1')).toEqual([['execute', 'select 1', undefined]]);
+    expect(read('parse a:b:c: select $1')).toEqual([['parse', 'select $1', undefined]]);
+    expect(read('execute fetch from a:b/C_1: select 1')).toEqual([['execute', 'select 1', true]]);
+    // The name ends at the first `: ` that leaves a name: colons in the query are the query's.
+    expect(read("execute <unnamed>: select a::int, 'x: y'")).toEqual([
+      ['execute', "select a::int, 'x: y'", undefined],
+    ]);
+    expect(read("execute s1/C_1: select 'k: v'")).toEqual([
+      ['execute', "select 'k: v'", undefined],
+    ]);
+    expect(read("statement: select 'x: y'")).toEqual([['statement', "select 'x: y'", undefined]]);
+    expect(read('execute my stmt: select 1')).toEqual([['execute', 'select 1', undefined]]);
+  });
+
+  it('reads a query whose text holds a lone carriage return or a Unicode line separator', () => {
+    const line = (sql: string): string =>
+      `1.000 [7] 0 app LOG:  duration: 0.100 ms  statement: ${sql}`;
+    for (const sql of ['select 1\rfrom t', "select 'a\u2028b'", "select 'a\u2029b'"]) {
+      expect(
+        parsePostgresLog(`${line(sql)}\n${line('select 2')}`).map((s) => s.sql),
+        JSON.stringify(sql),
+      ).toEqual([sql, 'select 2']);
+    }
+    // In the application's name too.
+    expect(
+      parsePostgresLog('1.000 [7] 0 my\u2028app LOG:  duration: 0.100 ms  statement: select 1'),
+    ).toHaveLength(1);
   });
 
   it('reads a last line that was cut short as far as it goes', () => {
@@ -278,6 +320,97 @@ describe('runQueries', () => {
       { sql: 'select a from t', count: 2, ms: 15 },
       { sql: 'select c from t', count: 1, ms: 1 },
     ]);
+  });
+
+  it('does not add a parse that was left behind to a later query, nor move that query', () => {
+    const marks: QueryMark[] = [
+      { index: 0, step: 'one', sentAt: 0 },
+      { index: 1, step: '', sentAt: 0 },
+      { index: 2, step: 'two', sentAt: 0 },
+      { index: 3, step: '', sentAt: 0 },
+    ];
+    const statements: LogStatement[] = [
+      marker(1100, 0),
+      // Prepared during step one, and only run in step two.
+      { ...at(1150, 7), phase: 'parse', durationMs: 8, sql: 'select * from s where id = $1' },
+      marker(1200, 1),
+      marker(1300, 2),
+      { ...at(1303, 7), phase: 'bind', durationMs: 0.05, sql: 'select * from s where id = $1' },
+      { ...at(1303, 7), phase: 'execute', durationMs: 0.2, sql: 'select * from s where id = $1' },
+      marker(1400, 3),
+    ];
+    // With the old parse added, the query would seem to start at 1294.75, before step two.
+    expect(runQueries(statements, { run: RUN, marks })).toEqual({
+      steps: [
+        { step: 'one', queries: [], ms: 0 },
+        {
+          step: 'two',
+          queries: [{ sql: 'select * from s where id = ?', count: 1, ms: 0.25 }],
+          ms: 0.25,
+        },
+      ],
+    });
+  });
+
+  it('never adds parse or bind time to a query sent as plain text, or to another query', () => {
+    const statements: LogStatement[] = [
+      marker(1001, 0),
+      // This one failed after its parse (Postgres logs no duration for a failure).
+      { ...at(1002, 7), phase: 'parse', durationMs: 3, sql: 'select 1 from a' },
+      query(1003, 0.2, 'select 1 from b', 7),
+      // Parsed and bound, failed when run, then bound and run again: one bind per query.
+      { ...at(1010, 7), phase: 'parse', durationMs: 2, sql: 'select 1 from c' },
+      { ...at(1010, 7), phase: 'bind', durationMs: 3, sql: 'select 1 from c' },
+      { ...at(1012, 7), phase: 'bind', durationMs: 0.5, sql: 'select 1 from c' },
+      { ...at(1013, 7), phase: 'execute', durationMs: 1, sql: 'select 1 from c' },
+      // Another query's parse, right before.
+      { ...at(1030, 7), phase: 'parse', durationMs: 4, sql: 'select 1 from d' },
+      { ...at(1031, 7), phase: 'execute', durationMs: 1, sql: 'select 1 from e' },
+      marker(1050, 1),
+    ];
+    // With the 3 ms added, the first would seem to start before the run's first marker.
+    expect(runQueries(statements, { run: RUN, marks: marksFor('one') })?.steps[0]?.queries).toEqual(
+      [
+        { sql: 'select ? from b', count: 1, ms: 0.2 },
+        { sql: 'select ? from c', count: 1, ms: 1.5 },
+        { sql: 'select ? from e', count: 1, ms: 1 },
+      ],
+    );
+  });
+
+  it('adds the further batches of a query to its time, in its step, without counting them', () => {
+    const select = 'select * from products';
+    const fetch = (end: number, pid: number): LogStatement => ({
+      ...at(end, pid),
+      phase: 'execute',
+      durationMs: 1,
+      sql: select,
+      fetch: true,
+    });
+    const statements: LogStatement[] = [
+      // A batch of a query that started before the run: not the run's.
+      { ...at(990, 4), phase: 'execute', durationMs: 1, sql: select },
+      marker(1000, 0),
+      fetch(1005, 4),
+      { ...at(1010, 2), phase: 'parse', durationMs: 0.1, sql: select },
+      { ...at(1010, 2), phase: 'bind', durationMs: 0.1, sql: select },
+      { ...at(1010, 2), phase: 'execute', durationMs: 2, sql: select },
+      fetch(1020, 2),
+      fetch(1040, 2),
+      // A batch on a connection that never ran the query: nothing to add it to.
+      fetch(1041, 3),
+      marker(1100, 1),
+      // Read during the next step, but it is still the first step's query.
+      fetch(1110, 2),
+      marker(1200, 2),
+    ];
+    expect(runQueries(statements, { run: RUN, marks: marksFor('list', 'next') })).toEqual({
+      steps: [
+        // 2.2, then for each batch the wait before it (9, 10 and at most 10 ms) and its 1 ms.
+        { step: 'list', queries: [{ sql: select, count: 1, ms: 34.2 }], ms: 34.2 },
+        { step: 'next', queries: [], ms: 0 },
+      ],
+    });
   });
 
   it('returns nothing when the first or the last marker is not in the log', () => {
@@ -452,6 +585,31 @@ describe('runQueries', () => {
     });
   });
 
+  it('counts the time queries share once when they overlap', () => {
+    const statements = [
+      marker(1000, 0),
+      query(1510, 500, 'select 1 from slow', 7), // 1010 → 1510
+      query(1012, 1, 'select 1 from fast', 8), // 1011 → 1012, while the slow one runs
+      // The same shape twice at once: 1600 → 1700 and 1620 → 1630.
+      query(1700, 100, 'select 1 from twice', 7),
+      query(1630, 10, 'select 1 from twice', 8),
+      // Starts inside the one before and ends after it: 1690 → 1720.
+      query(1720, 30, 'select 1 from tail', 8),
+      marker(2000, 1),
+    ];
+    expect(runQueries(statements, { run: RUN, marks: marksFor('a') })?.steps[0]).toEqual({
+      step: 'a',
+      queries: [
+        { sql: 'select ? from fast', count: 1, ms: 1 },
+        { sql: 'select ? from slow', count: 1, ms: 500 },
+        { sql: 'select ? from tail', count: 1, ms: 30 },
+        { sql: 'select ? from twice', count: 2, ms: 100 },
+      ],
+      // 500, then the wait to 1600 (cut at 10), then 1600 → 1720.
+      ms: 630,
+    });
+  });
+
   it('rounds times to 3 decimals', () => {
     const statements = [
       marker(1000, 0),
@@ -508,6 +666,56 @@ describe('runQueries', () => {
       ['select * from unfinished', 'POST /api/slow'],
     ]);
     expect(routes(undefined).every(([, route]) => route === undefined)).toBe(true);
+  });
+
+  it('lets a request that finished win over one that never did, and over the 20 ms lead', () => {
+    const routes = (
+      requests: { key: string; started: number; ended?: number }[],
+      ...queries: LogStatement[]
+    ): (readonly [string, string | undefined])[] =>
+      (
+        runQueries([marker(1000, 0), ...queries, marker(2000, 1)], {
+          run: RUN,
+          marks: marksFor('a'),
+          requests,
+        })?.steps ?? []
+      ).flatMap((s) => s.queries.map((q) => [q.sql, q.route] as const));
+    // A stream that stays open for the whole run doesn't hide the requests that come and go.
+    expect(
+      routes(
+        [
+          { key: 'GET /events', started: 1010 },
+          { key: 'GET /a', started: 1040, ended: 1060 },
+          { key: 'GET /b', started: 1290, ended: 1310 },
+        ],
+        query(1050, 1, 'select a'),
+        query(1300, 1, 'select b'),
+        query(1400, 1, 'select background'),
+      ),
+    ).toEqual([
+      ['select a', 'GET /a'],
+      ['select b', 'GET /b'],
+      // Nothing else was in flight, so the open request is the best guess there is.
+      ['select background', 'GET /events'],
+    ]);
+    // /b starts 10 ms later: its 20 ms lead doesn't make it count while /a is still running.
+    const backToBack = [
+      { key: 'GET /a', started: 1040, ended: 1055 },
+      { key: 'GET /b', started: 1060, ended: 1080 },
+    ];
+    expect(routes(backToBack, query(1050, 1, 'select a'))).toEqual([['select a', 'GET /a']]);
+    // Between the two, only the lead can say: /b's.
+    expect(routes(backToBack, query(1058, 1, 'select b'))).toEqual([['select b', 'GET /b']]);
+    // Two that never finished: no telling which.
+    expect(
+      routes(
+        [
+          { key: 'GET /s1', started: 1010 },
+          { key: 'GET /s2', started: 1020 },
+        ],
+        query(1050, 1, 'select a'),
+      ),
+    ).toEqual([['select a', undefined]]);
   });
 
   it('reads the clocks as equal when no marker has an answer time', () => {

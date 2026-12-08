@@ -74,21 +74,42 @@ export interface LogStatement {
   readonly durationMs: number;
   /** The query's text as logged; a query written over several lines keeps its line breaks. */
   readonly sql: string;
+  /**
+   * Set on an `execute fetch from …` line: the app is reading a further batch of rows of a
+   * query that already has its own `execute` line. It is more time for that query, not a new
+   * query.
+   */
+  readonly fetch?: true;
 }
 
 /** The severities Postgres writes after the line prefix. Only `LOG` lines carry statements. */
 const SEVERITY =
   'DEBUG[1-5]?|INFO|NOTICE|WARNING|ERROR|LOG|FATAL|PANIC|DETAIL|HINT|QUERY|CONTEXT|STATEMENT|LOCATION';
-/** `<seconds.ms> [<pid>] <query id> <application> <SEVERITY>:  <message>`. */
+/**
+ * `<seconds.ms> [<pid>] <query id> <application> <SEVERITY>:  <message>`.
+ *
+ * The `s` flag lets `.` match every character. Without it `.` stops at a lone
+ * carriage return and at the two Unicode line separators (U+2028, U+2029), so a
+ * query whose text holds one of them would not match and would be lost. The
+ * text is split into lines before this is used, so `.` still can't run past a
+ * real line break.
+ */
 const LOG_LINE = new RegExp(
   `^(\\d+(?:\\.\\d+)?) \\[(\\d+)\\] (-?\\d+) (.*?) (${SEVERITY}): {2}(.*)$`,
+  's',
 );
 /**
  * `duration: 0.183 ms  statement: select 1`, or with the prepared statement's
- * name: `duration: 0.004 ms  execute by-product: select …`.
+ * name: `duration: 0.004 ms  execute by-product: select …`, or for a further
+ * batch of rows: `duration: 0.004 ms  execute fetch from by-product: select …`.
+ *
+ * The name is read as a run of characters without a space, so it may hold
+ * colons (`user:by-id`); the regex steps back to the last `: ` that still
+ * leaves a name. A name with a space in it (rare: it has to be quoted) is
+ * read the older way, up to the first colon.
  */
 const DURATION_MESSAGE =
-  /^duration: (\d+(?:\.\d+)?) ms {2}(statement|parse|bind|execute)(?: [^:]*)?: (.*)$/;
+  /^duration: (\d+(?:\.\d+)?) ms {2}(statement|parse|bind|execute)( fetch from)?(?: (?:\S+|[^:]*))?: (.*)$/s;
 
 /**
  * The statements in a log's text, in log order. Lines that aren't statements
@@ -124,8 +145,9 @@ export function parsePostgresLog(text: string): LogStatement[] {
         application: entry[4] ?? '',
         phase: message[2] as LogStatement['phase'],
         durationMs: Number(message[1]),
+        ...(message[3] === undefined ? {} : { fetch: true as const }),
       },
-      lines: [message[3] ?? ''],
+      lines: [message[4] ?? ''],
     };
   }
   finish();
@@ -138,6 +160,14 @@ export function parsePostgresLog(text: string): LogStatement[] {
  * else, not the trip to the database.
  */
 const TOOK_GAP_MS = 10;
+/**
+ * How long before a `bind` or `execute` line started the line before it (its
+ * `parse` or `bind`) may have been logged and still be part of the same query.
+ * A driver sends the three one after the other, at most one trip to the
+ * database apart. Anything older was left behind by a query that never ran
+ * (it failed, or the app only prepared it for later).
+ */
+const PREPARE_GAP_MS = 5;
 /**
  * Log times are whole milliseconds, so a query that started right after a
  * marker can seem to have started just before it.
@@ -155,6 +185,34 @@ interface Query {
   readonly end: number;
   /** The request or sqlcommenter route it ran for, when that could be told. */
   readonly route?: string;
+  /**
+   * Set on a further batch of rows (`execute fetch from`) of a query that is already in the
+   * list: its time counts, but it is not one more query.
+   */
+  readonly fetch?: true;
+}
+
+/** The `parse` and `bind` lines a connection has logged for the query it is about to run. */
+interface Preparing {
+  /** The query's text as logged: a query's `parse`, `bind` and `execute` lines all carry it. */
+  readonly sql: string;
+  /** Their durations, added up. */
+  readonly ms: number;
+  /** When the latest of them was logged. */
+  readonly time: number;
+  /** True once a `bind` line was seen. A query has only one. */
+  readonly bound: boolean;
+}
+
+/**
+ * True when `pending` is the preparation of the query `statement` belongs to:
+ * the same text, logged no earlier than just before `statement` started.
+ */
+function prepares(pending: Preparing | undefined, statement: LogStatement): pending is Preparing {
+  return (
+    pending?.sql === statement.sql &&
+    pending.time >= statement.time - statement.durationMs - PREPARE_GAP_MS
+  );
 }
 
 /** A marker that was found in the log. */
@@ -196,32 +254,60 @@ export function runQueries(
   const offset = clockOffset(found);
   /** What ran since the marker of the same index in `found`. */
   const stretches = found.map((): Query[] => []);
-  /** Per connection: the time its `parse` and `bind` lines took since its last query. */
-  const preparing = new Map<number, number>();
+  /**
+   * Per connection: the `parse` and `bind` lines of the query it is about to run. Their time
+   * is added to the `execute` line that follows right after, and to nothing else: a `parse`
+   * left over from a query that failed or was only prepared must not make a later query look
+   * longer, because a query's start (its log time minus its duration) decides its step.
+   */
+  const preparing = new Map<number, Preparing>();
+  /** Per connection and shape: the latest query and where it was filed, for its `fetch` lines. */
+  const latest = new Map<string, { readonly stretch: number; readonly query: Query }>();
   statements.forEach((statement, position) => {
     if (statement.application === PAIRRUN_APPLICATION) return;
-    if (statement.phase === 'parse' || statement.phase === 'bind') {
-      preparing.set(statement.pid, (preparing.get(statement.pid) ?? 0) + statement.durationMs);
+    const { pid, time, durationMs } = statement;
+    if (statement.phase === 'parse') {
+      // A parse begins a new query: whatever was pending belonged to one that never ran.
+      preparing.set(pid, { sql: statement.sql, ms: durationMs, time, bound: false });
       return;
     }
-    const duration = statement.durationMs + (preparing.get(statement.pid) ?? 0);
-    preparing.delete(statement.pid);
+    if (statement.phase === 'bind') {
+      const pending = preparing.get(pid);
+      const parsed = prepares(pending, statement) && !pending.bound ? pending.ms : 0;
+      preparing.set(pid, { sql: statement.sql, ms: parsed + durationMs, time, bound: true });
+      return;
+    }
     const sql = normalizeSql(statement.sql);
+    const connectionAndShape = `${String(pid)} ${sql}`;
+    if (statement.fetch === true) {
+      // A further batch of rows: more time for the query that opened it, in that query's step
+      // (not the step the batch happened to be read in), and not one more query.
+      const first = latest.get(connectionAndShape);
+      if (first === undefined) return;
+      stretches[first.stretch]?.push({
+        ...first.query,
+        start: time - durationMs,
+        end: time,
+        fetch: true,
+      });
+      return;
+    }
+    const pending = preparing.get(pid);
+    preparing.delete(pid);
+    // A query sent as plain text (`statement`) has no parse or bind lines of its own.
+    const prepared = statement.phase === 'execute' && prepares(pending, statement) ? pending.ms : 0;
     if (isSessionStatement(sql)) return;
-    const start = statement.time - duration;
+    const start = time - durationMs - prepared;
     // The latest marker written before this query's line, and before the query started: a
     // long query that was already running when a marker was written stays with the earlier one.
     const stretch = found.findLastIndex(
       (f) => f.position < position && f.time <= start + MARK_SLACK_MS,
     );
-    const route =
-      sqlRoute(statement.sql) ?? requestRoute(statement.time - offset, options.requests);
-    stretches[stretch]?.push({
-      sql,
-      start,
-      end: statement.time,
-      ...(route === undefined ? {} : { route }),
-    });
+    const route = sqlRoute(statement.sql) ?? requestRoute(time - offset, options.requests);
+    const query: Query = { sql, start, end: time, ...(route === undefined ? {} : { route }) };
+    // Remembered even when it is outside the run (stretch -1): its batches are outside it too.
+    latest.set(connectionAndShape, { stretch, query });
+    stretches[stretch]?.push(query);
   });
 
   // The last marker only closes: what follows it isn't the run's.
@@ -288,18 +374,37 @@ function clockOffset(found: readonly FoundMark[]): number {
   return readings.length % 2 === 1 ? upper : ((readings[middle - 1] ?? upper) + upper) / 2;
 }
 
-/** The request in flight at `time` (pairrun's clock), when exactly one was. */
+/**
+ * The request in flight at `time` (pairrun's clock), when exactly one was.
+ *
+ * Three tries, and the first that finds any request decides:
+ * 1. finished requests that had started and not yet ended at `time`;
+ * 2. finished requests that started up to 20 ms after `time` (a query can reach
+ *    the database a little before the browser reports its request);
+ * 3. requests that never finished.
+ *
+ * In that order, so that a request that stays open for the whole run (a stream,
+ * a long poll) doesn't take the route away from the short requests that run
+ * while it is open, and the 20 ms don't make the next request count as in
+ * flight while the one before it is still running.
+ */
 function requestRoute(
   time: number,
   requests: readonly RequestWindow[] | undefined,
 ): string | undefined {
   if (requests === undefined) return undefined;
-  const inFlight = requests.filter(
-    (request) =>
-      request.started - REQUEST_LEAD_MS <= time &&
-      (request.ended === undefined || time <= request.ended),
+  const finished = requests.filter(
+    (request) => request.ended !== undefined && time <= request.ended,
   );
-  return inFlight.length === 1 ? inFlight[0]?.key : undefined;
+  const tries = [
+    finished.filter((request) => request.started <= time),
+    finished.filter((request) => request.started - REQUEST_LEAD_MS <= time),
+    requests.filter(
+      (request) => request.ended === undefined && request.started - REQUEST_LEAD_MS <= time,
+    ),
+  ];
+  const inFlight = tries.find((list) => list.length > 0);
+  return inFlight?.length === 1 ? inFlight[0]?.key : undefined;
 }
 
 /** One step's queries, grouped by shape. */
@@ -319,7 +424,8 @@ function stepQueries(step: string, queries: readonly Query[]): StepQueries {
       const [route] = routes;
       return {
         sql,
-        count: list.length,
+        // A further batch of rows is time for a query already counted, not one more query.
+        count: list.filter((query) => query.fetch !== true).length,
         ms: took(list),
         // Only when every query that names a route names the same one.
         ...(route === undefined || routes.size > 1 ? {} : { route }),
@@ -329,18 +435,33 @@ function stepQueries(step: string, queries: readonly Query[]): StepQueries {
 }
 
 /**
- * The "Took" rule (spec D3): from each query's start to the next one's start,
- * but at most 10 ms past its own end; plus the last one's duration. For a
- * loop of small queries that is the loop's wall time, trips to the database
- * included, which is what the page waits for.
+ * The "Took" rule (spec D3): the time the database was busy with these queries,
+ * plus the wait between one query's end and the next one's start, at most
+ * 10 ms each time. For a loop of small queries that is the loop's wall time,
+ * trips to the database included, which is what the page waits for.
+ *
+ * Queries that overlap (an app that runs several at once, on several
+ * connections) are counted once for the time they share: a long query doesn't
+ * lose its time because a short one started while it ran.
  */
 function took(queries: readonly Query[]): number {
   const sorted = [...queries].sort((a, b) => a.start - b.start);
   let total = 0;
-  sorted.forEach((query, index) => {
-    const next = sorted[index + 1];
-    const until = next === undefined ? query.end : Math.min(next.start, query.end + TOOK_GAP_MS);
-    total += Math.max(0, until - query.start);
-  });
+  /** The database is known to be busy up to here; undefined before the first query. */
+  let busyUntil: number | undefined;
+  for (const query of sorted) {
+    if (busyUntil === undefined) {
+      total += query.end - query.start;
+      busyUntil = query.end;
+    } else if (query.start > busyUntil) {
+      // Nothing was running in between: the trip to the database, at most 10 ms of it.
+      total += Math.min(query.start - busyUntil, TOOK_GAP_MS) + (query.end - query.start);
+      busyUntil = query.end;
+    } else if (query.end > busyUntil) {
+      // Started while another was running: only the part past that one's end is new.
+      total += query.end - busyUntil;
+      busyUntil = query.end;
+    }
+  }
   return Math.round(total * 1000) / 1000;
 }

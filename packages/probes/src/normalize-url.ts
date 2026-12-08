@@ -1,6 +1,10 @@
 /**
  * Request identity for network findings (spec D2.1): method plus URL, with IDs
- * replaced so `/api/orders/123` and `/api/orders/456` count as the same request.
+ * replaced so `/api/orders/123` and `/api/orders/456` count as the same request,
+ * and build hashes replaced so two builds of the same code give the same keys:
+ * bundlers name files after a hash (`chunks/285k5pe9welk1.js`,
+ * `main.2c79e2a6.css`), and the hash can differ between two builds of the same
+ * code in different folders.
  */
 
 const ID_PATTERNS: readonly RegExp[] = [
@@ -22,9 +26,12 @@ export function normalizeUrl(url: string, appOrigin?: string): string {
   } catch {
     return url;
   }
-  const path = parsed.pathname
-    .split('/')
-    .map((segment) => (ID_PATTERNS.some((p) => p.test(segment)) ? ':id' : segment))
+  const segments = parsed.pathname.split('/');
+  const path = segments
+    .map((segment, index) => {
+      if (ID_PATTERNS.some((p) => p.test(segment))) return ':id';
+      return hashedName(segment, index === segments.length - 1 && inChunkFolder(segments));
+    })
     .join('/');
   const names = [...new Set(parsed.searchParams.keys())].sort();
   const query = names.length > 0 ? `?${names.join('&')}` : '';
@@ -35,4 +42,37 @@ export function normalizeUrl(url: string, appOrigin?: string): string {
 /** `GET shop.test/api/orders/:id`. */
 export function requestKey(method: string, url: string, appOrigin?: string): string {
   return `${method.toUpperCase()} ${normalizeUrl(url, appOrigin)}`;
+}
+
+/**
+ * A path segment with each dot-separated part that looks like a build hash
+ * replaced by `:hash`: `285k5pe9welk1.js` → `:hash.js`, `main.2c79e2a6.css` →
+ * `main.:hash.css`. The extension (the last part) is kept. In a bundler's chunk
+ * folder every file name is a hash, even one that happens to look like a word.
+ */
+function hashedName(segment: string, chunk: boolean): string {
+  const parts = segment.split('.');
+  if (parts.length < 2) return looksLikeHash(segment) ? ':hash' : segment;
+  return parts
+    .map((part, index) => {
+      if (index === parts.length - 1) return part;
+      return (chunk && index === 0 && part !== '') || looksLikeHash(part) ? ':hash' : part;
+    })
+    .join('.');
+}
+
+/**
+ * A build hash: 8 or more letters, digits, `-` and `_`, with at least one digit,
+ * and not a readable slug. A slug is words and numbers joined by `-` or `_`, such
+ * as `iphone-15-pro` or `wool-camp-blanket`: each piece is all letters or all
+ * digits. A hash mixes them inside one piece (`285k5pe9welk1`, `00-djd4mh0jgh`).
+ */
+function looksLikeHash(part: string): boolean {
+  if (!/^[A-Za-z0-9_-]{8,}$/.test(part) || !/\d/.test(part)) return false;
+  return !part.split(/[-_]/).every((piece) => /^[A-Za-z]*$/.test(piece) || /^\d*$/.test(piece));
+}
+
+/** True for Next.js's chunk folder (`/_next/static/chunks/`), where file names are hashes. */
+function inChunkFolder(segments: readonly string[]): boolean {
+  return segments.at(-2) === 'chunks' && segments.includes('_next');
 }

@@ -9,6 +9,7 @@ import {
   blockThirdParties,
   browserControlScript,
   hostAllowed,
+  runSeed,
   type RoutableContext,
 } from './browser-controls.js';
 import { launchBrowser } from './browser.js';
@@ -76,6 +77,29 @@ function thrownBy(context: vm.Context, code: string): unknown {
       catch (error) { return [error.constructor.name, error.name]; }
     })()`,
   );
+}
+
+/** A stand-in for a tab's sessionStorage: shared by the documents of one tab. */
+function fakeSessionStorage(): object {
+  const items = new Map<string, string>();
+  return {
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      items.set(key, value);
+    },
+  };
+}
+
+/** A stand-in page in a tab (its sessionStorage) at an origin, with the controls installed. */
+function documentIn(sessionStorage: object, origin: string, seed = SEED): vm.Context {
+  const context = vm.createContext({
+    crypto: standInCrypto(),
+    DOMException,
+    sessionStorage,
+    location: { origin },
+  });
+  install(context, START_TIME, seed);
+  return context;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -277,6 +301,75 @@ describe('browserControlScript: random numbers', () => {
     install(context);
     expect(run(context, 'typeof crypto.randomUUID')).toBe('undefined');
     expect(runList(context, 'crypto.getRandomValues(new Uint8Array(4))')).toHaveLength(4);
+  });
+});
+
+describe('browserControlScript: page loads', () => {
+  const APP = 'http://localhost:3001';
+  const randomsAndUuid = `[...${TEN_RANDOMS}, crypto.randomUUID()]`;
+
+  it('gives each page load in a tab its own numbers', () => {
+    const tab = fakeSessionStorage();
+    const first = runList(documentIn(tab, APP), randomsAndUuid);
+    const second = runList(documentIn(tab, APP), randomsAndUuid);
+    const third = runList(documentIn(tab, APP), randomsAndUuid);
+    expect(second).not.toEqual(first);
+    expect(third).not.toEqual(first);
+    expect(third).not.toEqual(second);
+    // No UUID comes back on a later page.
+    expect(new Set([first[10], second[10], third[10]]).size).toBe(3);
+  });
+
+  it('repeats the same numbers, load by load, in a fresh tab with the same seed', () => {
+    const loads = (tab: object) => [
+      runList(documentIn(tab, APP), randomsAndUuid),
+      runList(documentIn(tab, APP), randomsAndUuid),
+    ];
+    expect(loads(fakeSessionStorage())).toEqual(loads(fakeSessionStorage()));
+  });
+
+  it('keeps frames from different origins apart, even with their own count at 0', () => {
+    expect(runList(documentIn(fakeSessionStorage(), APP), TEN_RANDOMS)).not.toEqual(
+      runList(documentIn(fakeSessionStorage(), 'https://other.example'), TEN_RANDOMS),
+    );
+  });
+
+  it('still works where sessionStorage throws', () => {
+    const throwing = {
+      getItem: () => {
+        throw new Error('SecurityError');
+      },
+      setItem: () => undefined,
+    };
+    const numbers = runList(documentIn(throwing, APP), TEN_RANDOMS);
+    expect(numbers).toEqual(runList(documentIn(throwing, APP), TEN_RANDOMS));
+    expect(new Set(numbers).size).toBe(10);
+  });
+});
+
+describe('runSeed', () => {
+  const identity = { flow: 'checkout', kind: 'timing', pair: 3 };
+
+  it('gives the same seed for the same flow, kind and pair, so base and PR match', () => {
+    expect(runSeed(SEED, identity)).toBe(runSeed(SEED, { ...identity }));
+  });
+
+  it('gives another seed for another pair, flow, kind or comparison seed', () => {
+    const seeds = [
+      runSeed(SEED, identity),
+      runSeed(SEED, { ...identity, pair: 4 }),
+      runSeed(SEED, { ...identity, flow: 'home' }),
+      runSeed(SEED, { ...identity, kind: 'diagnostic' }),
+      runSeed(SEED + 1, identity),
+    ];
+    expect(new Set(seeds).size).toBe(seeds.length);
+  });
+
+  it('gives a seed browserControlScript accepts', () => {
+    for (let pair = -1; pair < 50; pair++) {
+      const seed = runSeed(SEED, { ...identity, pair });
+      expect(() => browserControlScript({ startTime: START_TIME, seed })).not.toThrow();
+    }
   });
 });
 
@@ -493,14 +586,45 @@ describe('in a real browser', () => {
       expect(now - START_TIME).toBeGreaterThanOrEqual(0);
       expect(now - START_TIME).toBeLessThan(10_000);
 
-      // The same numbers as in Node's vm, for the same seed.
+      // The same numbers as in Node's vm, for the same seed, origin and first page load.
       const randoms = '[Math.random(), Math.random(), Math.random()]';
-      expect(await page.evaluate(randoms)).toEqual(runList(controlledContext(), randoms));
+      const firstLoad = () => documentIn(fakeSessionStorage(), origin);
+      expect(await page.evaluate(randoms)).toEqual(runList(firstLoad(), randoms));
       expect(await page.evaluate('crypto.randomUUID()')).toBe(
-        run(controlledContext(), 'crypto.randomUUID()'),
+        run(firstLoad(), 'crypto.randomUUID()'),
       );
     } finally {
       await context.close();
     }
+  }, 30_000);
+
+  it('gives a reload new numbers, and a fresh context the same numbers again', async () => {
+    if (browser === undefined) throw new Error('the browser did not start');
+    const randoms = '[Math.random(), Math.random(), crypto.randomUUID()]';
+    const twoLoads = async (seed: number): Promise<unknown[]> => {
+      if (browser === undefined) throw new Error('the browser did not start');
+      const context = await browser.newContext();
+      try {
+        await context.addInitScript({
+          content: browserControlScript({ startTime: START_TIME, seed }),
+        });
+        await blockThirdParties(context, { appOrigin: origin, allow: [] });
+        const page = await context.newPage();
+        await page.goto(`${origin}/`);
+        const first = await page.evaluate(randoms);
+        await page.reload();
+        return [first, await page.evaluate(randoms)];
+      } finally {
+        await context.close();
+      }
+    };
+    // The base and PR runs of one pair: the same seed.
+    const [baseFirst, baseReload] = await twoLoads(SEED);
+    const [prFirst, prReload] = await twoLoads(SEED);
+    expect(baseReload).not.toEqual(baseFirst);
+    expect([prFirst, prReload]).toEqual([baseFirst, baseReload]);
+    // Another pair: another seed, other numbers.
+    const [otherFirst] = await twoLoads(runSeed(SEED, { flow: 'home', kind: 'timing', pair: 1 }));
+    expect(otherFirst).not.toEqual(baseFirst);
   }, 30_000);
 });

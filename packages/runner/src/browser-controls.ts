@@ -5,7 +5,9 @@
  * - A fixed date and repeatable random numbers (spec C8). An init script runs in
  *   every frame before the page's own scripts: `Date` starts at a fixed time and
  *   then advances in real time, and `Math.random`, `crypto.getRandomValues` and
- *   `crypto.randomUUID` give the same numbers in every run. Playwright's `clock`
+ *   `crypto.randomUUID` give repeatable numbers. The base and PR runs of one pair
+ *   see the same numbers; other pairs, and each new page load within a run, see
+ *   different ones, so IDs an app makes in the browser don't repeat. Playwright's `clock`
  *   isn't used: it also fakes timers, `performance.now()` and animation frames,
  *   which would change the very timings pairrun measures. Here only the calendar
  *   date moves; timers, `performance.now()` and `requestAnimationFrame` stay native.
@@ -17,6 +19,9 @@
  * Known limits, the same on both sides:
  * - Only the browser's clock is controlled, not the server's.
  * - Web workers and service workers keep the real date and random numbers.
+ * - Page loads are counted in the tab's sessionStorage (key `pairrun:documents`),
+ *   so the app can see that key. A new tab starts counting again from 0, and so
+ *   does a page where sessionStorage can't be used.
  * - WebSockets aren't blocked. Requests that go through the page's own service
  *   worker aren't seen either.
  * - Playwright turns off the browser's HTTP cache while routing is on.
@@ -39,10 +44,34 @@ const MAX_DATE_MS = 8.64e15;
 /** The largest seed: the generator's state is a 32-bit number. */
 const MAX_SEED = 2 ** 32 - 1;
 
+/** What a run is, for runSeed: the base and PR runs of one pair share all three. */
+export interface RunIdentity {
+  readonly flow: string;
+  readonly kind: string;
+  /** The pair index (or diagnostic run index, or −1 for warm-ups). */
+  readonly pair: number;
+}
+
+/**
+ * The seed for one run (spec C8): the comparison's seed mixed with the flow, the kind of run and
+ * the pair index. The base and PR runs of a pair get the same seed, so they see the same numbers;
+ * other pairs and flows get other seeds, so IDs made in the browser don't repeat from run to run.
+ */
+export function runSeed(seed: number, run: RunIdentity): number {
+  // FNV-1a, 32 bits: a tiny, repeatable hash. Not secure, and doesn't need to be.
+  let hash = 0x811c9dc5;
+  for (const char of `${String(seed)}|${run.kind}|${String(run.pair)}|${run.flow}`) {
+    hash = Math.imul(hash ^ (char.codePointAt(0) ?? 0), 0x01000193);
+  }
+  return hash >>> 0;
+}
+
 /**
  * The init script for `context.addInitScript({ content })` (spec C8). It runs in every frame
  * before the page's own scripts. Each document's date starts at `startTime` and advances in real
- * time; the random numbers start from `seed`, so every run on both sides sees the same values.
+ * time. Each document's random numbers come from `seed`, mixed with the document's origin and how
+ * many documents the tab loaded before it, so a reload or the next page gives new numbers, while
+ * a fresh browser context with the same seed gives the same numbers again.
  */
 export function browserControlScript(options: BrowserControlOptions): string {
   checkControlOptions(options);
@@ -123,9 +152,38 @@ const CONTROLS = `(startTime, seed) => {
       return (t ^ (t >>> 14)) >>> 0;
     };
   };
-  // Math.random and crypto each get their own stream, both seeded from seed, so a
-  // page that calls one doesn't change what the other gives.
-  const seeds = generator(seed);
+  // Which page load this is in the tab, counted in sessionStorage: each load gets
+  // its own numbers, so IDs made on one page don't come back on the next. A fresh
+  // browser context starts from 0, so the base and PR runs count alike. Where
+  // sessionStorage can't be used (a sandboxed frame, a data: page), it's 0.
+  let documentNumber = 0;
+  try {
+    const storage = globalThis.sessionStorage;
+    if (storage !== undefined && storage !== null) {
+      const KEY = 'pairrun:documents';
+      documentNumber = Number(storage.getItem(KEY)) || 0;
+      storage.setItem(KEY, String(documentNumber + 1));
+    }
+  } catch {
+    documentNumber = 0;
+  }
+  // Frames from another origin have their own sessionStorage, so their count
+  // starts at 0 too; mixing in the origin keeps their numbers apart.
+  let origin = '';
+  try {
+    origin = String(globalThis.location?.origin ?? '');
+  } catch {
+    origin = '';
+  }
+  let originHash = 0x811c9dc5; // FNV-1a, as in runSeed
+  for (let index = 0; index < origin.length; index++) {
+    originHash = Math.imul(originHash ^ origin.charCodeAt(index), 0x01000193);
+  }
+
+  // Math.random and crypto each get their own stream, both seeded from this
+  // document's seed, so a page that calls one doesn't change what the other gives.
+  const documentSeed = generator(generator(seed ^ originHash)() ^ documentNumber)();
+  const seeds = generator(documentSeed);
   const nextForMath = generator(seeds());
   const nextForCrypto = generator(seeds());
 

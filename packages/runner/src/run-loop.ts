@@ -16,6 +16,9 @@
  * on both sides"). The run is recorded with its error and a screenshot, and
  * the flow's status says what happened: it doesn't run on base (new UI), it
  * fails in the PR, it's broken on both sides, or it fails too often (flaky).
+ * That includes a run that takes too long (RUN_TIMEOUT_MS) and an error from a
+ * Playwright call the flow forgot to `await`, which would otherwise end the
+ * whole process without cleaning up.
  */
 
 import { mkdirSync } from 'node:fs';
@@ -24,7 +27,7 @@ import { join } from 'node:path';
 import { RunCollector, type RunMetrics } from '@pairrun/probes';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 
-import { blockThirdParties, browserControlScript } from './browser-controls.js';
+import { blockThirdParties, browserControlScript, runSeed } from './browser-controls.js';
 import { withStepRecorder, type Flow, type StepTiming, type StorageState } from './flow-api.js';
 import { createSpeedCheck, readStealMs } from './machine.js';
 
@@ -95,8 +98,17 @@ export interface FlowReport {
   readonly runs: Readonly<Record<Side, number>>;
   /** How many of them failed. */
   readonly failures: Readonly<Record<Side, number>>;
-  /** The first failure on each side, warm-ups included. */
+  /**
+   * The first failure on each side, warm-ups included: what the warm-ups
+   * decided (`failed-in-pr`, `new-ui`, `broken`) is shown with this one.
+   */
   readonly firstFailure: Readonly<Partial<Record<Side, RunFailure>>>;
+  /**
+   * The first failure among each side's timing runs: what the timing runs
+   * decided (a `measured` flow's failed PR run, `flaky`) is shown with this
+   * one, not with a warm-up that passed on its retry.
+   */
+  readonly firstTimingFailure: Readonly<Partial<Record<Side, RunFailure>>>;
 }
 
 /** One CPU speed check (C13), run just before a pair. */
@@ -119,6 +131,8 @@ export interface ComparisonOptions {
   readonly outDir?: string;
   /** Called after every run, warm-ups and diagnostic runs included. */
   readonly onRun?: (run: RunRecord) => void;
+  /** How long one run may take, in ms. Default RUN_TIMEOUT_MS. */
+  readonly runTimeoutMs?: number;
 }
 
 export interface ComparisonResult {
@@ -135,10 +149,18 @@ export interface ComparisonResult {
 export const FLAKY_SHARE = 0.1;
 /** Diagnostic runs per side and flow (C11). */
 export const DIAGNOSTIC_RUNS = 2;
-/** Where every page's random numbers start (C8): the same on both sides, in every run. */
+/** Where the random numbers start (C8): each run's seed mixes it with the flow, kind and pair. */
 export const RANDOM_SEED = 20_261_208;
 /** How long any one Playwright action may take before the flow counts as failed. */
 const ACTION_TIMEOUT_MS = 30_000;
+/**
+ * How long one run may take, the flow and its last paint together, before it
+ * counts as failed. A flow waiting on something that never comes (its own
+ * promise, or a page script) would otherwise hang the whole comparison.
+ */
+export const RUN_TIMEOUT_MS = 60_000;
+/** How long waiting for a page's last paint may take after the flow passed. */
+const SETTLE_TIMEOUT_MS = 5_000;
 /** Failure screenshots kept per flow and side, so a broken flow can't fill the disk. */
 const MAX_SCREENSHOTS = 3;
 
@@ -156,6 +178,7 @@ interface FlowState {
   readonly runs: Record<Side, number>;
   readonly failures: Record<Side, number>;
   readonly firstFailure: Partial<Record<Side, RunFailure>>;
+  readonly firstTimingFailure: Partial<Record<Side, RunFailure>>;
   readonly screenshots: Record<Side, number>;
 }
 
@@ -163,8 +186,16 @@ export async function runComparison(options: ComparisonOptions): Promise<Compari
   if (!Number.isInteger(options.pairs) || options.pairs < 2) {
     throw new Error(`pairs must be a whole number of at least 2, got ${String(options.pairs)}`);
   }
+  const strays = catchStrayErrors();
+  try {
+    return await compare(options, strays);
+  } finally {
+    strays.remove();
+  }
+}
+
+async function compare(options: ComparisonOptions, strays: StrayErrors): Promise<ComparisonResult> {
   const startTime = Date.now();
-  const controls = browserControlScript({ startTime, seed: RANDOM_SEED });
   const runs: RunRecord[] = [];
   const speedChecks: SpeedCheckRecord[] = [];
   const speedCheck = createSpeedCheck();
@@ -176,6 +207,7 @@ export async function runComparison(options: ComparisonOptions): Promise<Compari
         runs: { base: 0, pr: 0 },
         failures: { base: 0, pr: 0 },
         firstFailure: {},
+        firstTimingFailure: {},
         screenshots: { base: 0, pr: 0 },
       },
     ]),
@@ -187,6 +219,7 @@ export async function runComparison(options: ComparisonOptions): Promise<Compari
   };
 
   const run = async (flow: Flow, side: Side, kind: RunKind, pair: number): Promise<RunRecord> => {
+    strays.throwIfFatal();
     const state = stateOf(flow);
     const saveScreenshot = state.screenshots[side] < MAX_SCREENSHOTS;
     const record = await runOnce({
@@ -197,14 +230,21 @@ export async function runComparison(options: ComparisonOptions): Promise<Compari
       kind,
       pair,
       sequence: runs.length,
-      controls,
+      // Each run's own seed: the same for base and PR in a pair, different across pairs (C8).
+      controls: browserControlScript({
+        startTime,
+        seed: runSeed(RANDOM_SEED, { flow: flow.name, kind, pair }),
+      }),
       allow: options.allow ?? [],
       ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
       saveScreenshot,
+      timeoutMs: options.runTimeoutMs ?? RUN_TIMEOUT_MS,
+      strays,
     });
     if (record.failure !== undefined) {
       if (record.failure.screenshot !== undefined) state.screenshots[side]++;
       state.firstFailure[side] ??= record.failure;
+      if (kind === 'timing') state.firstTimingFailure[side] ??= record.failure;
     }
     runs.push(record);
     options.onRun?.(record);
@@ -252,6 +292,7 @@ export async function runComparison(options: ComparisonOptions): Promise<Compari
       for (const side of pairOrder(index)) await run(flow, side, 'diagnostic', index);
     }
   }
+  strays.throwIfFatal();
 
   return {
     flows: options.flows.map((flow) => {
@@ -262,6 +303,7 @@ export async function runComparison(options: ComparisonOptions): Promise<Compari
         runs: { ...state.runs },
         failures: { ...state.failures },
         firstFailure: { ...state.firstFailure },
+        firstTimingFailure: { ...state.firstTimingFailure },
       };
     }),
     pairs: options.pairs,
@@ -289,6 +331,79 @@ interface RunOnceArgs {
   readonly allow: readonly string[];
   readonly outDir?: string;
   readonly saveScreenshot: boolean;
+  readonly timeoutMs: number;
+  readonly strays: StrayErrors;
+}
+
+/**
+ * Errors from flow code that nothing awaited, such as a Playwright call a flow
+ * started without `await` that rejects later. Node would end the process on
+ * one, skipping all cleanup (apps left running, or frozen). While a comparison
+ * runs they fail the run they happen in instead, as Playwright Test does.
+ */
+interface StrayErrors {
+  /** Sends stray errors to `fail` until the returned function is called. */
+  capture(fail: (error: unknown) => void): () => void;
+  /** Throws an exception that came between runs, so the comparison stops through its cleanup. */
+  throwIfFatal(): void;
+  /** Gives the errors back to Node's own handling. */
+  remove(): void;
+}
+
+function catchStrayErrors(): StrayErrors {
+  let fail: ((error: unknown) => void) | undefined;
+  let fatal: { readonly error: unknown } | undefined;
+  const onRejection = (reason: unknown): void => {
+    if (fail !== undefined) fail(reason);
+    // Between runs, almost always a call the last run left behind, failing as its page closed.
+    else
+      process.emitWarning(
+        `pairrun: ignored an error from a flow between runs: ${errorMessage(reason)}`,
+      );
+  };
+  const onException = (error: unknown): void => {
+    if (fail !== undefined) fail(error);
+    // Not from inside a run, so not safe to go on: stop at the next run, through cleanup.
+    else fatal ??= { error };
+  };
+  process.on('unhandledRejection', onRejection);
+  process.on('uncaughtException', onException);
+  return {
+    capture(handler) {
+      fail = handler;
+      return () => {
+        if (fail === handler) fail = undefined;
+      };
+    },
+    throwIfFatal() {
+      if (fatal !== undefined) throw fatal.error;
+    },
+    remove() {
+      process.off('unhandledRejection', onRejection);
+      process.off('uncaughtException', onException);
+    },
+  };
+}
+
+/** A promise that rejects after `ms`, and a way to stop its timer. */
+function timeLimit(ms: number, message: string): { promise: Promise<never>; clear: () => void } {
+  let timer: NodeJS.Timeout | undefined;
+  const promise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(message));
+    }, ms);
+  });
+  return {
+    promise,
+    clear: () => {
+      clearTimeout(timer);
+    },
+  };
+}
+
+/** `60 s`, or `0.05 s` for the short limits tests use. */
+function seconds(ms: number): string {
+  return `${String(ms / 1000)} s`;
 }
 
 /** One run of one flow on one side. Only errors from the flow itself are caught. */
@@ -301,6 +416,21 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   const storageState = flow.use.storageState ?? target.storageState;
   const tracing = kind === 'diagnostic' && outDir !== undefined;
   let opened: BrowserContext | undefined;
+  // A stray error during the run fails it: it stops the flow if it's still going,
+  // and it's kept in case it came after the flow finished.
+  const strayErrors: unknown[] = [];
+  let interrupt: (error: unknown) => void = () => undefined;
+  const interrupted = new Promise<never>((_, reject) => {
+    interrupt = reject;
+  });
+  interrupted.catch(() => undefined); // Only ever raced; never an error of its own.
+  const release = args.strays.capture((error) => {
+    strayErrors.push(error);
+    interrupt(error);
+  });
+  let record: Omit<RunRecord, 'metrics' | 'failure'>;
+  let failure: RunFailure | undefined;
+  let metrics: RunMetrics | undefined;
   try {
     const context = await browser.newContext({
       baseURL: target.url,
@@ -317,12 +447,18 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
 
     const steps: StepTiming[] = [];
     const page = await context.newPage();
-    let failure: RunFailure | undefined;
+    const limit = timeLimit(
+      args.timeoutMs,
+      `pairrun: the run timed out after ${seconds(args.timeoutMs)} (the flow, or its page's last paint, never finished)`,
+    );
     try {
-      await withStepRecorder(steps, () =>
-        flow.body({ page, context, browser, baseURL: target.url }),
-      );
-      await settle(context);
+      const body = async (): Promise<void> => {
+        await withStepRecorder(steps, () =>
+          flow.body({ page, context, browser, baseURL: target.url }),
+        );
+        await settle(context);
+      };
+      await Promise.race([body(), limit.promise, interrupted]);
     } catch (error) {
       const screenshot =
         args.saveScreenshot && outDir !== undefined
@@ -332,6 +468,8 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
         message: errorMessage(error),
         ...(screenshot === undefined ? {} : { screenshot }),
       };
+    } finally {
+      limit.clear();
     }
 
     let trace: string | undefined;
@@ -342,14 +480,15 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       await context.tracing.stop({ path: trace });
     }
     const stealAfter = readStealMs();
-    return {
+    if (failure === undefined) metrics = collector.metrics();
+    record = {
       flow: flow.name,
       side,
       kind,
       pair: args.pair,
       sequence: args.sequence,
-      ...(failure === undefined ? { metrics: collector.metrics() } : { failure }),
-      steps,
+      // A copy: a flow that timed out may still be running until its context closes.
+      steps: [...steps],
       duration: performance.now() - started,
       ...(resetMs === undefined ? {} : { resetMs }),
       ...(stealBefore === undefined || stealAfter === undefined
@@ -359,12 +498,22 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       ...(trace === undefined ? {} : { trace }),
     };
   } finally {
+    // Stop listening before the context closes: closing it rejects any call the flow
+    // left without `await` (a waitForResponse that never matched, say), and that
+    // shouldn't fail a run that passed. Those only become warnings.
+    release();
     try {
       await opened?.close();
     } finally {
       await target.afterRun?.();
     }
   }
+  // A stray error that came after the flow passed (while settling) still fails it.
+  if (failure === undefined && strayErrors.length > 0) {
+    failure = { message: errorMessage(strayErrors[0]) };
+  }
+  if (failure !== undefined) return { ...record, failure };
+  return metrics === undefined ? record : { ...record, metrics };
 }
 
 /**
@@ -375,11 +524,16 @@ async function settle(context: BrowserContext): Promise<void> {
   for (const open of context.pages()) {
     if (open.isClosed()) continue;
     // A string, because this package is compiled without the DOM types.
-    await open
-      .evaluate(
-        'new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 0))))',
-      )
-      .catch(() => undefined);
+    const painted = open.evaluate(
+      'new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 0))))',
+    );
+    // A page that never paints (hidden, or stuck in a script) doesn't hold the run up.
+    const limit = timeLimit(SETTLE_TIMEOUT_MS, 'no paint');
+    try {
+      await Promise.race([painted, limit.promise]).catch(() => undefined);
+    } finally {
+      limit.clear();
+    }
   }
 }
 

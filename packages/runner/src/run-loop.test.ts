@@ -1,5 +1,5 @@
 import type { Browser } from '@playwright/test';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { Flow, FlowBody, StorageState } from './flow-api.js';
 import { runComparison, type RunRecord, type SideTarget } from './run-loop.js';
@@ -9,7 +9,10 @@ import { runComparison, type RunRecord, type SideTarget } from './run-loop.js';
  * metrics collector and the third-party blocker. Flows here never touch the
  * page, so no real browser is needed.
  */
-function fakeBrowser(): {
+function fakeBrowser(
+  evaluate: () => Promise<unknown> = () => Promise.resolve(undefined),
+  onClose: () => void = () => undefined,
+): {
   browser: Browser;
   contexts: { options: Record<string, unknown>; closed: boolean }[];
 } {
@@ -20,7 +23,7 @@ function fakeBrowser(): {
       contexts.push(record);
       const page = {
         isClosed: () => record.closed,
-        evaluate: () => Promise.resolve(undefined),
+        evaluate,
         screenshot: () => Promise.resolve(Buffer.alloc(0)),
       };
       return Promise.resolve({
@@ -32,9 +35,13 @@ function fakeBrowser(): {
         newPage: () => Promise.resolve(page),
         pages: () => [page],
         tracing: { start: () => Promise.resolve(), stop: () => Promise.resolve() },
-        close: () => {
+        close: async () => {
           record.closed = true;
-          return Promise.resolve();
+          onClose();
+          // Closing takes a moment, as in a real browser.
+          await new Promise((done) => {
+            setTimeout(done, 5);
+          });
         },
       });
     },
@@ -54,6 +61,10 @@ const failOn =
   (side: 'base' | 'pr'): FlowBody =>
   ({ baseURL }) =>
     baseURL.includes(side) ? Promise.reject(new Error(`no button on ${side}`)) : Promise.resolve();
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe('runComparison', () => {
   it('runs warm-ups, ABBA timing pairs and diagnostic runs, with hooks around each', async () => {
@@ -198,6 +209,158 @@ describe('runComparison', () => {
     expect(result.runs.some((r) => r.kind === 'diagnostic')).toBe(false);
     const last = result.runs.at(-1);
     expect(last?.kind === 'timing' && last.failure !== undefined).toBe(true);
+  });
+
+  it("shows a timing run's failure for what the timing runs decide, not a warm-up hiccup", async () => {
+    const { browser } = fakeBrowser();
+    let prRuns = 0;
+    // The PR's first warm-up fails, its retry passes; then one timing run fails.
+    const body: FlowBody = ({ baseURL }) => {
+      if (!baseURL.includes('pr')) return Promise.resolve();
+      prRuns++;
+      if (prRuns === 1) return Promise.reject(new Error('warm-up hiccup'));
+      if (prRuns === 4) return Promise.reject(new Error('real failure'));
+      return Promise.resolve();
+    };
+    const result = await runComparison({
+      browser,
+      flows: [flow('home', body)],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+      pairs: 10,
+    });
+    const [report] = result.flows;
+    expect(report?.status).toBe('measured');
+    expect(report?.failures).toEqual({ base: 0, pr: 1 });
+    expect(report?.firstFailure.pr?.message).toBe('warm-up hiccup');
+    expect(report?.firstTimingFailure).toEqual({ pr: { message: 'real failure' } });
+  });
+
+  it('fails a run that takes too long, and closes its browser context', async () => {
+    const { browser, contexts } = fakeBrowser();
+    const result = await runComparison({
+      browser,
+      flows: [flow('stuck', () => new Promise<void>(() => undefined))],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+      pairs: 2,
+      runTimeoutMs: 20,
+    });
+    expect(result.flows[0]?.status).toBe('broken');
+    expect(result.flows[0]?.firstFailure.base?.message).toMatch(/run timed out after 0.02 s/);
+    expect(contexts.every((c) => c.closed)).toBe(true);
+  });
+
+  it("doesn't wait forever for a page's last paint", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // Every page hangs when asked for its last paint.
+    const { browser } = fakeBrowser(() => new Promise(() => undefined));
+    const state = { done: false };
+    const comparison = runComparison({
+      browser,
+      flows: [flow('home', pass)],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+      pairs: 2,
+      diagnosticRuns: 0,
+    }).finally(() => {
+      state.done = true;
+    });
+    while (!state.done) await vi.advanceTimersByTimeAsync(5_000);
+    const result = await comparison;
+    // Six runs, each one waiting 5 s for its paint, well inside the 60 s run limit: all passed.
+    expect(result.runs).toHaveLength(6);
+    expect(result.runs.every((r) => r.failure === undefined)).toBe(true);
+  });
+
+  it('fails the current run on an error nothing awaited, instead of ending the process', async () => {
+    const { browser, contexts } = fakeBrowser();
+    // Vitest's own handlers would report the stray errors as test failures:
+    // set them aside so only pairrun's see them, as in a real run.
+    const vitestHandlers = {
+      unhandledRejection: process.listeners('unhandledRejection'),
+      uncaughtException: process.listeners('uncaughtException'),
+    };
+    process.removeAllListeners('unhandledRejection');
+    process.removeAllListeners('uncaughtException');
+    try {
+      const wait = (): Promise<void> =>
+        new Promise((done) => {
+          setTimeout(done, 50);
+        });
+      const result = await runComparison({
+        browser,
+        flows: [
+          // A Playwright call started without `await`, failing later.
+          flow('forgot await', ({ baseURL }) => {
+            if (baseURL.includes('pr')) void Promise.reject(new Error('no button on pr'));
+            return wait();
+          }),
+          // An event handler that throws.
+          flow('throws in a callback', ({ baseURL }) => {
+            if (baseURL.includes('pr')) {
+              setTimeout(() => {
+                throw new Error('handler broke');
+              }, 0);
+            }
+            return wait();
+          }),
+        ],
+        sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+        pairs: 2,
+      });
+      expect(result.flows.map((f) => [f.name, f.status, f.firstFailure.pr?.message])).toEqual([
+        ['forgot await', 'failed-in-pr', 'no button on pr'],
+        ['throws in a callback', 'failed-in-pr', 'handler broke'],
+      ]);
+      expect(contexts.every((c) => c.closed)).toBe(true);
+      // The handlers are gone once the comparison ends.
+      expect(process.listenerCount('unhandledRejection')).toBe(0);
+      expect(process.listenerCount('uncaughtException')).toBe(0);
+    } finally {
+      for (const listener of vitestHandlers.unhandledRejection) {
+        process.on('unhandledRejection', listener);
+      }
+      for (const listener of vitestHandlers.uncaughtException) {
+        process.on('uncaughtException', listener);
+      }
+    }
+  });
+
+  it("doesn't fail a passed run when closing its page rejects a call nothing awaited", async () => {
+    // A real context's close rejects every call still waiting, such as a
+    // waitForResponse that never matched, while the close is still going on.
+    const waiting: (() => void)[] = [];
+    const { browser } = fakeBrowser(undefined, () => {
+      for (const reject of waiting.splice(0)) reject();
+    });
+    const handlers = process.listeners('unhandledRejection');
+    const warnings = process.listeners('warning');
+    process.removeAllListeners('unhandledRejection');
+    process.removeAllListeners('warning');
+    const warned: string[] = [];
+    process.on('warning', (warning) => warned.push(warning.message));
+    try {
+      const result = await runComparison({
+        browser,
+        flows: [
+          flow('home', () => {
+            void new Promise<void>((_, reject) => {
+              waiting.push(() => {
+                reject(new Error('page.waitForResponse: Target page has been closed'));
+              });
+            });
+            return Promise.resolve();
+          }),
+        ],
+        sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
+        pairs: 2,
+        diagnosticRuns: 0,
+      });
+      expect(result.runs.every((r) => r.failure === undefined)).toBe(true);
+      expect(warned.some((m) => m.includes('Target page has been closed'))).toBe(true);
+    } finally {
+      process.removeAllListeners('warning');
+      for (const listener of handlers) process.on('unhandledRejection', listener);
+      for (const listener of warnings) process.on('warning', listener);
+    }
   });
 
   it('refuses fewer than 2 pairs', async () => {

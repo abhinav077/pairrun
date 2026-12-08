@@ -76,10 +76,20 @@ export async function runStep<T>(title: string, body: () => T | Promise<T>): Pro
   }
 }
 
+/**
+ * `test.describe`, in the forms Playwright documents: with a title, without
+ * one, or with a title and details (tags, annotations), which pairrun ignores.
+ */
+export interface DescribeFunction {
+  (title: string, body: () => void): void;
+  (body: () => void): void;
+  (title: string, details: unknown, body: () => void): void;
+}
+
 export interface TestFunction {
   (title: string, body: FlowBody): void;
   step: <T>(title: string, body: () => T | Promise<T>) => Promise<T>;
-  describe: (title: string, body: () => void) => void;
+  describe: DescribeFunction;
   use: (options: Readonly<Record<string, unknown>>) => void;
 }
 
@@ -138,16 +148,26 @@ export function createTestFunction(target: () => FlowTarget | undefined): TestFu
 
   test.step = runStep;
 
-  test.describe = (title: string, body: () => void): void => {
-    titles.push(title);
+  const describe = (...args: unknown[]): void => {
+    // describe(body), describe(title, body) or describe(title, details, body).
+    const title = typeof args[0] === 'string' ? args[0] : undefined;
+    const body = args.at(-1);
+    if (args.length === 0 || args.length > 3 || typeof body !== 'function') {
+      throw new Error(
+        `pairrun: test.describe(${title === undefined ? '' : `"${title}"`}…) needs a function body (in ${currentFile()})`,
+      );
+    }
+    // A describe without a title groups its tests without adding to their names.
+    if (title !== undefined) titles.push(title);
     groups.push({});
     try {
-      body();
+      (body as () => void)();
     } finally {
-      titles.pop();
+      if (title !== undefined) titles.pop();
       groups.pop();
     }
   };
+  test.describe = describe;
 
   test.use = (options: Readonly<Record<string, unknown>>): void => {
     const current = target();
@@ -177,6 +197,9 @@ export function createTestFunction(target: () => FlowTarget | undefined): TestFu
   }
   for (const name of ['beforeEach', 'afterEach', 'beforeAll', 'afterAll', 'setTimeout', 'info']) {
     Object.defineProperty(test, name, { value: unsupported(name) });
+  }
+  for (const name of ['configure', 'serial', 'parallel', 'only', 'skip', 'fixme']) {
+    Object.defineProperty(describe, name, { value: unsupported(`describe.${name}`) });
   }
   return test;
 }

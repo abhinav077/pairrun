@@ -276,6 +276,77 @@ export function isolateModel(
   };
 }
 
+/** The noise study's changes to a Compose model (study.ts). */
+export interface StudyRewrite {
+  /** Every service runs on these CPUs (`cpuset`), e.g. `2,3`. */
+  readonly cpuset?: string;
+  /** The database service, whose data folder becomes a `tmpfs` when `ramDisk` is set. */
+  readonly databaseService?: string;
+  readonly ramDisk?: boolean;
+  /** Health checks every second while starting (`start_interval`), then once an hour. */
+  readonly quietHealthchecks?: boolean;
+}
+
+/** How long a container may take to become healthy under quiet health checks: longer than `up` waits. */
+const QUIET_START_PERIOD = '10m0s';
+const QUIET_INTERVAL = '1h0m0s';
+
+/**
+ * Applies the noise study's settings to an isolated model. A pure function, like isolateModel;
+ * with no settings the model comes back as it is.
+ */
+export function studyModel(model: ComposeModel, rewrite: StudyRewrite): ComposeModel {
+  const services = Object.fromEntries(
+    Object.entries(model.services).map(([name, service]) => {
+      let next: ComposeService = service;
+      if (rewrite.cpuset !== undefined) next = { ...next, cpuset: rewrite.cpuset };
+      if (rewrite.ramDisk === true && name === rewrite.databaseService) next = inMemoryData(next);
+      if (rewrite.quietHealthchecks === true) next = quietHealthcheck(next);
+      return [name, next];
+    }),
+  );
+  return { ...model, services };
+}
+
+/** The database's data folder as a `tmpfs` instead of whatever held it. */
+function inMemoryData(service: ComposeService): ComposeService {
+  const dataFolder = postgresDataFolder(service);
+  const mounts = service.volumes ?? [];
+  const holdsData = (mount: unknown): boolean =>
+    isRecord(mount) &&
+    typeof mount['target'] === 'string' &&
+    holdsDatabaseData(mount['target'], dataFolder);
+  const kept = mounts.filter((mount) => !holdsData(mount));
+  const replaced = mounts.flatMap((mount) =>
+    holdsData(mount) && isRecord(mount) ? [{ type: 'tmpfs', target: mount['target'] }] : [],
+  );
+  if (replaced.length === 0 && service.environment?.['PGDATA'] == null) {
+    // Postgres 18's image keeps its data in a different folder than 17's; guessing would put the
+    // RAM disk where nothing is written, and the study would record a switch that did nothing.
+    throw new Error(
+      `ramdisk=on: the database service mounts nothing at its data folder and doesn't set PGDATA, so pairrun can't tell where its data is. Add a volume for the data folder, or set PGDATA.`,
+    );
+  }
+  const tmpfs = replaced.length > 0 ? replaced : [{ type: 'tmpfs', target: dataFolder }];
+  return { ...service, volumes: [...kept, ...tmpfs] };
+}
+
+/** A health check that runs every second (or its own interval) while starting, then hourly. */
+function quietHealthcheck(service: ComposeService): ComposeService {
+  const check = service['healthcheck'];
+  if (!isRecord(check) || check['disable'] === true) return service;
+  const interval = typeof check['interval'] === 'string' ? check['interval'] : '1s';
+  return {
+    ...service,
+    healthcheck: {
+      ...check,
+      start_interval: check['start_interval'] ?? interval,
+      start_period: QUIET_START_PERIOD,
+      interval: QUIET_INTERVAL,
+    },
+  };
+}
+
 /** Throws a plain error when the model has no service by this name. */
 function requireService(model: ComposeModel, service: string, what: string, fix: string): void {
   if (Object.hasOwn(model.services, service)) return;
@@ -1031,6 +1102,23 @@ async function setPaused(
     'Check that the app is still running (docker ps).',
     unchanged,
   );
+}
+
+/**
+ * The main process id of a running container, as this machine sees it (`docker inspect`), or
+ * undefined when docker can't say. Used to find the container's cgroup (D1.7).
+ */
+export async function containerPid(
+  id: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<number | undefined> {
+  const result = await runDocker(
+    ['inspect', '--type', 'container', '--format', '{{.State.Pid}}', id],
+    { env, scrub: unchanged, timeoutMs: FREEZE_TIMEOUT_MS, keepStdout: true },
+  );
+  if (!succeeded(result)) return undefined;
+  const pid = Number(result.stdout.trim());
+  return Number.isInteger(pid) && pid > 0 ? pid : undefined;
 }
 
 /** Whether each container is paused (`docker inspect`), or undefined when docker can't say. */

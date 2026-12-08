@@ -309,6 +309,38 @@ export async function blockThirdParties(
   };
 }
 
+/** The part of a Playwright BrowserContext watchUnresolvedHosts uses (tests pass a fake). */
+export interface FailingRequestsContext {
+  on(
+    event: 'requestfailed',
+    listener: (request: { url(): string; failure(): { errorText: string } | null }) => void,
+  ): unknown;
+}
+
+/**
+ * For `block: dns` (noise study, study.ts): Chrome itself can't resolve other sites' names, so
+ * nothing is routed; this only lists the hosts whose requests failed for that reason, the same
+ * way blockThirdParties lists the ones it answered.
+ */
+export function watchUnresolvedHosts(context: FailingRequestsContext): ThirdPartyBlocker {
+  const hosts = new Set<string>();
+  let requests = 0;
+  context.on('requestfailed', (request) => {
+    if (request.failure()?.errorText.includes('ERR_NAME_NOT_RESOLVED') !== true) return;
+    const url = URL.parse(request.url());
+    if (url === null) return;
+    hosts.add(url.hostname);
+    requests++;
+  });
+  return { blockedHosts: () => [...hosts].sort(), blockedRequests: () => requests };
+}
+
+/** Blocks nothing (`block: off`, noise study only). */
+export const NOTHING_BLOCKED: ThirdPartyBlocker = {
+  blockedHosts: () => [],
+  blockedRequests: () => 0,
+};
+
 /** True when `hostname` (no port) matches one of the allow patterns. */
 export function hostAllowed(hostname: string, allow: readonly string[]): boolean {
   const host = hostname.toLowerCase();

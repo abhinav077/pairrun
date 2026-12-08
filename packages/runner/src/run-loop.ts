@@ -27,9 +27,18 @@ import { join } from 'node:path';
 import { RunCollector, type RunMetrics } from '@pairrun/probes';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 
-import { blockThirdParties, browserControlScript, runSeed } from './browser-controls.js';
+import {
+  NOTHING_BLOCKED,
+  blockThirdParties,
+  browserControlScript,
+  runSeed,
+  watchUnresolvedHosts,
+  type ThirdPartyBlocker,
+} from './browser-controls.js';
+import { cpuDeltaMs, rendererSnapshot, type CpuSnapshot } from './cpu-time.js';
 import { withStepRecorder, type Flow, type StepTiming, type StorageState } from './flow-api.js';
 import { createSpeedCheck, readStealMs } from './machine.js';
+import type { BlockMode } from './study.js';
 
 export type Side = 'base' | 'pr';
 export type RunKind = 'warm-up' | 'timing' | 'diagnostic';
@@ -48,6 +57,11 @@ export interface SideTarget {
   readonly beforeRun?: () => Promise<{ readonly resetMs?: number }>;
   /** Called after every run: freeze the app again (C10). */
   readonly afterRun?: () => Promise<void>;
+  /**
+   * The app's CPU time so far (D1.7), read just before and just after each flow; the
+   * difference is the run's server CPU time. undefined when it can't be read.
+   */
+  readonly serverCpu?: () => CpuSnapshot | undefined;
 }
 
 export interface RunFailure {
@@ -127,6 +141,12 @@ export interface ComparisonOptions {
   readonly diagnosticRuns?: number;
   /** Hosts never blocked, from `network.allow` (C12). */
   readonly allow?: readonly string[];
+  /**
+   * How other sites are kept out (C12; study.ts). Both comparisons pass `dns` and launch the
+   * browser with hostResolverRules(), which `dns` needs. Default `route`, which works with any
+   * browser.
+   */
+  readonly block?: BlockMode;
   /** Where screenshots and traces are saved. Nothing is saved when it's missing. */
   readonly outDir?: string;
   /** Called after every run, warm-ups and diagnostic runs included. */
@@ -242,6 +262,7 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
         seed: runSeed(RANDOM_SEED, { flow: flow.name, kind, pair }),
       }),
       allow: options.allow ?? [],
+      block: options.block ?? 'route',
       ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
       saveScreenshot,
       timeoutMs: options.runTimeoutMs ?? RUN_TIMEOUT_MS,
@@ -338,6 +359,7 @@ interface RunOnceArgs {
   readonly sequence: number;
   readonly controls: string;
   readonly allow: readonly string[];
+  readonly block: BlockMode;
   readonly outDir?: string;
   readonly saveScreenshot: boolean;
   readonly timeoutMs: number;
@@ -499,6 +521,7 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   let record: Omit<RunRecord, 'metrics' | 'failure'>;
   let failure: RunFailure | undefined;
   let metrics: RunMetrics | undefined;
+  let work: { mainThreadCpu?: number | undefined; serverCpu?: number | undefined } = {};
   try {
     const context = await browser.newContext({
       baseURL: target.url,
@@ -508,13 +531,16 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     context.setDefaultTimeout(ACTION_TIMEOUT_MS);
     // The fixed date and seeds go first, so they're in place before any other script runs.
     await context.addInitScript({ content: args.controls });
-    const blocker = await blockThirdParties(context, { appOrigin: origin, allow: args.allow });
+    const blocker = await keepOutOtherSites(context, args.block, origin, args.allow);
     const collector = new RunCollector(origin);
     await collector.attach(context);
     if (tracing) await context.tracing.start({ screenshots: true, snapshots: true });
 
     const steps: StepTiming[] = [];
     const page = await context.newPage();
+    // The work metrics (D1.6, D1.7), read around the flow and its last paint only.
+    const rendererBefore = rendererSnapshot();
+    const serverBefore = target.serverCpu?.();
     const limit = timeLimit(
       args.timeoutMs,
       `pairrun: the run timed out after ${seconds(args.timeoutMs)} (the flow, or its page's last paint, never finished)`,
@@ -527,6 +553,10 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
         await settle(context);
       };
       await Promise.race([body(), limit.promise, interrupted]);
+      work = {
+        mainThreadCpu: cpuDeltaMs(rendererBefore, rendererSnapshot()),
+        serverCpu: cpuDeltaMs(serverBefore, target.serverCpu?.()),
+      };
     } catch (error) {
       const screenshot =
         args.saveScreenshot && outDir !== undefined
@@ -548,7 +578,14 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       await context.tracing.stop({ path: trace });
     }
     const stealAfter = readStealMs();
-    if (failure === undefined) metrics = collector.metrics();
+    if (failure === undefined) {
+      const { mainThreadCpu, serverCpu } = work;
+      metrics = {
+        ...collector.metrics(),
+        ...(mainThreadCpu === undefined ? {} : { mainThreadCpu }),
+        ...(serverCpu === undefined ? {} : { serverCpu }),
+      };
+    }
     record = {
       flow: flow.name,
       side,
@@ -585,6 +622,18 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   }
   if (failure !== undefined) return { ...record, failure };
   return metrics === undefined ? record : { ...record, metrics };
+}
+
+/** Keeps other sites out of a run's context the way `block` says (C12; study.ts). */
+export async function keepOutOtherSites(
+  context: BrowserContext,
+  block: BlockMode,
+  appOrigin: string,
+  allow: readonly string[],
+): Promise<ThirdPartyBlocker> {
+  if (block === 'route') return blockThirdParties(context, { appOrigin, allow });
+  if (block === 'dns') return watchUnresolvedHosts(context);
+  return NOTHING_BLOCKED;
 }
 
 /**

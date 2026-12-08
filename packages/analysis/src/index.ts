@@ -16,6 +16,13 @@ export {
   type TimingMetricName,
   type TimingResult,
 } from './analyze-comparison.js';
+export {
+  CHECKPOINTS,
+  DEFAULT_FLOORS,
+  DEFAULT_PAIRS,
+  NOISE_MULTIPLIER,
+  PRIVATE_REPO,
+} from './defaults.js';
 export { describeDrift, findDrift, type Drift } from './drift.js';
 export {
   flakySide,
@@ -26,3 +33,18 @@ export {
   type FlowStatus,
   type RunFailureInfo,
 } from './flow-issues.js';
+export {
+  formatNoiseReport,
+  formatSpread,
+  noiseReport,
+  quantile,
+  REPORT_CHECKPOINTS,
+  type MetricNoise,
+  type NoiseGroup,
+  type NoiseInput,
+  type NoiseReport,
+  type NoiseReportOptions,
+  type NoiseRun,
+  type SettingEffect,
+  type VerdictCounts,
+} from './noise-report.js';

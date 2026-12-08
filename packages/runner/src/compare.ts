@@ -10,6 +10,7 @@
 
 import { launchBrowser } from './browser.js';
 import { loadFlows } from './load-flows.js';
+import { hostResolverRules } from './study.js';
 import { runComparison, type ComparisonResult, type RunRecord } from './run-loop.js';
 
 export interface CompareOptions {
@@ -39,7 +40,12 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
   signal?.throwIfAborted();
   // pairrun handles Ctrl-C itself when it's given a signal, the same way for
   // both modes, instead of letting Playwright end the whole process.
-  const { browser, description } = await launchBrowser({ handleSignals: signal === undefined });
+  // Other sites are blocked by name (C12): everything but the two apps' hosts and --allow.
+  const appHosts = [options.baseUrl, options.prUrl].map((url) => new URL(url).hostname);
+  const { browser, description } = await launchBrowser({
+    handleSignals: signal === undefined,
+    args: [hostResolverRules([...new Set([...appHosts, ...(options.allow ?? [])])])],
+  });
   const closeBrowser = (): void => {
     void browser.close();
   };
@@ -51,6 +57,7 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
       flows,
       sides: { base: { url: options.baseUrl }, pr: { url: options.prUrl } },
       pairs: options.pairs,
+      block: 'dns',
       ...(options.allow === undefined ? {} : { allow: options.allow }),
       ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
       ...(options.onRun === undefined ? {} : { onRun: options.onRun }),

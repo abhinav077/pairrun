@@ -43,3 +43,11 @@ export {
   type SideTarget,
   type SpeedCheckRecord,
 } from './run-loop.js';
+export {
+  DEFAULT_STUDY,
+  parseStudy,
+  studyLabel,
+  type BlockMode,
+  type CpuSplit,
+  type StudySettings,
+} from './study.js';

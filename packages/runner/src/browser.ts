@@ -19,11 +19,18 @@ export interface LaunchOptions {
    * runs before it exits.
    */
   readonly handleSignals?: boolean;
+  /** Extra Chrome flags (the noise study's `block: dns`). */
+  readonly args?: readonly string[];
 }
 
 export async function launchBrowser(options: LaunchOptions = {}): Promise<LaunchedBrowser> {
   const signals = options.handleSignals ?? true;
-  const launch = { handleSIGINT: signals, handleSIGTERM: signals, handleSIGHUP: signals };
+  const launch = {
+    handleSIGINT: signals,
+    handleSIGTERM: signals,
+    handleSIGHUP: signals,
+    ...(options.args === undefined ? {} : { args: [...options.args] }),
+  };
   try {
     const browser = await chromium.launch(launch);
     return { browser, description: `chromium ${browser.version()}` };

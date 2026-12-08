@@ -31,6 +31,13 @@ export interface RunMetrics {
   readonly cls: number;
   readonly fcp?: number;
   readonly ttfb?: number;
+  /**
+   * Main-thread CPU time of the run's pages, in ms (D1.6): set by the runner, Linux only.
+   * Counts work, not waiting.
+   */
+  readonly mainThreadCpu?: number;
+  /** The app server's CPU time during the run, in ms (D1.7): set by the runner, Linux only. */
+  readonly serverCpu?: number;
   /** Number of requests the pages made. */
   readonly requests: number;
   /** Normalised `METHOD url` of each request, in order (D2.1). */

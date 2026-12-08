@@ -20,6 +20,8 @@ import {
   type Verdict,
 } from '@pairrun/stats';
 
+import { DEFAULT_FLOORS } from './defaults.js';
+
 import { describeDrift, findDrift } from './drift.js';
 import { flowIssues, type FlowIssue, type FlowOutcome } from './flow-issues.js';
 
@@ -35,11 +37,11 @@ export interface SampleRun {
   readonly metrics: RunMetrics;
 }
 
-export type TimingMetricName = 'LCP' | 'CLS' | 'FCP' | 'TTFB';
+export type TimingMetricName = 'LCP' | 'CLS' | 'FCP' | 'TTFB' | 'Main-thread CPU' | 'Server CPU';
 
 interface TimingMetricSpec {
   readonly name: TimingMetricName;
-  readonly key: 'lcp' | 'cls' | 'fcp' | 'ttfb';
+  readonly key: 'lcp' | 'cls' | 'fcp' | 'ttfb' | 'mainThreadCpu' | 'serverCpu';
   readonly scale: Scale;
   readonly unit: 'ms' | 'score';
   readonly blocking: boolean;
@@ -47,12 +49,45 @@ interface TimingMetricSpec {
   readonly floor: number;
 }
 
-/** The metrics M2 measures. LCP and CLS block; FCP and TTFB are helpers. */
+/**
+ * The timing metrics. LCP and CLS block; FCP and TTFB are helpers; the two CPU times are the
+ * "work" metrics (D1.6, D1.7), which never block in V0 and are missing off Linux.
+ */
 export const TIMING_METRICS: readonly TimingMetricSpec[] = [
-  { name: 'LCP', key: 'lcp', scale: 'log', unit: 'ms', blocking: true, floor: 5 },
-  { name: 'CLS', key: 'cls', scale: 'diff', unit: 'score', blocking: true, floor: 0.02 },
-  { name: 'FCP', key: 'fcp', scale: 'log', unit: 'ms', blocking: false, floor: 10 },
-  { name: 'TTFB', key: 'ttfb', scale: 'log', unit: 'ms', blocking: false, floor: 10 },
+  { name: 'LCP', key: 'lcp', scale: 'log', unit: 'ms', blocking: true, floor: DEFAULT_FLOORS.LCP },
+  {
+    name: 'CLS',
+    key: 'cls',
+    scale: 'diff',
+    unit: 'score',
+    blocking: true,
+    floor: DEFAULT_FLOORS.CLS,
+  },
+  { name: 'FCP', key: 'fcp', scale: 'log', unit: 'ms', blocking: false, floor: DEFAULT_FLOORS.FCP },
+  {
+    name: 'TTFB',
+    key: 'ttfb',
+    scale: 'log',
+    unit: 'ms',
+    blocking: false,
+    floor: DEFAULT_FLOORS.TTFB,
+  },
+  {
+    name: 'Main-thread CPU',
+    key: 'mainThreadCpu',
+    scale: 'log',
+    unit: 'ms',
+    blocking: false,
+    floor: DEFAULT_FLOORS['Main-thread CPU'],
+  },
+  {
+    name: 'Server CPU',
+    key: 'serverCpu',
+    scale: 'log',
+    unit: 'ms',
+    blocking: false,
+    floor: DEFAULT_FLOORS['Server CPU'],
+  },
 ];
 
 export interface TimingResult {

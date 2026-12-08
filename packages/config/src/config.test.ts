@@ -373,11 +373,12 @@ describe('parseConfig: wrong values', () => {
         'version: 1',
         'app:',
         '  start: npm start',
+        '  services: docker-compose.db.yml',
         '  database:',
         '    url_env: DB_URL',
         'flows: [a]',
       ],
-      'pairrun.yml:4:3: app.database.service is required: name the Postgres service in the Compose file, like service: db',
+      'pairrun.yml:5:3: app.database.service is required: name the Postgres service in the Compose file, like service: db',
     ],
     [
       'url_env that is not a variable name',
@@ -385,12 +386,13 @@ describe('parseConfig: wrong values', () => {
         'version: 1',
         'app:',
         '  start: npm start',
+        '  services: docker-compose.db.yml',
         '  database:',
         '    service: db',
         '    url_env: database-url',
         'flows: [a.spec.ts]',
       ],
-      'pairrun.yml:6:14: app.database.url_env must be an environment variable name, like DATABASE_URL (letters, digits and _, not starting with a digit), not "database-url"',
+      'pairrun.yml:7:14: app.database.url_env must be an environment variable name, like DATABASE_URL (letters, digits and _, not starting with a digit), not "database-url"',
     ],
     [
       'flows that are not a list',
@@ -411,6 +413,27 @@ describe('parseConfig: wrong values', () => {
       'memory that is not true or false',
       [...MINIMAL.slice(0, 4), '  - file: perf/home.spec.ts', '    memory: yes'],
       'pairrun.yml:6:13: flows[0].memory must be true or false, not "yes"',
+    ],
+    [
+      'database without services in commands mode',
+      [
+        'version: 1',
+        'app:',
+        '  start: npm start',
+        '  database: { service: db }',
+        'flows: [a.spec.ts]',
+      ],
+      'pairrun.yml:4:3: app.database needs app.services: the Compose file that runs the database, like services: docker-compose.db.yml',
+    ],
+    [
+      'flow file with a wildcard',
+      ['version: 1', 'app:', '  start: npm start', 'flows: [perf/*.spec.ts]'],
+      'pairrun.yml:4:9: flows[0] has a wildcard (*, ? or [) in "perf/*.spec.ts": list each flow file by name, like perf/home.spec.ts',
+    ],
+    [
+      'flow file that is a URL',
+      ['version: 1', 'app:', '  start: npm start', 'flows: [{ file: "https://shop.test/cart" }]'],
+      'pairrun.yml:4:17: flows[0].file is a URL ("https://shop.test/cart"), not a file: for a page, use url: with its path, like - url: /products',
     ],
     [
       'auth without setup',
@@ -602,6 +625,39 @@ describe('parseConfig: the file as a whole', () => {
     expect(problems(text)).toEqual([
       'pairrun.yml:7:11: network.allow[0] starts with *, so YAML reads it as an alias: put it in quotes, like "*.example.com"',
       'pairrun.yml:9:5: ignore[0] starts with *, so YAML reads it as an alias: put it in quotes, like "**/*.md"',
+    ]);
+  });
+
+  it('says aliases to an anchor are not supported', () => {
+    const text = file(
+      'version: 1',
+      'app:',
+      '  start: npm start',
+      'flows:',
+      '  - &home { file: perf/home.spec.ts }',
+      '  - *home',
+    );
+    expect(problems(text)).toEqual([
+      "pairrun.yml:6:5: flows[1] is a YAML alias (*home); aliases aren't supported in pairrun.yml: write the value out",
+    ]);
+  });
+
+  it('reports a flow listed twice at its second entry', () => {
+    const text = file(
+      'version: 1',
+      'app:',
+      '  start: npm start',
+      'flows:',
+      '  - perf/home.spec.ts',
+      '  - url: /cart',
+      '  - file: ./perf/home.spec.ts',
+      '    memory: true',
+      '  - url: /cart',
+      '  - url: /cart?step=2',
+    );
+    expect(problems(text)).toEqual([
+      'pairrun.yml:7:5: flows[2] repeats flows[0]: list each flow once',
+      'pairrun.yml:9:5: flows[3] repeats flows[1]: list each flow once',
     ]);
   });
 

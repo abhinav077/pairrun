@@ -10,6 +10,8 @@
  * doesn't act on yet come back as plain-English `notes`.
  */
 
+import { posix } from 'node:path';
+
 import {
   isAlias,
   isMap,
@@ -160,7 +162,7 @@ export class ConfigFileError extends Error {
 export function parseConfig(text: string, fileName: string = CONFIG_FILE): PairrunConfig {
   const lines = new LineCounter();
   const doc = parseDocument(text, { prettyErrors: false, uniqueKeys: true, lineCounter: lines });
-  const reader = new Reader(lines);
+  const reader = new Reader(lines, doc);
   const config = readDocument(reader, doc);
   if (config === undefined || reader.problems.length > 0) {
     throw new ConfigFileError(reader.problems, fileName);
@@ -270,9 +272,11 @@ interface Entry {
 class Reader {
   readonly problems: ConfigProblem[] = [];
   readonly #lines: LineCounter;
+  readonly #doc: Document.Parsed;
 
-  constructor(lines: LineCounter) {
+  constructor(lines: LineCounter, doc: Document.Parsed) {
     this.#lines = lines;
+    this.#doc = doc;
   }
 
   /** Records a problem, pointing at `node` when it has a place in the file. */
@@ -289,9 +293,17 @@ class Reader {
   /** Records that a value isn't what its setting needs, and shows what was found. */
   wrongValue(entry: Entry, expected: string): void {
     const value = entry.value;
-    if (isAlias(value)) {
-      // An unquoted value that starts with * (like *.example.com or **/*.md) is
-      // a YAML alias, not text. pairrun.yml has no use for aliases, so it's a slip.
+    if (isAlias(value) && value.resolve(this.#doc) !== undefined) {
+      // A real alias to an anchor (&name) set earlier in the file: meant, but
+      // not supported, because every value must be readable where it stands.
+      this.report(
+        entry.path,
+        `is a YAML alias (*${value.source}); aliases aren't supported in ${CONFIG_FILE}: write the value out`,
+        value,
+      );
+    } else if (isAlias(value)) {
+      // An unquoted value that starts with * (like *.example.com or **/*.md) with
+      // no anchor of that name is a slip: it was meant as text.
       const quoted = JSON.stringify(`*${value.source}`);
       this.report(
         entry.path,
@@ -541,7 +553,18 @@ function readCommandsApp(
   }
   const start = r.text(startEntry, 'a shell command, like npm start');
   const build = r.text(app.get('build'), 'a shell command, like npm run build');
-  const services = readRelativePath(r, app.get('services'));
+  const servicesEntry = app.get('services');
+  const services = readRelativePath(r, servicesEntry);
+  const database = app.get('database');
+  if (database !== undefined && servicesEntry === undefined) {
+    // In commands mode the database runs from app.services; without it there's
+    // nothing to start, and the run would fail only after both builds.
+    r.report(
+      database.path,
+      'needs app.services: the Compose file that runs the database, like services: docker-compose.db.yml',
+      database.at,
+    );
+  }
   // Read only so a wrong value is still caught: pairrun picks the ports itself.
   const port = r.wholeNumber(app.get('port'), 1, 65_535);
   if (start === undefined) return undefined;
@@ -622,13 +645,54 @@ function readFlows(r: Reader, entry: Entry | undefined): FlowEntry[] | undefined
     r.report(entry.path, 'must list at least one flow, like [perf/home.spec.ts]', entry.value);
     return undefined;
   }
-  return items.map((item) => readFlow(r, item)).filter(isDefined);
+  const flows: FlowEntry[] = [];
+  const seen = new Map<string, Entry>();
+  for (const item of items) {
+    const flow = readFlow(r, item);
+    if (flow === undefined) continue;
+    // Compare file paths as the runner would open them, so ./a.spec.ts is a.spec.ts.
+    const key = flow.kind === 'file' ? `file ${posix.normalize(flow.file)}` : `url ${flow.url}`;
+    const first = seen.get(key);
+    if (first === undefined) {
+      seen.set(key, item);
+      flows.push(flow);
+    } else {
+      r.report(item.path, `repeats ${first.path}: list each flow once`, item.value);
+    }
+  }
+  return flows;
+}
+
+/**
+ * A flow file: a relative path to one file. Globs and URLs are caught here, so
+ * a flow that could never load fails now and not after both builds.
+ */
+function readFlowFile(r: Reader, entry: Entry): string | undefined {
+  const file = readRelativePath(r, entry);
+  if (file === undefined) return undefined;
+  if (/^[a-z][a-z\d+.-]+:/i.test(file)) {
+    r.report(
+      entry.path,
+      `is a URL (${describe(entry.value)}), not a file: for a page, use url: with its path, like - url: /products`,
+      entry.value,
+    );
+    return undefined;
+  }
+  if (/[*?[]/.test(file)) {
+    r.report(
+      entry.path,
+      `has a wildcard (*, ? or [) in ${describe(entry.value)}: list each flow file by name, like perf/home.spec.ts`,
+      entry.value,
+    );
+    return undefined;
+  }
+  return file;
 }
 
 /** A flow is a file path, or a mapping with a `file` or a `url` and an optional `memory`. */
 function readFlow(r: Reader, item: Entry): FlowEntry | undefined {
   if (typeof scalarValue(item.value) === 'string') {
-    const file = readRelativePath(r, item);
+    const file = readFlowFile(r, item);
     return file === undefined ? undefined : { kind: 'file', file, memory: false };
   }
   const flow = r.mapping(item, FLOW_KEYS, 'a flow file, or a mapping with file or url');
@@ -642,7 +706,7 @@ function readFlow(r: Reader, item: Entry): FlowEntry | undefined {
     return undefined;
   }
   if (fileEntry !== undefined) {
-    const file = readRelativePath(r, fileEntry);
+    const file = readFlowFile(r, fileEntry);
     return file === undefined ? undefined : { kind: 'file', file, memory };
   }
   if (urlEntry !== undefined) {

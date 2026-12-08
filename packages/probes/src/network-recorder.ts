@@ -9,7 +9,12 @@
  *
  * It also counts the requests in flight itself, for the settle wait that ends
  * every step: `page.waitForLoadState('networkidle')` can return while a
- * client-side navigation's request is still running.
+ * client-side navigation's request is still running. A request is in flight
+ * until its response arrives (its status and headers), not until its body has
+ * been read: Chrome reports a `fetch` as finished only once the page reads the
+ * body or throws the response away, which for a body nobody reads happens
+ * whenever memory is next tidied up. A body still arriving keeps the wait
+ * going anyway, because its end counts as activity.
  *
  * The context is described structurally, so this package doesn't depend on
  * Playwright and can be tested with a fake.
@@ -194,6 +199,9 @@ export class NetworkRecorder {
     context.on('response', (response) => {
       const record = this.#records.get(response.request());
       if (record === undefined) return;
+      // Answered: no longer in flight for the settle wait (see the header comment).
+      this.#inFlight.delete(response.request());
+      this.#lastActivity = performance.now();
       record.status = response.status();
       record.statusText = response.statusText?.() ?? '';
       record.responseHeaders = response.headers();
@@ -242,14 +250,14 @@ export class NetworkRecorder {
     this.#step = '';
   }
 
-  /** When a request last started or ended, as `performance.now()`; 0 if none has. */
+  /** When a request last started, was answered or ended, as `performance.now()`; 0 if none has. */
   get lastActivity(): number {
     return this.#lastActivity;
   }
 
   /**
-   * The settle wait (spec D2): resolves once no request has been in flight for
-   * `quietMs`, plus `extraMs`. False if it gave up after `timeoutMs`; the
+   * The settle wait (spec D2): resolves once no request has been waiting for its
+   * response, and none has started, been answered or ended, for `quietMs`; then `extraMs` more. False if it gave up after `timeoutMs`; the
    * requests still running then no longer hold up later waits.
    */
   async settle(options: SettleOptions = {}): Promise<boolean> {
@@ -309,7 +317,7 @@ export class NetworkRecorder {
       statusText: record.statusText ?? '',
       responseHeaders: scrubHeaders(record.responseHeaders ?? {}),
       mimeType: record.responseHeaders?.['content-type'] ?? '',
-      bodySize: record.bytes ?? -1,
+      bodySize: record.responseHeaders === undefined ? -1 : bytesOf(record),
       ...(record.failure === undefined ? {} : { failure: record.failure }),
     }));
   }
@@ -396,7 +404,7 @@ export class NetworkRecorder {
           key,
           count: records.length,
           same: Math.max(...variants.values()),
-          bytes: records.reduce((sum, r) => sum + (r.bytes ?? 0), 0),
+          bytes: records.reduce((sum, r) => sum + bytesOf(r), 0),
           ...(host === undefined ? {} : { host }),
           ...(records.some(isUncompressedText) ? { uncompressed: true as const } : {}),
           ...(everyHas('cache-control') ? { cacheControl: true as const } : {}),
@@ -427,8 +435,18 @@ function isUncompressedText(record: RequestRecord): boolean {
   return (
     TEXT_TYPE.test(headers['content-type'] ?? '') &&
     headers['content-encoding'] === undefined &&
-    (record.bytes ?? 0) > UNCOMPRESSED_OVER_BYTES
+    bytesOf(record) > UNCOMPRESSED_OVER_BYTES
   );
+}
+
+/**
+ * The body's size as sent. The browser reports it when the request finishes; for a body the
+ * page never read it may not have by the end of the run, and `Content-Length` says the same.
+ */
+function bytesOf(record: RequestRecord): number {
+  if (record.bytes !== undefined) return record.bytes;
+  const length = Number(record.responseHeaders?.['content-length'] ?? '');
+  return Number.isFinite(length) && length > 0 ? length : 0;
 }
 
 function sleep(ms: number): Promise<void> {

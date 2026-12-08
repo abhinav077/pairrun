@@ -333,7 +333,7 @@ describe('NetworkRecorder', () => {
     ]);
   });
 
-  it('settles once no request has been in flight for the quiet time', async () => {
+  it('settles once every request has been answered and the quiet time has passed', async () => {
     const { network, emit } = await recorder();
     const req: RecordableRequest = { method: () => 'GET', url: () => `${APP}/api/slow` };
     emit('request', req);
@@ -343,11 +343,26 @@ describe('NetworkRecorder', () => {
       return result;
     });
     await new Promise((done) => setTimeout(done, 80));
-    expect(settled).toBe(false); // still in flight
-    const finished = performance.now();
-    emit('requestfinished', req);
+    expect(settled).toBe(false); // still waiting for its response
+    const answered = performance.now();
+    // The response is enough: a body the page never reads may "finish" much later.
+    emit('response', { status: () => 200, headers: () => ({}), request: () => req });
     expect(await wait).toBe(true);
-    expect(performance.now() - finished).toBeGreaterThanOrEqual(38);
+    expect(performance.now() - answered).toBeGreaterThanOrEqual(38);
+  });
+
+  it('uses Content-Length for a body the browser never reported the size of', async () => {
+    const { network, emit } = await recorder();
+    const req: RecordableRequest = { method: () => 'GET', url: () => `${APP}/api/beacon` };
+    emit('request', req);
+    emit('response', {
+      status: () => 200,
+      headers: () => ({ 'content-length': '2048', 'content-type': 'text/plain' }),
+      request: () => req,
+    });
+    expect((await network.result()).steps[0]?.requests).toEqual([
+      { key: 'GET /api/beacon', count: 1, same: 1, bytes: 2048, uncompressed: true },
+    ]);
   });
 
   it('gives up on a page that never goes quiet, and marks the step', async () => {

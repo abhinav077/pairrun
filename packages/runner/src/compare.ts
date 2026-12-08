@@ -3,6 +3,9 @@
  * pairrun runs each flow against both URLs with the shared loop (run-loop.ts).
  * There's no database to reset and no app to freeze; everything else is the
  * same as comparing two commits.
+ *
+ * `signal` stops it early (Ctrl-C): the browser closes at once, so the run in
+ * progress ends, and the promise rejects with the signal's reason.
  */
 
 import { launchBrowser } from './browser.js';
@@ -20,6 +23,8 @@ export interface CompareOptions {
   readonly outDir?: string;
   /** Called after every run, warm-ups and diagnostic runs included. */
   readonly onRun?: (run: RunRecord) => void;
+  /** Stops the comparison early (Ctrl-C). */
+  readonly signal?: AbortSignal;
 }
 
 export interface CompareRunResult extends ComparisonResult {
@@ -28,9 +33,19 @@ export interface CompareRunResult extends ComparisonResult {
 }
 
 export async function compareUrls(options: CompareOptions): Promise<CompareRunResult> {
+  const { signal } = options;
+  signal?.throwIfAborted();
   const flows = await loadFlows(options.flowFile);
-  const { browser, description } = await launchBrowser();
+  signal?.throwIfAborted();
+  // pairrun handles Ctrl-C itself when it's given a signal, the same way for
+  // both modes, instead of letting Playwright end the whole process.
+  const { browser, description } = await launchBrowser({ handleSignals: signal === undefined });
+  const closeBrowser = (): void => {
+    void browser.close();
+  };
+  signal?.addEventListener('abort', closeBrowser, { once: true });
   try {
+    signal?.throwIfAborted();
     const result = await runComparison({
       browser,
       flows,
@@ -39,9 +54,13 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
       ...(options.allow === undefined ? {} : { allow: options.allow }),
       ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
       ...(options.onRun === undefined ? {} : { onRun: options.onRun }),
+      ...(signal === undefined ? {} : { signal }),
     });
+    // A run cut short by Ctrl-C is not a result.
+    signal?.throwIfAborted();
     return { ...result, browser: description };
   } finally {
+    signal?.removeEventListener('abort', closeBrowser);
     await browser.close();
   }
 }

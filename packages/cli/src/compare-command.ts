@@ -9,6 +9,7 @@
  *   app someone else started.
  */
 
+import { randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -221,13 +222,17 @@ export async function runCompare(
   io: CompareIo,
   signal?: AbortSignal,
 ): Promise<number> {
-  return args.mode === 'urls' ? runUrls(args, io) : runRefs(args, io, signal);
+  return args.mode === 'urls' ? runUrls(args, io, signal) : runRefs(args, io, signal);
 }
 
-async function runUrls(args: UrlArgs, io: CompareIo): Promise<number> {
+async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Promise<number> {
   const started = Date.now();
   const dir = resultDir(args.outDir);
-  io.stderr(`pairrun: ${String(args.pairs)} pairs, base ${args.baseUrl} vs PR ${args.prUrl}\n`);
+  // The browser gets the URLs as given, a user name and password included;
+  // everything printed or saved shows them without (spec J4).
+  const baseUrl = hideCredentials(args.baseUrl);
+  const prUrl = hideCredentials(args.prUrl);
+  io.stderr(`pairrun: ${String(args.pairs)} pairs, base ${baseUrl} vs PR ${prUrl}\n`);
   const result = await compareUrls({
     baseUrl: args.baseUrl,
     prUrl: args.prUrl,
@@ -236,14 +241,15 @@ async function runUrls(args: UrlArgs, io: CompareIo): Promise<number> {
     allow: args.allow,
     outDir: dir,
     onRun: progress(io, args.pairs),
+    ...(signal === undefined ? {} : { signal }),
   });
   const { analysis, dropPairs } = analyzeRuns(result, `${args.baseUrl} ${args.prUrl}`);
   const durationMs = Date.now() - started;
   const json = {
     schema: RESULT_SCHEMA,
     mode: 'urls',
-    baseUrl: args.baseUrl,
-    prUrl: args.prUrl,
+    baseUrl,
+    prUrl,
     flowFile: args.flowFile,
     pairs: result.pairs,
     browser: result.browser,
@@ -257,7 +263,7 @@ async function runUrls(args: UrlArgs, io: CompareIo): Promise<number> {
     browser: result.browser,
     durationMs,
     rawPath,
-    compared: { kind: 'urls', baseUrl: args.baseUrl, prUrl: args.prUrl },
+    compared: { kind: 'urls', baseUrl, prUrl },
     blockedHosts: blockedHosts(result.runs),
   };
   return print(args, io, analysis, context, json);
@@ -429,10 +435,10 @@ function print(
   json: unknown,
 ): number {
   if (args.json) {
-    io.stdout(`${JSON.stringify(json, null, 2)}\n`);
+    io.stdout(`${hideCredentials(JSON.stringify(json, null, 2))}\n`);
   } else {
-    io.stdout(formatComment(analysis, context));
-    io.stdout(`\n${summaryLine(analysis)}\n`);
+    io.stdout(hideCredentials(formatComment(analysis, context)));
+    io.stdout(`\n${hideCredentials(summaryLine(analysis))}\n`);
   }
   return exitCodeFor(analysis.outcome);
 }
@@ -450,7 +456,7 @@ function progress(io: CompareIo, pairs: number): (run: RunRecord) => void {
     const outcome =
       run.failure === undefined
         ? `LCP ${lcp === undefined ? '—' : `${String(Math.round(lcp))} ms`}`
-        : `failed: ${shorten(run.failure.message, 100)}`;
+        : `failed: ${shorten(hideCredentials(run.failure.message), 100)}`;
     const reset = run.resetMs === undefined ? '' : ` · reset ${String(Math.round(run.resetMs))} ms`;
     io.stderr(
       `  [${String(run.sequence + 1).padStart(3)}] ${run.flow} · ${label} · ${run.side.padEnd(4)} ${outcome}${reset}\n`,
@@ -474,20 +480,24 @@ export function summaryLine(analysis: ComparisonAnalysis): string {
         ]
       : [],
   );
-  const regressions = analysis.results.flatMap((r) => {
-    if (r.kind !== 'timing' || r.verdict !== 'regression') return [];
-    if (r.scale === 'diff')
-      return [`⛔ ${r.metric} regression in "${r.flow}": +${r.shift.toFixed(3)}`];
-    const ms = Math.round(r.base * (Math.exp(r.shift) - 1));
-    const pct = Math.round(logShiftToPercent(r.shift)).toLocaleString('en-US');
-    return [
-      `⛔ ${r.metric} regression in "${r.flow}": +${ms.toLocaleString('en-US')} ms (+${pct}%)`,
-    ];
-  });
-  if (regressions.length > 0) return [...regressions, ...failedInPr].join('\n');
+  // Only LCP and CLS block (⛔); FCP and TTFB getting worse is a warning (⚠️)
+  // and doesn't change the outcome or the exit code.
+  const worse = (blocking: boolean): string[] =>
+    analysis.results.flatMap((r) => {
+      if (r.kind !== 'timing' || r.verdict !== 'regression' || r.blocking !== blocking) return [];
+      const icon = blocking ? '⛔' : '⚠️';
+      const name = blocking ? `${r.metric} regression` : `${r.metric} got slower`;
+      if (r.scale === 'diff') return [`${icon} ${name} in "${r.flow}": +${r.shift.toFixed(3)}`];
+      const ms = Math.round(r.base * (Math.exp(r.shift) - 1));
+      const pct = Math.round(logShiftToPercent(r.shift)).toLocaleString('en-US');
+      return [`${icon} ${name} in "${r.flow}": +${ms.toLocaleString('en-US')} ms (+${pct}%)`];
+    });
+  const regressions = worse(true);
+  const warnings = [...worse(false), ...failedInPr];
+  if (regressions.length > 0) return [...regressions, ...warnings].join('\n');
   if (analysis.outcome === 'inconclusive') {
     return [
-      ...failedInPr,
+      ...warnings,
       analysis.results.length === 0
         ? '❔ Inconclusive: no flow could be compared on both sides.'
         : '❔ Inconclusive: not enough evidence either way (see the table above).',
@@ -499,7 +509,7 @@ export function summaryLine(analysis: ComparisonAnalysis): string {
       : [],
   );
   return [
-    ...failedInPr,
+    ...warnings,
     `✅ Pass. Smallest change this run could catch: ${catches.join(', ') || 'see the table above'}.`,
   ].join('\n');
 }
@@ -508,17 +518,32 @@ function shorten(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-/** A new folder for this comparison's files: `.pairrun/compare-2026-12-08T14-05-00`. */
-function resultDir(outDir: string): string {
-  const stamp = new Date().toISOString().replaceAll(':', '-').replace(/\..+$/, '');
-  const dir = join(outDir, `compare-${stamp}`);
-  mkdirSync(dir, { recursive: true });
-  return dir;
+/**
+ * The folder for this comparison's files, e.g. `.pairrun/compare-2026-12-08T14-05-00-123-9f3a01c2`:
+ * the time to the millisecond and a random part, so two comparisons started at
+ * once never share it. It's created when the first file is saved, so a
+ * comparison that stops at a bad option leaves nothing behind.
+ */
+export function resultDir(outDir: string): string {
+  const stamp = new Date().toISOString().replaceAll(':', '-').replace('.', '-').replace(/Z$/, '');
+  return join(outDir, `compare-${stamp}-${randomBytes(4).toString('hex')}`);
 }
+
+/**
+ * The user name and password of every URL in `text` (`https://ci:s3cret@host`)
+ * hidden as `***`, so they don't reach the log, result.json or the comment.
+ */
+export function hideCredentials(text: string): string {
+  return text.replace(URL_CREDENTIALS, '$1***@');
+}
+
+/** `scheme://` and the user name and password after it, up to the `@`. */
+const URL_CREDENTIALS = /\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#@"'`]+@/gi;
 
 /** Saves every sample and the analysis, so every printed number can be traced (working rule 4). */
 function saveResult(dir: string, json: unknown): string {
   const file = join(dir, 'result.json');
-  writeFileSync(file, `${JSON.stringify(json, null, 2)}\n`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, `${hideCredentials(JSON.stringify(json, null, 2))}\n`);
   return relative(process.cwd(), file) || file;
 }

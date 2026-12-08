@@ -201,6 +201,25 @@ describe('outcome and summary', () => {
     ).toBe("⛔ The PR's app failed (start): no answer");
   });
 
+  it('shows FCP and TTFB getting slower as a warning, not a blocking regression', () => {
+    const ttfb: TimingResult = { ...lcp, metric: 'TTFB', blocking: false, base: 100 };
+    const pass = analysisWith({ results: [{ ...lcp, verdict: 'pass' }, ttfb] });
+    expect(summaryLine(pass)).toBe(
+      '⚠️ TTFB got slower in "home page": +1,200 ms (+1,200%)\n✅ Pass. Smallest change this run could catch: LCP 5.0% in "home page".',
+    );
+    const undecided = analysisWith({
+      outcome: 'inconclusive',
+      results: [{ ...lcp, verdict: 'inconclusive' }, ttfb],
+    });
+    expect(summaryLine(undecided)).toBe(
+      '⚠️ TTFB got slower in "home page": +1,200 ms (+1,200%)\n❔ Inconclusive: not enough evidence either way (see the table above).',
+    );
+    const both = analysisWith({ outcome: 'regression', results: [lcp, ttfb] });
+    expect(summaryLine(both)).toBe(
+      '⛔ LCP regression in "home page": +300 ms (+1,200%)\n⚠️ TTFB got slower in "home page": +1,200 ms (+1,200%)',
+    );
+  });
+
   it('says no flow could be compared when nothing was measured', () => {
     expect(summaryLine(analysisWith({ outcome: 'inconclusive' }))).toBe(
       '❔ Inconclusive: no flow could be compared on both sides.',

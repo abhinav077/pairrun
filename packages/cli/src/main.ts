@@ -4,6 +4,7 @@ import {
   COMPARE_USAGE,
   ConfigError,
   EXIT,
+  hideCredentials,
   parseCompareArgs,
   runCompare,
   type CompareIo,
@@ -46,10 +47,11 @@ export async function main(
     if (error instanceof ConfigError || isUsageError(error)) {
       const usage =
         error instanceof ConfigError ? `\n\n${command === 'compare' ? COMPARE_USAGE : USAGE}` : '';
-      io.stderr(`pairrun: ${error.message}${usage}\n`);
+      io.stderr(`pairrun: ${hideCredentials(error.message)}${usage}\n`);
       return EXIT.config;
     }
-    io.stderr(`pairrun error: ${error instanceof Error ? error.message : String(error)}\n`);
+    const message = error instanceof Error ? error.message : String(error);
+    io.stderr(`pairrun error: ${hideCredentials(message)}\n`);
     return EXIT.error;
   }
 }

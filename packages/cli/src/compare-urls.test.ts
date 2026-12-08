@@ -1,0 +1,150 @@
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import type { CompareOptions, CompareRunResult } from '@pairrun/runner';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// The comparison itself is faked: these tests are about what the CLI prints and saves.
+const calls: CompareOptions[] = [];
+let failWith: string | undefined;
+
+vi.mock('@pairrun/runner', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@pairrun/runner')>();
+  return {
+    ...real,
+    compareUrls: (options: CompareOptions): Promise<CompareRunResult> => {
+      calls.push(options);
+      if (failWith !== undefined) return Promise.reject(new Error(failWith));
+      const message = `page.goto: net::ERR_CONNECTION_REFUSED at ${options.prUrl}cart`;
+      return Promise.resolve({
+        browser: 'chromium 1',
+        pairs: options.pairs,
+        startTime: 0,
+        speedChecks: [],
+        flows: [
+          {
+            name: 'cart',
+            status: 'failed-in-pr',
+            runs: { base: 0, pr: 0 },
+            failures: { base: 0, pr: 0 },
+            firstFailure: { pr: { message } },
+            firstTimingFailure: {},
+          },
+        ],
+        runs: [
+          {
+            flow: 'cart',
+            side: 'pr',
+            kind: 'warm-up',
+            pair: -1,
+            sequence: 0,
+            steps: [],
+            duration: 1,
+            failure: { message },
+            blockedHosts: [],
+          },
+        ],
+      });
+    },
+  };
+});
+
+const { main } = await import('./main.js');
+const { hideCredentials, resultDir } = await import('./compare-command.js');
+
+const capture = (): { out: string[]; err: string[]; io: Parameters<typeof main>[1] } => {
+  const out: string[] = [];
+  const err: string[] = [];
+  return { out, err, io: { stdout: (t) => out.push(t), stderr: (t) => err.push(t) } };
+};
+
+beforeEach(() => {
+  calls.length = 0;
+  failWith = undefined;
+});
+
+describe('hideCredentials', () => {
+  it("hides a URL's user name and password, and leaves other text alone", () => {
+    expect(hideCredentials('at https://ci:s3cret@staging.example.com/x and http://tok@h')).toBe(
+      'at https://***@staging.example.com/x and http://***@h',
+    );
+    expect(hideCredentials('"https://ci:s3cret@a.example.com/"')).toBe(
+      '"https://***@a.example.com/"',
+    );
+    const plain = 'mail me@example.com, see https://example.com/a@b and http://localhost:3000/';
+    expect(hideCredentials(plain)).toBe(plain);
+  });
+});
+
+describe('pairrun compare --base-url with a password in the URL (J4)', () => {
+  const urls = [
+    'compare',
+    '--base-url',
+    'https://ci:s3cret@base.example.com',
+    '--pr-url',
+    'https://ci:s3cret@pr.example.com',
+    '--flow',
+    'f.ts',
+  ];
+
+  it('gives the browser the password, but never prints or saves it', async () => {
+    const out = mkdtempSync(join(tmpdir(), 'pairrun-cli-'));
+    for (const json of [false, true]) {
+      const c = capture();
+      await main([...urls, '--out', out, ...(json ? ['--json'] : [])], c.io);
+      expect(calls.at(-1)?.prUrl).toBe('https://ci:s3cret@pr.example.com/');
+      const printed = c.out.join('') + c.err.join('');
+      expect(printed).toContain('https://***@pr.example.com/');
+      expect(printed).not.toContain('s3cret');
+    }
+    const saved = readdirSync(out).map((dir) =>
+      readFileSync(join(out, dir, 'result.json'), 'utf8'),
+    );
+    expect(saved).toHaveLength(2);
+    for (const text of saved) {
+      expect(text).toContain('"prUrl": "https://***@pr.example.com/"');
+      expect(text).toContain('ERR_CONNECTION_REFUSED at https://***@pr.example.com/cart');
+      expect(text).not.toContain('s3cret');
+    }
+  });
+
+  it('hides the password in an error, too', async () => {
+    failWith = 'could not reach https://ci:s3cret@pr.example.com/';
+    const c = capture();
+    await main([...urls, '--out', mkdtempSync(join(tmpdir(), 'pairrun-cli-'))], c.io);
+    expect(c.err.join('')).toContain('could not reach https://***@pr.example.com/');
+    expect(c.err.join('')).not.toContain('s3cret');
+  });
+
+  it('passes the Ctrl-C signal on', async () => {
+    const stop = new AbortController();
+    await main(
+      [...urls, '--out', mkdtempSync(join(tmpdir(), 'pairrun-cli-'))],
+      capture().io,
+      stop.signal,
+    );
+    expect(calls.at(-1)?.signal).toBe(stop.signal);
+  });
+});
+
+describe('the result folder', () => {
+  it('is not created when the comparison stops before saving anything', async () => {
+    failWith = 'Flow file not found';
+    const out = mkdtempSync(join(tmpdir(), 'pairrun-cli-'));
+    const c = capture();
+    await main(
+      ['compare', '--base-url', 'http://a', '--pr-url', 'http://b', '--flow', 'f', '--out', out],
+      c.io,
+    );
+    expect(readdirSync(out)).toEqual([]);
+  });
+
+  it('is a new name every time, even within the same millisecond', () => {
+    const names = new Set(Array.from({ length: 50 }, () => resultDir('.pairrun')));
+    expect(names.size).toBe(50);
+    expect([...names][0]).toMatch(
+      /^\.pairrun\/compare-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}-[0-9a-f]{8}$/,
+    );
+  });
+});

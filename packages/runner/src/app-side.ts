@@ -144,9 +144,11 @@ export class AppSide {
       return;
     }
     // The Compose file comes from this side's commit, so a PR can break it: that's the PR's failure.
+    const path = resolve(appDir, file);
+    if (!existsSync(path)) throw this.#missingFile(file);
     let model: ComposeModel;
     try {
-      model = await loadComposeModel([resolve(appDir, file)], { cwd: appDir, env });
+      model = await loadComposeModel([path], { cwd: appDir, env });
     } catch (error) {
       throw this.#stageError('start', `${file} can't be read`, error);
     }
@@ -183,6 +185,9 @@ export class AppSide {
       join(workDir, `${this.side}.compose.json`),
       { cwd: workDir, env, scrub: scrubLine, ...this.#signal() },
     );
+    // Added before anything exists, so the images a build makes go too when the comparison ends
+    // before start() (the other side's build failed, or Ctrl-C).
+    this.#addComposeCleanup(this.#project);
     await this.#project.write(isolated.model);
     if (app.mode === 'commands') await this.#startCompose();
   }
@@ -217,11 +222,19 @@ export class AppSide {
     if (app.mode === 'compose') {
       await this.#startCompose();
       const project = this.#compose();
-      this.#url = `http://127.0.0.1:${String(await project.hostPort(app.service, app.port))}`;
       try {
-        await waitForReady(`${this.#url}${app.ready}`);
+        this.#url = `http://127.0.0.1:${String(await project.hostPort(app.service, app.port))}`;
       } catch (error) {
-        throw new AppStageError(this.side, 'start', describe(error), await project.logs(50));
+        throw this.#stageError('start', `the "${app.service}" service can't be reached`, error);
+      }
+      try {
+        await waitForReady(`${this.#url}${app.ready}`, {
+          // `ps` lists running containers only: none means the app's container stopped.
+          isAlive: async () => (await project.containerIds([app.service])).length > 0,
+          ...this.#signal(),
+        });
+      } catch (error) {
+        throw new AppStageError(this.side, 'start', describe(error), await this.tail());
       }
       return;
     }
@@ -240,7 +253,10 @@ export class AppSide {
     });
     this.#url = `http://localhost:${String(port)}`;
     try {
-      await waitForReady(`${this.#url}${app.ready}`, { isAlive: () => child.isRunning() });
+      await waitForReady(`${this.#url}${app.ready}`, {
+        isAlive: () => child.isRunning(),
+        ...this.#signal(),
+      });
     } catch (error) {
       throw new AppStageError(this.side, 'start', describe(error), child.tail());
     }
@@ -287,11 +303,14 @@ export class AppSide {
     };
   }
 
-  /** The app's last log lines, scrubbed, for a failure message. */
+  /**
+   * The app's last log lines, scrubbed, for a failure message. Never throws: if Docker can't give
+   * the logs, the message goes without them.
+   */
   async tail(): Promise<readonly string[]> {
     if (this.#process !== undefined) return this.#process.tail();
     if (this.#project !== undefined && this.#options.app.mode === 'compose') {
-      return this.#project.logs(50);
+      return this.#project.logs(50).catch(() => []);
     }
     return [];
   }
@@ -343,37 +362,88 @@ export class AppSide {
     }
   }
 
-  /** Starts the Compose project and, if there's a database, connects to it for the resets. */
-  async #startCompose(): Promise<void> {
-    const project = this.#compose();
-    const { app, cleanup } = this.#options;
+  /**
+   * Adds the steps that take the Compose project down. The rewritten Compose file is removed only
+   * once `down` worked: it holds the resolved environment (passwords, keys), and if `down` failed
+   * the next comparison of this repository uses it to remove what's left.
+   */
+  #addComposeCleanup(project: ComposeProject): void {
+    const { cleanup } = this.#options;
     // Added first, so it runs last (cleanup goes in reverse): once the containers are gone,
     // closing takes no time. Before, the database is usually paused and wouldn't answer.
     cleanup.add(
       `close the ${this.side} database connection`,
       () => this.#database?.close() ?? Promise.resolve(),
     );
-    cleanup.add(`remove the ${this.side} containers`, () => project.down());
+    cleanup.add(`remove the ${this.side} containers`, async () => {
+      if (!(await project.down())) {
+        throw new Error(
+          `Docker Compose couldn't take down ${project.name}, so some of its containers, volumes or images may be left. The next comparison of this repository tries again; or run "docker compose -p ${project.name} down --volumes".`,
+        );
+      }
+      rmSync(project.file, { force: true });
+    });
+  }
+
+  /**
+   * Starts the Compose project and, if there's a database, connects to it for the resets. Every
+   * step depends on this side's Compose file (its images, its database settings), so a failure
+   * is this side's failure, at the start stage.
+   */
+  async #startCompose(): Promise<void> {
+    const project = this.#compose();
+    const { app } = this.#options;
     try {
       await project.up({ timeoutSec: UP_TIMEOUT_SEC });
     } catch (error) {
       throw this.#stageError('start', 'docker compose up failed', error);
     }
-    const all = await project.containerIds();
-    this.#appContainers = app.mode === 'compose' ? await project.containerIds([app.service]) : [];
-    this.#serviceContainers = all.filter((id) => !this.#appContainers.includes(id));
+    try {
+      const all = await project.containerIds();
+      this.#appContainers = app.mode === 'compose' ? await project.containerIds([app.service]) : [];
+      this.#serviceContainers = all.filter((id) => !this.#appContainers.includes(id));
+    } catch (error) {
+      throw this.#stageError('start', "the services can't be listed", error);
+    }
 
     const database = app.database;
     if (database === undefined) return;
-    const model = this.#modelOrThrow();
-    const settings = postgresSettings(environmentOf(model, database.service));
-    const access: PostgresAccess = {
-      host: '127.0.0.1',
-      port: await project.hostPort(database.service, this.#postgresPort(model, database.service)),
-      ...settings,
-    };
-    this.#databaseUrl = postgresUrl(access);
-    this.#database = await DatabaseSnapshots.connect(access);
+    try {
+      const model = this.#modelOrThrow();
+      const settings = postgresSettings(environmentOf(model, database.service));
+      const access: PostgresAccess = {
+        host: '127.0.0.1',
+        port: await project.hostPort(database.service, this.#postgresPort(model, database.service)),
+        ...settings,
+      };
+      this.#databaseUrl = postgresUrl(access);
+      this.#database = await DatabaseSnapshots.connect(access, this.#signal());
+    } catch (error) {
+      throw this.#stageError(
+        'start',
+        `pairrun couldn't use the "${database.service}" database`,
+        error,
+        await this.#serviceLogs(),
+      );
+    }
+  }
+
+  /** The Compose project's last log lines (all services), or none if Docker can't give them. */
+  async #serviceLogs(): Promise<readonly string[]> {
+    return this.#project === undefined ? [] : this.#project.logs(50).catch(() => []);
+  }
+
+  /** The error for a Compose file that isn't in this side's commit (G15: the first PR). */
+  #missingFile(file: string): AppStageError {
+    const why =
+      this.side === 'base'
+        ? ` If this PR adds it along with pairrun.yml, base can't be started the way pairrun.yml says: merge ${file} first, then the PR that adds pairrun.yml.`
+        : '';
+    return new AppStageError(
+      this.side,
+      'start',
+      `${file} isn't in the ${this.side} commit, so its services can't be started.${why}`,
+    );
   }
 
   /** The app's environment: pairrun's, plus the database URL under `url_env` (plain commands). */
@@ -404,7 +474,12 @@ export class AppSide {
     return Number.isInteger(port) && port > 0 ? port : POSTGRES_PORT;
   }
 
-  #stageError(stage: Stage, what: string, error: unknown): AppStageError {
+  #stageError(
+    stage: Stage,
+    what: string,
+    error: unknown,
+    tail: readonly string[] = [],
+  ): AppStageError {
     if (error instanceof CommandFailedError) {
       const how = error.timedOut
         ? 'took too long'
@@ -416,7 +491,7 @@ export class AppSide {
     if (error instanceof ComposeError) {
       return new AppStageError(this.side, stage, `${what}: ${error.message}`, error.tail);
     }
-    return new AppStageError(this.side, stage, `${what}: ${describe(error)}`);
+    return new AppStageError(this.side, stage, `${what}: ${describe(error)}`, tail);
   }
 }
 

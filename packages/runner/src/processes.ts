@@ -183,14 +183,20 @@ export interface ReadyOptions {
   readonly timeoutMs?: number;
   /** Wait this long between checks. Default 1 000 ms (spec A3). */
   readonly intervalMs?: number;
-  /** Give up early when this returns false (the app died). */
-  readonly isAlive?: () => boolean;
+  /**
+   * Give up early when this returns false (the app died). It may be async, such as a check
+   * that the app's container still runs; one that throws counts as alive.
+   */
+  readonly isAlive?: () => boolean | Promise<boolean>;
+  /** Stop waiting at once when this is aborted (Ctrl-C). */
+  readonly signal?: AbortSignal;
 }
 
 /**
  * Polls `url` until it answers 200 (each attempt has its own 5 s limit, so a hung server
  * can't stall the loop). Throws NotReadyError whose message says what happened: the app
- * never answered, still answered 503 (say) at the end, or exited before it was ready.
+ * never answered, still answered 503 (say) at the end, exited before it was ready, or pairrun
+ * was stopped (the signal was aborted).
  */
 export async function waitForReady(url: string, options: ReadyOptions = {}): Promise<void> {
   if (!URL.canParse(url)) {
@@ -205,18 +211,23 @@ export async function waitForReady(url: string, options: ReadyOptions = {}): Pro
   const started = performance.now();
   let lastStatus: number | undefined;
 
+  const { isAlive, signal } = options;
+
   for (;;) {
-    throwIfExited(url, options.isAlive);
-    const status = await askOnce(url, attemptMs);
+    throwIfStopped(url, signal);
+    await throwIfExited(url, isAlive);
+    const status = await askOnce(url, attemptMs, signal);
     if (status === 200) return;
     if (status !== undefined) lastStatus = status;
 
     const remaining = timeoutMs - (performance.now() - started);
     if (remaining <= 0) {
-      throwIfExited(url, options.isAlive);
+      throwIfStopped(url, signal);
+      await throwIfExited(url, isAlive);
       throw new NotReadyError(notReadyMessage(url, timeoutMs, lastStatus));
     }
-    await delay(Math.min(intervalMs, remaining));
+    // An abort ends the wait early; the check at the top of the loop then says so.
+    await delay(Math.min(intervalMs, remaining), undefined, { signal }).catch(() => undefined);
   }
 }
 
@@ -529,14 +540,19 @@ class RunningApp implements AppProcess {
 // Ready checks
 
 /** Asks `url` once. Returns the HTTP status, or undefined if nothing answered within `timeoutMs`. */
-async function askOnce(url: string, timeoutMs: number): Promise<number | undefined> {
+async function askOnce(
+  url: string,
+  timeoutMs: number,
+  stop: AbortSignal | undefined,
+): Promise<number | undefined> {
+  const limit = AbortSignal.timeout(timeoutMs);
   let response: Response;
   try {
     response = await fetch(url, {
       // A redirect (to a login page, say) doesn't mean the app is ready.
       redirect: 'manual',
       cache: 'no-store',
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: stop === undefined ? limit : AbortSignal.any([limit, stop]),
     });
   } catch {
     return undefined;
@@ -546,9 +562,20 @@ async function askOnce(url: string, timeoutMs: number): Promise<number | undefin
   return response.status;
 }
 
+/** Throws when pairrun was stopped (Ctrl-C) while it waited. */
+function throwIfStopped(url: string, signal: AbortSignal | undefined): void {
+  if (signal?.aborted !== true) return;
+  throw new NotReadyError(`pairrun was stopped while it waited for ${url}.`);
+}
+
 /** Throws when the caller says the app has exited: there's no point waiting any longer. */
-function throwIfExited(url: string, isAlive: (() => boolean) | undefined): void {
-  if (isAlive === undefined || isAlive()) return;
+async function throwIfExited(url: string, isAlive: ReadyOptions['isAlive']): Promise<void> {
+  if (isAlive === undefined) return;
+  // A check that fails (Docker hiccuped, say) doesn't prove the app died: keep waiting.
+  const alive = await Promise.resolve()
+    .then(isAlive)
+    .catch(() => true);
+  if (alive) return;
   throw new NotReadyError(
     `The app exited before it was ready (pairrun was waiting for ${url}). Its last lines of output show why.`,
   );

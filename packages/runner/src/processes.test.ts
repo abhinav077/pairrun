@@ -413,6 +413,45 @@ describe('waitForReady', () => {
     expect(performance.now() - started).toBeLessThan(1_000);
   });
 
+  it('waits for an async isAlive, and stops once it resolves false', async () => {
+    let checks = 0;
+    const url = `http://127.0.0.1:${String(await freePort())}/`;
+    const isAlive = async (): Promise<boolean> => {
+      await delay(5);
+      checks += 1;
+      return checks < 3;
+    };
+    await expect(waitForReady(url, { isAlive, intervalMs: 20 })).rejects.toThrow(
+      /exited before it was ready/,
+    );
+    expect(checks).toBe(3);
+  });
+
+  it('keeps waiting when isAlive itself fails: that proves nothing', async () => {
+    const url = await serve((_request, response) => {
+      response.end();
+    });
+    const isAlive = (): Promise<boolean> => Promise.reject(new Error('docker hiccuped'));
+    await waitForReady(url, { isAlive, intervalMs: 20, timeoutMs: 5_000 });
+  });
+
+  it('stops at once when its signal is aborted, also in the middle of an attempt', async () => {
+    const url = await serve(() => {
+      // Never respond, so the abort lands while an attempt is waiting.
+    });
+    const controller = new AbortController();
+    setTimeout(() => {
+      controller.abort();
+    }, 100);
+    const started = performance.now();
+    const error: unknown = await waitForReady(url, { signal: controller.signal }).catch(
+      (reason: unknown) => reason,
+    );
+    expect(error).toBeInstanceOf(NotReadyError);
+    expect(String(error)).toMatch(/pairrun was stopped while it waited/);
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it('says the app never answered when nothing listens', async () => {
     const url = `http://127.0.0.1:${String(await freePort())}/`;
     await expect(waitForReady(url, { timeoutMs: 300, intervalMs: 50 })).rejects.toThrow(

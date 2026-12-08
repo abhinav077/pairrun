@@ -1,0 +1,26 @@
+# pairrun's settings for this shop, with plain commands (spec A9):
+#
+#   pairrun compare --base main --pr my-branch
+#
+# pairrun checks out both commits, builds and starts each on a free port
+# ($PORT, which `next start` reads), each with its own Postgres from
+# docker-compose.db.yml, and points DATABASE_URL at it. pairrun.compose.yml
+# does the same with Docker Compose.
+version: 1
+app:
+  build: npm ci && npm run build
+  start: npm start
+  ready: /healthz
+  services: docker-compose.db.yml
+  seed: npm run seed
+  database:
+    service: db
+    url_env: DATABASE_URL
+flows:
+  - perf/browse.spec.ts
+  - perf/checkout.spec.ts
+  - perf/login.spec.ts
+  - perf/account.spec.ts
+# Logs in once per side; every flow starts logged in unless it opts out.
+auth:
+  setup: perf/login.setup.ts

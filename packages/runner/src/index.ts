@@ -1,6 +1,6 @@
 export const PACKAGE_NAME = '@pairrun/runner';
 
-export { AppStageError, type Stage } from './app-side.js';
+export { AppStageError, type DatabaseProbe, type Stage } from './app-side.js';
 export { launchBrowser, type LaunchedBrowser, type LaunchOptions } from './browser.js';
 export { Cleanup } from './cleanup.js';
 export { compareUrls, type CompareOptions, type CompareRunResult } from './compare.js';
@@ -25,6 +25,16 @@ export {
 } from './flow-api.js';
 export { loadFlows, loadFlowSources, urlFlow, type FlowSource } from './load-flows.js';
 export { flagOffSpeed, machineInfo, type MachineInfo } from './machine.js';
+export {
+  QueryLog,
+  withStatementLog,
+  type LogFollower,
+  type LogReader,
+  type QueryLogOptions,
+  type QueryRecorder,
+  type StatementLogRewrite,
+  type TextStream,
+} from './query-log.js';
 export {
   DIAGNOSTIC_RUNS,
   FLAKY_SHARE,

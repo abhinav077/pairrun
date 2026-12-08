@@ -310,6 +310,34 @@ export class DatabaseSnapshots {
   }
 
   /**
+   * Runs one marker query for the database probe (spec D3): a `SELECT '…'` whose only purpose
+   * is to show up in the database's statement log, where it marks the start or end of a step.
+   * It's a simple query (text only, no values), so Postgres logs it as one `statement:` line.
+   *
+   * The query is put on the connection before this method returns, not some time later.
+   * Callers rely on that: they send several markers without awaiting each one, and the
+   * markers must reach the database in the order they were sent.
+   */
+  async logMarker(sql: string): Promise<void> {
+    // #step calls its function at once, and pg queues a query as soon as query() is called.
+    await this.#step((client) => client.query(sql));
+  }
+
+  /**
+   * Reads one server setting with SHOW, such as `log_min_duration_statement`. Resolves with
+   * its value as text, or undefined when the server gave none. A setting's name can't be
+   * passed as a query value, so it's only written into the SQL when it's lowercase letters
+   * and underscores.
+   */
+  async show(name: string): Promise<string | undefined> {
+    if (!/^[a-z_]+$/.test(name)) {
+      throw new Error(`pairrun: "${name}" isn't a Postgres setting's name`);
+    }
+    const { rows } = await this.#step((client) => client.query(`SHOW ${name}`));
+    return stringField(rows[0], name);
+  }
+
+  /**
    * Drops the template (best effort) and closes the connection. Never throws, and gives up
    * after a few seconds: after the last run the database is usually frozen, and a frozen
    * server doesn't answer.

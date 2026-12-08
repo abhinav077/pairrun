@@ -123,7 +123,7 @@ describe('parseConfig: valid files', () => {
         ready: '/healthz',
         services: 'docker-compose.db.yml',
         seed: 'npm run seed',
-        database: { service: 'db', urlEnv: 'DATABASE_URL' },
+        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true },
         secrets: [],
       },
       flows: [
@@ -142,6 +142,18 @@ describe('parseConfig: valid files', () => {
     } satisfies PairrunConfig);
   });
 
+  it('reads database.queries: false, which switches the query probe off (D3)', () => {
+    const text = SHOP_COMMANDS.replace(
+      '    service: db\n',
+      '    service: db\n    queries: false\n',
+    );
+    expect(parseConfig(text).app.database).toStrictEqual({
+      service: 'db',
+      urlEnv: 'DATABASE_URL',
+      queries: false,
+    });
+  });
+
   it('reads a Docker Compose config', () => {
     expect(parseConfig(SHOP_COMPOSE)).toStrictEqual({
       version: 1,
@@ -152,7 +164,7 @@ describe('parseConfig: valid files', () => {
         port: 3000,
         ready: '/healthz',
         seed: 'npm run seed',
-        database: { service: 'db', urlEnv: 'DATABASE_URL' },
+        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true },
         secrets: [],
       },
       flows: [
@@ -184,7 +196,7 @@ describe('parseConfig: valid files', () => {
         services: 'docker-compose.db.yml',
         seed: 'npm run seed',
         secrets: ['STRIPE_TEST_KEY'],
-        database: { service: 'db', urlEnv: 'DATABASE_URL' },
+        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true },
       },
       flows: [
         { kind: 'file', file: 'perf/checkout.spec.ts', memory: false },
@@ -393,6 +405,20 @@ describe('parseConfig: wrong values', () => {
         'flows: [a.spec.ts]',
       ],
       'pairrun.yml:7:14: app.database.url_env must be an environment variable name, like DATABASE_URL (letters, digits and _, not starting with a digit), not "database-url"',
+    ],
+    [
+      'queries that is not true or false',
+      [
+        'version: 1',
+        'app:',
+        '  start: npm start',
+        '  services: docker-compose.db.yml',
+        '  database:',
+        '    service: db',
+        '    queries: off',
+        'flows: [a.spec.ts]',
+      ],
+      'pairrun.yml:7:14: app.database.queries must be true or false, not "off"',
     ],
     [
       'flows that are not a list',

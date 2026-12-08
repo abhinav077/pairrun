@@ -24,7 +24,13 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { harDocument, RunCollector, type RunMetrics, type SettleOptions } from '@pairrun/probes';
+import {
+  harDocument,
+  RunCollector,
+  type RunMetrics,
+  type RunQueries,
+  type SettleOptions,
+} from '@pairrun/probes';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 
 import {
@@ -38,6 +44,7 @@ import {
 import { cpuDeltaMs, rendererSnapshot, type CpuSnapshot } from './cpu-time.js';
 import { withStepRecorder, type Flow, type StepTiming, type StorageState } from './flow-api.js';
 import { createSpeedCheck, readStealMs } from './machine.js';
+import type { QueryRecorder } from './query-log.js';
 import type { BlockMode } from './study.js';
 
 export type Side = 'base' | 'pr';
@@ -63,6 +70,11 @@ export interface SideTarget {
    * difference is the run's server CPU time. undefined when it can't be read.
    */
   readonly serverCpu?: () => CpuSnapshot | undefined;
+  /**
+   * Starts recording this run's database queries (D3), just before the flow starts. undefined
+   * when the side has no database probe.
+   */
+  readonly queries?: () => QueryRecorder | undefined;
 }
 
 export interface RunFailure {
@@ -543,6 +555,7 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   let failure: RunFailure | undefined;
   let metrics: RunMetrics | undefined;
   let work: { mainThreadCpu?: number | undefined; serverCpu?: number | undefined } = {};
+  let queries: RunQueries | undefined;
   try {
     const context = await browser.newContext({
       baseURL: target.url,
@@ -564,6 +577,11 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     // The work metrics (D1.6, D1.7), read around the flow and its last paint only.
     const rendererBefore = rendererSnapshot();
     const serverBefore = target.serverCpu?.();
+    // The database probe (D3). Like everything about it, starting it can't fail the run.
+    const recorder = quietly(() => target.queries?.());
+    const markStep = (step: string): void => {
+      quietly(() => recorder?.mark(step));
+    };
     const limit = timeLimit(
       args.timeoutMs,
       `pairrun: the run timed out after ${seconds(args.timeoutMs)} (the flow, or its page's last paint, never finished)`,
@@ -583,10 +601,13 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
           {
             start: (title) => {
               network.startStep(title);
+              markStep(title);
             },
             settle: settleNetwork,
             end: () => {
               network.endStep();
+              // What the database logs from here on is outside any step again.
+              markStep('');
             },
           },
         );
@@ -611,6 +632,16 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     } finally {
       limit.clear();
     }
+    // Always called, so the recording stops; a failed flow's queries are thrown away.
+    try {
+      const finished = recorder?.finish(network.requestWindows());
+      // After Ctrl-C nobody wants the result, and waiting for the log would hold up the cleanup.
+      if (signal?.aborted === true) finished?.catch(() => undefined);
+      else if (failure === undefined) queries = await finished;
+      else await finished;
+    } catch {
+      // No query data for this run. The probe never fails a run.
+    }
 
     let trace: string | undefined;
     if (tracing) {
@@ -626,6 +657,7 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
         ...(await collector.metrics()),
         ...(mainThreadCpu === undefined ? {} : { mainThreadCpu }),
         ...(serverCpu === undefined ? {} : { serverCpu }),
+        ...(queries === undefined ? {} : { queries }),
       };
     }
     // Saved after the metrics, which wait for the last response sizes.
@@ -673,6 +705,15 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   }
   if (failure !== undefined) return { ...record, failure };
   return metrics === undefined ? record : { ...record, metrics };
+}
+
+/** Runs `action`; if it throws, gives undefined instead. For the database probe, which must never fail a run. */
+function quietly<T>(action: () => T): T | undefined {
+  try {
+    return action();
+  } catch {
+    return undefined;
+  }
 }
 
 /** Keeps other sites out of a run's context the way `block` says (C12; study.ts). */

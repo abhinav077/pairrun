@@ -51,6 +51,7 @@ import {
   type AppProcess,
 } from './processes.js';
 import type { Side, SideTarget } from './run-loop.js';
+import { QueryLog, withStatementLog } from './query-log.js';
 import { onCpus } from './study.js';
 
 /** Where a side failed: building, starting, seeding, logging in (auth.setup), or during the runs. */
@@ -104,6 +105,15 @@ export interface SideStudy {
   readonly quietHealthchecks?: boolean;
 }
 
+/**
+ * Whether a side's database queries are counted (spec D3), and if not, why not, in plain
+ * words for the run log.
+ */
+export interface DatabaseProbe {
+  readonly on: boolean;
+  readonly reason?: string;
+}
+
 /** Longest a build may take. */
 const BUILD_TIMEOUT_MS = 30 * 60_000;
 /** Longest a seed may take. */
@@ -128,6 +138,12 @@ export class AppSide {
   #warnings: readonly string[] = [];
   /** The app container's cgroup folder (Compose), for its CPU time (D1.7). */
   #appCgroup: string | undefined;
+  /** Whether prepare() added Postgres's logging flags to the database service's command (D3). */
+  #statementLog = false;
+  /** Reads the database's log during runs (D3). Only set when the probe is on. */
+  #queryLog: QueryLog | undefined;
+  /** Why the database probe is off, once that's known. */
+  #probeOff: string | undefined;
 
   constructor(options: AppSideOptions) {
     this.side = options.side;
@@ -140,6 +156,16 @@ export class AppSide {
    */
   get warnings(): readonly string[] {
     return this.#warnings;
+  }
+
+  /**
+   * Whether this side's database queries are counted (D3): on once the database has started
+   * with its statement log and pairrun is reading it. undefined when the app has no database.
+   */
+  get databaseProbe(): DatabaseProbe | undefined {
+    if (this.#options.app.database === undefined) return undefined;
+    if (this.#queryLog !== undefined) return { on: true };
+    return this.#probeOff === undefined ? { on: false } : { on: false, reason: this.#probeOff };
   }
 
   /** The app's address once it has started, e.g. `http://localhost:41234`. */
@@ -199,12 +225,13 @@ export class AppSide {
       ...(database === undefined ? {} : { databaseService: database }),
     });
     const study = this.#options.study ?? {};
-    this.#model = studyModel(isolated.model, {
+    const studied = studyModel(isolated.model, {
       ...(study.cpus === undefined ? {} : { cpuset: study.cpus }),
       ...(database === undefined ? {} : { databaseService: database }),
       ramDisk: study.ramDisk === true,
       quietHealthchecks: study.quietHealthchecks === true,
     });
+    this.#model = this.#withQueryProbe(studied);
     this.#warnings = isolated.warnings;
     this.#project = new ComposeProject(
       this.#options.project,
@@ -338,7 +365,61 @@ export class AppSide {
       beforeRun: () => this.#beforeRun(),
       afterRun: () => this.#afterRun(),
       serverCpu: () => this.#serverCpu(),
+      queries: () => this.#queryLog?.beginRun(),
     };
+  }
+
+  /**
+   * Switches the database's statement log on in the Compose model (D3), unless pairrun.yml
+   * says `queries: false` or the service's command isn't one pairrun can add flags to. Then
+   * the model stays as it is, and the reason is kept for the run log.
+   */
+  #withQueryProbe(model: ComposeModel): ComposeModel {
+    const database = this.#options.app.database;
+    if (database === undefined) return model;
+    if (!database.queries) {
+      this.#probeOff = 'app.database.queries is false in pairrun.yml';
+      return model;
+    }
+    const rewritten = withStatementLog(model, database.service);
+    this.#statementLog = rewritten.on;
+    if (!rewritten.on) this.#probeOff = rewritten.reason;
+    return rewritten.model;
+  }
+
+  /**
+   * Starts reading the database's log (D3), once pairrun is connected to it. The database
+   * probe is an extra: whatever goes wrong here switches it off with a reason, and the
+   * comparison goes on without query counts.
+   */
+  async #startQueryLog(project: ComposeProject, service: string): Promise<void> {
+    const database = this.#database;
+    if (!this.#statementLog || database === undefined) return;
+    try {
+      // The flags were added to the command, but an image may not pass them on to Postgres.
+      const logged = await database.show('log_min_duration_statement');
+      if (logged !== '0') {
+        this.#probeOff = `the "${service}" database didn't start with its statement log on (log_min_duration_statement is ${logged ?? 'not set'}, not 0), so its image doesn't seem to pass the command's flags on to Postgres`;
+        return;
+      }
+      const [container] = await project.containerIds([service]);
+      if (container === undefined) {
+        this.#probeOff = `the "${service}" service has no running container to read the log from`;
+        return;
+      }
+      const queryLog = new QueryLog({
+        container,
+        env: this.#options.env,
+        mark: (sql) => database.logMarker(sql),
+      });
+      this.#queryLog = queryLog;
+      this.#options.cleanup.add(`stop reading the ${this.side} database log`, () => {
+        queryLog.stop();
+        return Promise.resolve();
+      });
+    } catch (error) {
+      this.#probeOff = `pairrun couldn't read the "${service}" database's log: ${describe(error)}`;
+    }
   }
 
   /**
@@ -484,6 +565,7 @@ export class AppSide {
         await this.#serviceLogs(),
       );
     }
+    await this.#startQueryLog(project, database.service);
   }
 
   /** The Compose project's last log lines (all services), or none if Docker can't give them. */

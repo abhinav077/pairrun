@@ -14,6 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
   compareRefs,
+  comparisonProbe,
   processStart,
   takeLock,
   UsageError,
@@ -349,5 +350,26 @@ describe('takeLock', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('comparisonProbe', () => {
+  it('is on only when both sides count queries, and gives the first reason otherwise', () => {
+    expect(comparisonProbe({ on: true }, { on: true })).toEqual({ on: true });
+    expect(comparisonProbe({ on: false, reason: 'base is off' }, { on: true })).toEqual({
+      on: false,
+      reason: 'base is off',
+    });
+    expect(comparisonProbe({ on: true }, { on: false, reason: 'pr is off' })).toEqual({
+      on: false,
+      reason: 'pr is off',
+    });
+    expect(
+      comparisonProbe({ on: false, reason: 'base is off' }, { on: false, reason: 'pr is off' }),
+    ).toEqual({ on: false, reason: 'base is off' });
+  });
+
+  it('is undefined when the app has no database', () => {
+    expect(comparisonProbe(undefined, undefined)).toBeUndefined();
   });
 });

@@ -30,6 +30,8 @@ export interface RecordableRequest {
   method(): string;
   url(): string;
   postData?(): string | null;
+  /** `fetch`, `xhr`, `script`, `image`… */
+  resourceType?(): string;
   headers?(): Record<string, string>;
   failure?(): { errorText: string } | null;
   sizes?(): Promise<{ responseBodySize: number }>;
@@ -77,10 +79,14 @@ export interface RequestCount {
   readonly same: number;
   /** Bytes of the response bodies as sent (compressed, if they were). */
   readonly bytes: number;
+  /** Made by the page's code (`fetch` or XMLHttpRequest), not a file the page loads (D2.3). */
+  readonly api?: true;
   /** The host, when it isn't the app's own (D2.5). */
   readonly host?: string;
   /** A text response over 1 KB came without compression (D2.4). */
   readonly uncompressed?: true;
+  /** Every one was a GET that got a 2xx answer: only then do the two flags below say anything. */
+  readonly cacheable?: true;
   /** Every successful GET response had a `Cache-Control` header (D2.4). */
   readonly cacheControl?: true;
   /** Every successful GET response had an `ETag` header (D2.4). */
@@ -147,6 +153,7 @@ interface RequestRecord {
   /** Tells the very same request from one that only shares its key. */
   readonly variant: string;
   readonly method: string;
+  readonly api: boolean;
   readonly host?: string;
   status?: number;
   statusText?: string;
@@ -333,6 +340,7 @@ export class NetworkRecorder {
       key: requestKey(method, url.href, this.#appOrigin),
       variant: createHash('sha1').update(`${url.pathname}${url.search}\n${body}`).digest('hex'),
       method,
+      api: ['fetch', 'xhr'].includes(request.resourceType?.() ?? ''),
       ...(url.origin === this.#appOrigin ? {} : { host: url.host }),
       ...(this.#har ? { url: url.href, requestHeaders: request.headers?.() ?? {} } : {}),
       started: Date.now(),
@@ -367,15 +375,13 @@ export class NetworkRecorder {
   /**
    * The browser reports an unhandled promise rejection the same way as an
    * uncaught exception; the page's own `unhandledrejection` event says which
-   * ones were rejections.
+   * ones were rejections. Only an exact match counts: a rejection with the
+   * reason `undefined` must not relabel "Cannot read properties of undefined".
    */
   #markRejections(): void {
     for (const message of this.#rejections.splice(0)) {
       const match = this.#errors.find(
-        (error) =>
-          error.kind === 'exception' &&
-          (error.raw === message ||
-            (message !== '' && (error.raw.includes(message) || message.includes(error.raw)))),
+        (error) => error.kind === 'exception' && error.raw === message,
       );
       if (match !== undefined) match.kind = 'rejection';
     }
@@ -405,7 +411,9 @@ export class NetworkRecorder {
           count: records.length,
           same: Math.max(...variants.values()),
           bytes: records.reduce((sum, r) => sum + bytesOf(r), 0),
+          ...(records.every((r) => r.api) ? { api: true as const } : {}),
           ...(host === undefined ? {} : { host }),
+          ...(answered.length === records.length ? { cacheable: true as const } : {}),
           ...(records.some(isUncompressedText) ? { uncompressed: true as const } : {}),
           ...(everyHas('cache-control') ? { cacheControl: true as const } : {}),
           ...(everyHas('etag') ? { etag: true as const } : {}),

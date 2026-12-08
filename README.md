@@ -45,7 +45,7 @@ Base is where `my-branch` split off `main` (their merge base). pairrun checks bo
 
 Besides page speed, pairrun counts what each flow step does on the network and which errors its pages raise, and reports what the PR changed:
 
-- new, removed and duplicate requests, and N+1 API calls (5 or more requests to one URL in a step where base made at most 1);
+- new, removed and duplicate requests, and N+1 API calls (5 or more `fetch` or XHR requests to one URL in a step where base made at most 1);
 - a step that downloads clearly more, text responses sent without compression, and a lost `Cache-Control` or `ETag` header;
 - new third-party domains;
 - new console errors, uncaught exceptions, unhandled promise rejections, 4xx and 5xx responses, and failed requests.
@@ -58,7 +58,7 @@ These are exact counts, not statistics. Every `test.step` waits until the networ
 pnpm pairrun compare --base main --pr my-branch --config examples/shop/pairrun.yml --quick
 ```
 
-`run: { mode: quick }` in `pairrun.yml` makes quick the default, and `--full` overrides it. In quick mode each run's network file (HAR) is saved under `.pairrun/…/network/`; a full run saves them for its diagnostic runs. Cookies, `Authorization` headers, and any header or query parameter whose name contains `token`, `key`, `secret`, `session` or `auth` are removed, and bodies are never saved.
+`run: { mode: quick }` in `pairrun.yml` makes quick the default, and `--full` overrides it. In quick mode each run's network file (HAR) is saved under `.pairrun/…/network/`; a full run saves them for its diagnostic runs. Cookies, `Authorization` headers, and any header or query parameter whose name contains `token`, `key`, `secret`, `session` or `auth` are removed (from URLs inside `Referer` and `Location` too), and bodies are never saved.
 
 ## Example app
 

@@ -3,12 +3,15 @@
  * upload from a public repo:
  * - `Cookie`, `Set-Cookie` and `Authorization` headers removed;
  * - headers and query parameters whose name matches
- *   `token|key|secret|session|auth` removed;
+ *   `token|key|secret|session|auth` removed, and the usual other names for a
+ *   secret (`password`, `signature`, `sig`, `jwt`, `sid`, `code`);
+ * - the same query parameters removed from URLs inside header values
+ *   (`Referer`, `Location`);
  * - a user name and password in a URL removed;
  * - bodies never saved.
  */
 
-const SECRET_NAME = /token|key|secret|session|auth/i;
+const SECRET_NAME = /token|key|secret|session|auth|passw|pwd|signature|jwt|^sig$|^sid$|^code$/i;
 const ALWAYS_REMOVED = new Set(['cookie', 'set-cookie', 'authorization', 'proxy-authorization']);
 
 export interface HarHeader {
@@ -45,7 +48,7 @@ export function isSecretName(name: string): boolean {
 export function scrubHeaders(headers: Readonly<Record<string, string>>): HarHeader[] {
   return Object.entries(headers)
     .filter(([name]) => !isSecretName(name))
-    .map(([name, value]) => ({ name, value }))
+    .map(([name, value]) => ({ name, value: scrubValue(value) }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -59,6 +62,15 @@ export function scrubUrl(url: string): string {
     if (isSecretName(name)) parsed.searchParams.delete(name);
   }
   return parsed.href;
+}
+
+/** A header value that is a URL or a path with a query (`Referer`, `Location`), scrubbed like one. */
+function scrubValue(value: string): string {
+  if (!value.includes('?')) return value;
+  if (/^https?:\/\//i.test(value)) return scrubUrl(value);
+  if (!value.startsWith('/')) return value;
+  const scrubbed = URL.parse(scrubUrl(`http://path.invalid${value}`));
+  return scrubbed === null ? value : `${scrubbed.pathname}${scrubbed.search}${scrubbed.hash}`;
 }
 
 /** The HAR 1.2 document for one run's entries. */

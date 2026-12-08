@@ -128,6 +128,8 @@ describe('the recorder in a real browser', () => {
       count: 1,
       same: 1,
       bytes: 11,
+      api: true,
+      cacheable: true,
       cacheControl: true,
     });
     expect(open.errors).toEqual([]);
@@ -137,7 +139,15 @@ describe('the recorder in a real browser', () => {
   it('keeps a request that starts after the step returned in that step (settle wait)', () => {
     for (const side of ['base', 'pr'] as const) {
       expect(stepOf(side, 'load more').requests).toEqual([
-        { key: 'GET /api/late', count: 1, same: 1, bytes: 2000, uncompressed: true },
+        {
+          key: 'GET /api/late',
+          count: 1,
+          same: 1,
+          bytes: 2000,
+          api: true,
+          cacheable: true,
+          uncompressed: true,
+        },
       ]);
     }
   });

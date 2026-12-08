@@ -5,8 +5,9 @@
  * **no** base run (errors: in at least half of the PR runs and no base run),
  * so one odd run on either side never makes a finding.
  *
- * - N+1 API calls (D2.3): 5 or more requests to one URL in a step where base
- *   made at most 1. Blocks.
+ * - N+1 API calls (D2.3): 5 or more `fetch`/XHR requests to one URL in a step
+ *   where base made at most 1. Blocks. Files the page loads (scripts, images)
+ *   never count: a PR that splits its code into more chunks is not an N+1.
  * - Duplicate requests (D2.2): the very same request made twice or more in a
  *   step, more often than on base.
  * - New and removed requests (D2.1), and more or fewer of one.
@@ -185,7 +186,8 @@ function requestFindings(
     });
 
     const host = p.find((r) => r !== undefined)?.host;
-    if (minPr >= N_PLUS_ONE_MIN && maxBase <= N_PLUS_ONE_BASE) {
+    const api = p.every((r) => r?.api === true);
+    if (api && minPr >= N_PLUS_ONE_MIN && maxBase <= N_PLUS_ONE_BASE) {
       findings.push(finding('n-plus-one', 'regression'));
     } else if (Math.min(...same(p)) >= 2 && Math.max(...same(b)) < Math.min(...same(p))) {
       findings.push(finding('duplicate-request', 'warning'));
@@ -220,7 +222,8 @@ function requestFindings(
       ['cacheControl', 'Cache-Control'],
       ['etag', 'ETag'],
     ] as const) {
-      if (every(b, flag) && none(p, flag)) {
+      // A PR response that failed or never came is an error, not a lost header.
+      if (every(b, flag) && none(p, flag) && every(p, 'cacheable')) {
         findings.push({
           ...finding('lost-caching', 'warning', { header }),
           base: `has ${header}`,
@@ -262,7 +265,9 @@ function transferFindings(
 
 /**
  * New errors (D2.7): in at least half of the PR's runs and in no base run, in
- * any step. Each is reported in the step where the PR raised it most often.
+ * any step; and in at least 2 runs when there are 2 or more, so one odd run
+ * (a message with a changing number in it) never blocks. Each is reported in
+ * the step where the PR raised it most often.
  */
 function errorFindings(
   flow: string,
@@ -304,7 +309,8 @@ function errorFindings(
   }
   const findings: Finding[] = [];
   for (const [key, entry] of seen) {
-    if (inBase.has(key) || entry.runs < ERROR_SHARE * pr.length) continue;
+    const needed = Math.max(Math.ceil(ERROR_SHARE * pr.length), Math.min(2, pr.length));
+    if (inBase.has(key) || entry.runs < needed) continue;
     const step = [...entry.runsByStep.entries()].sort(
       ([a, runsA], [b, runsB]) => runsB - runsA || steps.indexOf(a) - steps.indexOf(b),
     )[0]?.[0];

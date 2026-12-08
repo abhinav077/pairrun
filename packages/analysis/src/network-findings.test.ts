@@ -110,7 +110,7 @@ describe('networkFindings', () => {
 
   it('blocks on N+1 API calls: 5 or more where base made at most 1 (D2.3)', () => {
     const many = (count: number): StepNetwork =>
-      step('open shop', ['GET /', { key: 'GET /api/ratings/:id', count, same: 1 }]);
+      step('open shop', ['GET /', { key: 'GET /api/ratings/:id', count, same: 1, api: true }]);
     const base = thrice(many(1));
     expect(networkFindings('browse', base, thrice(many(24)))).toMatchObject([
       {
@@ -166,8 +166,12 @@ describe('networkFindings', () => {
   });
 
   it('warns about lost compression and lost caching headers (D2.4)', () => {
-    const base = thrice(step('s', [{ key: 'GET /api/list', cacheControl: true, etag: true }]));
-    const pr = thrice(step('s', [{ key: 'GET /api/list', uncompressed: true, etag: true }]));
+    const base = thrice(
+      step('s', [{ key: 'GET /api/list', cacheable: true, cacheControl: true, etag: true }]),
+    );
+    const pr = thrice(
+      step('s', [{ key: 'GET /api/list', cacheable: true, uncompressed: true, etag: true }]),
+    );
     expect(networkFindings('f', base, pr)).toMatchObject([
       { type: 'uncompressed', subject: 'GET /api/list', base: 'compressed', pr: 'not compressed' },
       {
@@ -177,6 +181,33 @@ describe('networkFindings', () => {
         pr: 'no Cache-Control',
       },
     ]);
+  });
+
+  it("doesn't call more script files an N+1, or a failed response a lost header", () => {
+    const chunks = (count: number): StepNetwork =>
+      step('open shop', [{ key: 'GET /_next/static/chunks/:hash.js', count }]);
+    expect(networkFindings('f', thrice(chunks(1)), thrice(chunks(6)))).toMatchObject([
+      { type: 'more-requests', verdict: 'warning' },
+    ]);
+    const base = thrice(step('s', [{ key: 'GET /api/list', cacheable: true, etag: true }]));
+    const failing = thrice(
+      step(
+        's',
+        [{ key: 'GET /api/list' }],
+        [{ kind: 'http', message: '500 GET /api/list', count: 1 }],
+      ),
+    );
+    expect(networkFindings('f', base, failing).map((f) => f.type)).toEqual(['new-error']);
+  });
+
+  it('needs an error in 2 runs when there are 2 or more, so one odd run never blocks', () => {
+    const page = (message: string): RunMetrics =>
+      run(step('s', ['GET /'], [{ kind: 'exception', message, count: 1 }]));
+    const base = [page('took 12ms'), page('took 12ms')];
+    expect(networkFindings('f', base, [page('took 12ms'), page('took 13ms')])).toEqual([]);
+    expect(networkFindings('f', base, [page('took 13ms'), page('took 13ms')])).toHaveLength(1);
+    // With one run per side there is nothing else to go on.
+    expect(networkFindings('f', [page('a')], [page('b')])).toHaveLength(1);
   });
 
   it('reports a new third-party domain once, not also as a new request (D2.5)', () => {
@@ -303,7 +334,11 @@ describe('analyzeComparison in quick mode (J6)', () => {
 
   it('blocks on an N+1 or a new uncaught exception, and puts blocking findings first', () => {
     const pr = run(
-      step('open shop', [...HOME, 'GET /api/extra', { key: 'GET /api/ratings/:id', count: 9 }]),
+      step('open shop', [
+        ...HOME,
+        'GET /api/extra',
+        { key: 'GET /api/ratings/:id', count: 9, api: true },
+      ]),
       step('open product', ['GET /p'], [{ kind: 'exception', message: 'boom', count: 1 }]),
     );
     const base = run(step('open shop', HOME), step('open product', ['GET /p']));
@@ -348,7 +383,7 @@ describe('analyzeComparison in a full run', () => {
         flow: 'home',
         side: 'pr',
         pair,
-        metrics: metrics(lcp + (pair % 2), [{ key: 'GET /api/item/:id', count: 6 }]),
+        metrics: metrics(lcp + (pair % 2), [{ key: 'GET /api/item/:id', count: 6, api: true }]),
       });
     }
     const analysis = analyzeComparison(runs, { seed: 's' });

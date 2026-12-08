@@ -277,12 +277,17 @@ describe('NetworkRecorder', () => {
       count: 1,
       same: 1,
       bytes: 5000,
+      cacheable: true,
       uncompressed: true,
     });
     expect(byKey.get('GET /small')?.uncompressed).toBeUndefined();
     expect(byKey.get('GET /zipped')?.uncompressed).toBeUndefined();
     expect(byKey.get('GET /photo.png')?.uncompressed).toBeUndefined();
-    expect(byKey.get('GET /cached.css')).toMatchObject({ cacheControl: true, etag: true });
+    expect(byKey.get('GET /cached.css')).toMatchObject({
+      cacheable: true,
+      cacheControl: true,
+      etag: true,
+    });
     expect(byKey.get('GET cdn.example.com/widget.js')?.host).toBe('cdn.example.com');
   });
 
@@ -308,6 +313,8 @@ describe('NetworkRecorder', () => {
     });
     emit('weberror', { error: () => ({ name: 'Error', message: 'payment declined' }) });
     void bindings.get(REJECTION_BINDING)?.({}, 'payment declined');
+    // Not a match for the TypeError above, though its text contains the word.
+    void bindings.get(REJECTION_BINDING)?.({}, 'undefined');
     request(emit, `${APP}/api/orders/7`, { status: 404 });
     request(emit, `${APP}/api/slow`, { failure: 'net::ERR_CONNECTION_REFUSED' });
     // Not errors: a request cut off by leaving the page, and another site that pairrun blocks.
@@ -361,7 +368,14 @@ describe('NetworkRecorder', () => {
       request: () => req,
     });
     expect((await network.result()).steps[0]?.requests).toEqual([
-      { key: 'GET /api/beacon', count: 1, same: 1, bytes: 2048, uncompressed: true },
+      {
+        key: 'GET /api/beacon',
+        count: 1,
+        same: 1,
+        bytes: 2048,
+        cacheable: true,
+        uncompressed: true,
+      },
     ]);
   });
 
@@ -436,9 +450,21 @@ describe('scrubbing (I6)', () => {
   });
 
   it('removes secret query parameters and credentials from URLs', () => {
-    expect(scrubUrl('https://u:p@shop.test/cb?code=1&id_token=x&apiKey=y&page=2')).toBe(
-      'https://shop.test/cb?code=1&page=2',
-    );
+    expect(
+      scrubUrl('https://u:p@shop.test/cb?code=1&id_token=x&apiKey=y&password=z&sig=s&page=2'),
+    ).toBe('https://shop.test/cb?page=2');
+    // URLs inside header values lose them too.
+    expect(
+      scrubHeaders({
+        referer: 'http://localhost:3001/reset?token=abc&step=2',
+        location: '/cb?access_token=abc&next=home',
+        accept: 'a?b',
+      }),
+    ).toEqual([
+      { name: 'accept', value: 'a?b' },
+      { name: 'location', value: '/cb?next=home' },
+      { name: 'referer', value: 'http://localhost:3001/reset?step=2' },
+    ]);
     expect(scrubUrl('not a url')).toBe('not a url');
   });
 });
@@ -458,6 +484,11 @@ describe('normalizeMessage', () => {
       'user :id gone',
     );
     expect(normalizeMessage('status 404')).toBe('status 404');
+    // A path without a host, and a lone carriage return (a line ending on GitHub).
+    expect(normalizeMessage('Request to /api/reset/81234?token=s3cret failed.')).toBe(
+      'Request to /api/reset/:id?token failed.',
+    );
+    expect(normalizeMessage('first\r## second')).toBe('first');
     expect(normalizeMessage('x'.repeat(400))).toHaveLength(300);
   });
 });

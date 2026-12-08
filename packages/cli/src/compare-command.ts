@@ -179,7 +179,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
       const least = runMode === 'full' || v['base-url'] !== undefined ? 2 : 1;
       if (!Number.isInteger(pairs) || pairs < least || pairs > 1000) {
         throw new ConfigError(
-          `--pairs must be a whole number from 2 to 1000, got "${v.pairs ?? ''}"`,
+          `--pairs must be a whole number from ${String(least)} to 1000, got "${v.pairs ?? ''}"`,
         );
       }
     }

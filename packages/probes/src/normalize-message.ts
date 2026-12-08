@@ -11,6 +11,8 @@ import { normalizeUrl } from './normalize-url.js';
 const MAX_MESSAGE_CHARS = 300;
 
 const URL_IN_TEXT = /https?:\/\/[^\s"'`<>)\]]+/g;
+/** A path written without its host, such as `/api/orders/81234?token=abc`. */
+const PATH_IN_TEXT = /(^|[\s("'`=])(\/[^\s"'`<>)\]]+)/g;
 /** `:12` or `:12:345` after a file's URL: the line and column, which change with every build. */
 const LINE_AND_COLUMN = /(:\d+){1,2}$/;
 const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
@@ -25,7 +27,7 @@ const LONG_NUMBER = /\d{4,}/g;
 export function normalizeMessage(text: string, appOrigin?: string): string {
   const firstLine =
     text
-      .split('\n')
+      .split(/\r\n|\r|\n/)
       .map((line) => line.trim())
       .find((line) => line !== '') ?? '';
   const normalised = firstLine
@@ -34,6 +36,12 @@ export function normalizeMessage(text: string, appOrigin?: string): string {
       const trailing = /[.,;:!?]+$/.exec(url)?.[0] ?? '';
       const bare = url.slice(0, url.length - trailing.length).replace(LINE_AND_COLUMN, '');
       return `${normalizeUrl(bare, appOrigin)}${trailing}`;
+    })
+    // Paths without a host get the same treatment, so no query value is ever kept.
+    .replace(PATH_IN_TEXT, (_match, before: string, path: string) => {
+      const trailing = /[.,;:!?]+$/.exec(path)?.[0] ?? '';
+      const bare = path.slice(0, path.length - trailing.length).replace(LINE_AND_COLUMN, '');
+      return `${before}${normalizeUrl(`http://path.invalid${bare}`, 'http://path.invalid')}${trailing}`;
     })
     .replace(UUID, ':id')
     .replace(LONG_HEX, ':id')

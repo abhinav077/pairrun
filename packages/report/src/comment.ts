@@ -482,11 +482,14 @@ function formatDuration(ms: number): string {
 
 /** Keep table cells and HTML intact: escape Markdown table pipes and HTML. */
 export function escape(text: string): string {
-  return text
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('|', '\\|')
-    .replaceAll('`', "'")
-    .replaceAll('\n', ' ');
+  return (
+    text
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('|', '\\|')
+      .replaceAll('`', "'")
+      // A lone carriage return ends a line on GitHub too.
+      .replace(/[\r\n]+/g, ' ')
+  );
 }

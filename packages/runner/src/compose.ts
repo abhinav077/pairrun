@@ -1033,6 +1033,23 @@ async function setPaused(
   );
 }
 
+/**
+ * The main process id of a running container, as this machine sees it (`docker inspect`), or
+ * undefined when docker can't say. Used to find the container's cgroup (D1.7).
+ */
+export async function containerPid(
+  id: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<number | undefined> {
+  const result = await runDocker(
+    ['inspect', '--type', 'container', '--format', '{{.State.Pid}}', id],
+    { env, scrub: unchanged, timeoutMs: FREEZE_TIMEOUT_MS, keepStdout: true },
+  );
+  if (!succeeded(result)) return undefined;
+  const pid = Number(result.stdout.trim());
+  return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+}
+
 /** Whether each container is paused (`docker inspect`), or undefined when docker can't say. */
 async function pausedStates(
   ids: readonly string[],

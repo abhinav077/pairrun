@@ -25,6 +25,7 @@ import type { Cleanup } from './cleanup.js';
 import {
   ComposeError,
   ComposeProject,
+  containerPid,
   isolateModel,
   loadComposeModel,
   pauseContainers,
@@ -37,6 +38,7 @@ import {
   postgresUrl,
   type PostgresAccess,
 } from './database.js';
+import { cgroupCpuMs, cgroupDirOf, processGroupSnapshot, type CpuSnapshot } from './cpu-time.js';
 import type { StorageState } from './flow-api.js';
 import {
   CommandFailedError,
@@ -108,6 +110,8 @@ export class AppSide {
   #appContainers: readonly string[] = [];
   #serviceContainers: readonly string[] = [];
   #warnings: readonly string[] = [];
+  /** The app container's cgroup folder (Compose), for its CPU time (D1.7). */
+  #appCgroup: string | undefined;
 
   constructor(options: AppSideOptions) {
     this.side = options.side;
@@ -236,6 +240,10 @@ export class AppSide {
       } catch (error) {
         throw new AppStageError(this.side, 'start', describe(error), await this.tail());
       }
+      const [container] = await project.containerIds([app.service]).catch(() => []);
+      const pid =
+        container === undefined ? undefined : await containerPid(container, this.#options.env);
+      this.#appCgroup = pid === undefined ? undefined : cgroupDirOf(pid);
       return;
     }
 
@@ -300,7 +308,19 @@ export class AppSide {
       ...(storageState === undefined ? {} : { storageState }),
       beforeRun: () => this.#beforeRun(),
       afterRun: () => this.#afterRun(),
+      serverCpu: () => this.#serverCpu(),
     };
+  }
+
+  /**
+   * The app's CPU time so far (D1.7): every process in its group (plain commands), or its
+   * container's cgroup (Compose). undefined when it can't be read (not Linux, cgroup v1).
+   */
+  #serverCpu(): CpuSnapshot | undefined {
+    if (this.#process !== undefined) return processGroupSnapshot(this.#process.pid);
+    if (this.#appCgroup === undefined) return undefined;
+    const ms = cgroupCpuMs(this.#appCgroup);
+    return ms === undefined ? undefined : new Map([['cgroup', ms * 1e6]]);
   }
 
   /**

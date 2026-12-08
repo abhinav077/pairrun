@@ -28,6 +28,7 @@ import { RunCollector, type RunMetrics } from '@pairrun/probes';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 
 import { blockThirdParties, browserControlScript, runSeed } from './browser-controls.js';
+import { cpuDeltaMs, rendererSnapshot, type CpuSnapshot } from './cpu-time.js';
 import { withStepRecorder, type Flow, type StepTiming, type StorageState } from './flow-api.js';
 import { createSpeedCheck, readStealMs } from './machine.js';
 
@@ -48,6 +49,11 @@ export interface SideTarget {
   readonly beforeRun?: () => Promise<{ readonly resetMs?: number }>;
   /** Called after every run: freeze the app again (C10). */
   readonly afterRun?: () => Promise<void>;
+  /**
+   * The app's CPU time so far (D1.7), read just before and just after each flow; the
+   * difference is the run's server CPU time. undefined when it can't be read.
+   */
+  readonly serverCpu?: () => CpuSnapshot | undefined;
 }
 
 export interface RunFailure {
@@ -499,6 +505,7 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   let record: Omit<RunRecord, 'metrics' | 'failure'>;
   let failure: RunFailure | undefined;
   let metrics: RunMetrics | undefined;
+  let work: { mainThreadCpu?: number | undefined; serverCpu?: number | undefined } = {};
   try {
     const context = await browser.newContext({
       baseURL: target.url,
@@ -515,6 +522,9 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
 
     const steps: StepTiming[] = [];
     const page = await context.newPage();
+    // The work metrics (D1.6, D1.7), read around the flow and its last paint only.
+    const rendererBefore = rendererSnapshot();
+    const serverBefore = target.serverCpu?.();
     const limit = timeLimit(
       args.timeoutMs,
       `pairrun: the run timed out after ${seconds(args.timeoutMs)} (the flow, or its page's last paint, never finished)`,
@@ -527,6 +537,10 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
         await settle(context);
       };
       await Promise.race([body(), limit.promise, interrupted]);
+      work = {
+        mainThreadCpu: cpuDeltaMs(rendererBefore, rendererSnapshot()),
+        serverCpu: cpuDeltaMs(serverBefore, target.serverCpu?.()),
+      };
     } catch (error) {
       const screenshot =
         args.saveScreenshot && outDir !== undefined
@@ -548,7 +562,14 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       await context.tracing.stop({ path: trace });
     }
     const stealAfter = readStealMs();
-    if (failure === undefined) metrics = collector.metrics();
+    if (failure === undefined) {
+      const { mainThreadCpu, serverCpu } = work;
+      metrics = {
+        ...collector.metrics(),
+        ...(mainThreadCpu === undefined ? {} : { mainThreadCpu }),
+        ...(serverCpu === undefined ? {} : { serverCpu }),
+      };
+    }
     record = {
       flow: flow.name,
       side,

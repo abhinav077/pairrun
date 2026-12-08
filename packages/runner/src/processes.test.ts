@@ -91,6 +91,34 @@ describe('scrubLine', () => {
       'DB_PASSWD=a PWD=/srv Credentials=c x-auth-token=d my_cookie=e',
       'DB_PASSWD=*** PWD=*** Credentials=*** x-auth-token=*** my_cookie=***',
     ],
+    // Values with commas, brackets, quotes or semicolons in them are hidden whole
+    ['password=abc,def PORT=3000', 'password=*** PORT=3000'],
+    ['token=,leading-comma next', 'token=*** next'],
+    ['secret=a(b)c;x=1', 'secret=***;x=1'],
+    ['session=abc;path=/', 'session=***;path=/'],
+    ['?a=1&api_key=x,y&b=2', '?a=1&api_key=***&b=2'],
+    ['api_key=[abc, def] next', 'api_key=[***] next'],
+    ['auth={"user": {"pw": "x y"}} rest', 'auth={***} rest'],
+    ['token=(never closed and more', 'token=(***'],
+    ['credentials: {"a": "}"}, "user": "bob"', 'credentials: {***}, "user": "bob"'],
+    // Escaped JSON (JSON logged inside a JSON string)
+    [
+      String.raw`{"msg":"{\"password\":\"hunter2\",\"user\":\"bob\"}"}`,
+      String.raw`{"msg":"{\"password\":\"***\",\"user\":\"bob\"}"}`,
+    ],
+    [
+      String.raw`{\"token\": \"p\\\"w\\\\\", \"user\": \"bob\"}`,
+      String.raw`{\"token\": \"***\", \"user\": \"bob\"}`,
+    ],
+    [String.raw`{\"apiKey\":\"never closed`, String.raw`{\"apiKey\":\"***\"`],
+    // Compact JSON: an object, array or number right after the colon
+    ['{"token":{"a":"b"},"user":"bob"}', '{"token":{***},"user":"bob"}'],
+    ['{"apiKeys":["a","b"],"user":"bob"}', '{"apiKeys":[***],"user":"bob"}'],
+    [
+      String.raw`{"msg":"{\"token\":{\"a\":\"b\"},\"user\":\"bob\"}"}`,
+      String.raw`{"msg":"{\"token\":{***},\"user\":\"bob\"}"}`,
+    ],
+    ['{"apiKey":123} done', '{"apiKey":*** done'],
     // Headers and bearer tokens
     ['Authorization: Bearer abc.def', 'Authorization: ***'],
     ['"authorization": "Bearer abc.def"', '"authorization": "***"'],
@@ -106,6 +134,7 @@ describe('scrubLine', () => {
     'connecting to auth-db:5432',
     'password authentication failed for user "shop"',
     'GET http://localhost:3000/@vite/client 200',
+    'reset_token=',
   ];
 
   it.each(scrubbed)('scrubs %s', (line, expected) => {

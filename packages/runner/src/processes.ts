@@ -224,22 +224,20 @@ export async function waitForReady(url: string, options: ReadyOptions = {}): Pro
  * Removes secrets from one log line (spec I6):
  * - passwords in URLs: `postgres://shop:secret@db:5432/shop` → `postgres://shop:***@db:5432/shop`;
  * - values after keys containing token, key, secret, session, auth, password, passwd, pwd, cookie,
- *   credential (case-insensitive), in `key=value`, `key: value`, `"key": "value"` forms;
+ *   credential (case-insensitive), in `key=value`, `key: value`, `"key": "value"` forms, also in
+ *   escaped JSON (`\\"key\\": \\"value\\"`); a value runs to the next space (or `&`, `;`),
+ *   its closing quote, or the bracket that matches its opening one;
  * - the values of `Authorization:` and `Cookie:` / `Set-Cookie:` headers;
  * - bearer tokens (`Bearer abc…`).
  * Everything else stays as it was.
  */
 export function scrubLine(line: string): string {
   // Headers go first: their whole value is hidden, not just its first word.
-  return line
+  const scrubbed = line
     .replace(SECRET_HEADER, '$1$2***')
     .replace(BEARER_TOKEN, '$1***')
-    .replace(URL_PASSWORD, '$1***@')
-    .replace(
-      SECRET_PAIR,
-      (_pair, key: string, separator: string, value: string) =>
-        `${key}${separator}${hideValue(value)}`,
-    );
+    .replace(URL_PASSWORD, '$1***@');
+  return hideSecretPairs(scrubbed);
 }
 
 /**
@@ -618,24 +616,123 @@ const URL_PASSWORD = /\b([a-z][a-z\d+.-]*:\/\/[^\s/?#@:]*:)[^\s/?#]+@/gi;
 /**
  * A key whose value is secret: a word containing token, key, secret, session, auth,
  * password, passwd, pwd, cookie or credential, in any case (API_KEY, accessToken,
- * x-auth-token), with or without quotes.
+ * x-auth-token), with or without quotes. The quotes may be escaped (`\"key\"`), as in JSON
+ * that was logged inside another JSON string.
  */
-const SECRET_KEY = String.raw`["']?[\w.-]*(?:token|key|secret|session|auth|password|passwd|pwd|cookie|credential)[\w.-]*["']?`;
+const SECRET_KEY = String.raw`\\?["']?[\w.-]*(?:token|key|secret|session|auth|password|passwd|pwd|cookie|credential)[\w.-]*\\?["']?`;
 
-/** `=`, or `:` followed by a space or a quote, so `auth-db:5432` isn't taken for a pair. */
-const PAIR_SEPARATOR = String.raw`\s*=\s*|\s*:\s+|\s*:(?=["'])`;
+/**
+ * `=`; `:` followed by a space, a quote, `[` or `{`; or any `:` after a quoted key (compact JSON
+ * such as `"token":{…}` or `"apiKey":123`). So `auth-db:5432` isn't taken for a pair.
+ */
+const PAIR_SEPARATOR = String.raw`\s*=\s*|\s*:\s+|\s*:(?=\\?["'[{])|(?<=["'])\s*:`;
 
-/** A "quoted" or 'quoted' value (to the end of the line if it isn't closed), or one word. */
-const PAIR_VALUE = String.raw`"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s"',;&()[\]{}]+`;
+/** The start of a `key=value`, `key: value` or `"key": "value"` pair with a secret key. */
+const SECRET_PAIR = new RegExp(String.raw`(?<![\w.-])(${SECRET_KEY})(${PAIR_SEPARATOR})`, 'gi');
 
-/** `key=value`, `key: value` and `"key": "value"` pairs with a secret key. The key starts a word. */
-const SECRET_PAIR = new RegExp(
-  String.raw`(?<![\w.-])(${SECRET_KEY})(${PAIR_SEPARATOR})(${PAIR_VALUE})`,
-  'gi',
-);
+/**
+ * Hides the value of every secret pair in a line. Where a value ends is worked out by
+ * secretValueEnd, so a value with commas, brackets or quotes in it is hidden whole.
+ */
+function hideSecretPairs(line: string): string {
+  let result = '';
+  let copiedUpTo = 0;
+  SECRET_PAIR.lastIndex = 0;
+  for (let match = SECRET_PAIR.exec(line); match !== null; match = SECRET_PAIR.exec(line)) {
+    const valueStart = match.index + match[0].length;
+    const valueEnd = secretValueEnd(line, valueStart);
+    if (valueEnd === valueStart) continue; // `token=` with nothing after it
+    result += line.slice(copiedUpTo, valueStart) + hideValue(line.slice(valueStart, valueEnd));
+    copiedUpTo = valueEnd;
+    SECRET_PAIR.lastIndex = valueEnd;
+  }
+  return result + line.slice(copiedUpTo);
+}
 
-/** `"abc"` → `"***"`, `'abc'` → `'***'`, `abc` → `***`. */
+/**
+ * Where a secret value that starts at `start` ends (one past its last character):
+ * - a quoted value (`"…"`, `'…'`, or `\"…\"` in escaped JSON) ends at its closing quote, or at
+ *   the end of the line if it isn't closed;
+ * - a value that starts with `[`, `{` or `(` ends at its matching closer, or at the end of the line;
+ * - any other value runs to the next whitespace, ending early only at `&` (the next query
+ *   parameter) and `;` (the next cookie), so `abc,def` and `a(b)c` are hidden whole.
+ */
+function secretValueEnd(line: string, start: number): number {
+  const first = line.charAt(start);
+  if (first === '"' || first === "'") return quotedEnd(line, start + 1, first, false);
+  if (first === '\\' && (line.charAt(start + 1) === '"' || line.charAt(start + 1) === "'")) {
+    return quotedEnd(line, start + 2, line.charAt(start + 1), true);
+  }
+  if (CLOSERS[first] !== undefined) return bracketEnd(line, start);
+  let end = start;
+  while (end < line.length && !/[\s&;]/.test(line.charAt(end))) end += 1;
+  return end;
+}
+
+/** The closing bracket for each opening one. */
+const CLOSERS: Readonly<Partial<Record<string, string>>> = { '[': ']', '{': '}', '(': ')' };
+
+/**
+ * One past the quote that closes a string whose text starts at `from`. A backslash escapes the
+ * next character. When `escaped` is true the string is itself inside another string, so its
+ * closing quote is written `\"`, and its own escapes are doubled (`\\\"`, `\\\\`).
+ */
+function quotedEnd(line: string, from: number, quote: string, escaped: boolean): number {
+  const closer = escaped ? `\\${quote}` : quote;
+  let index = from;
+  while (index < line.length) {
+    if (line.startsWith(closer, index)) return index + closer.length;
+    if (escaped && line.startsWith('\\\\', index)) {
+      // An escape inside the inner string: two backslashes, then the character it escapes,
+      // which is itself written with a backslash when it's a quote or a backslash.
+      index += 2;
+      index += line.charAt(index) === '\\' ? 2 : 1;
+    } else {
+      index += line.charAt(index) === '\\' && !escaped ? 2 : 1;
+    }
+  }
+  return line.length;
+}
+
+/**
+ * One past the bracket that matches the one at `start`, skipping brackets inside quoted strings
+ * (also `\"…\"` ones in escaped JSON);
+ * the end of the line when it's never closed.
+ */
+function bracketEnd(line: string, start: number): number {
+  const open: string[] = [];
+  let index = start;
+  while (index < line.length) {
+    const char = line.charAt(index);
+    if (char === '"' || char === "'") {
+      index = quotedEnd(line, index + 1, char, false);
+      continue;
+    }
+    const next = line.charAt(index + 1);
+    if (char === '\\' && (next === '"' || next === "'")) {
+      // A string in escaped JSON: `\"…\"`.
+      index = quotedEnd(line, index + 2, next, true);
+      continue;
+    }
+    const closer = CLOSERS[char];
+    if (closer !== undefined) open.push(closer);
+    else if (char === open.at(-1)) {
+      open.pop();
+      if (open.length === 0) return index + 1;
+    }
+    index += 1;
+  }
+  return line.length;
+}
+
+/**
+ * `"abc"` → `"***"`, `'abc'` → `'***'`, `\"abc\"` → `\"***\"`, `[a, b]` → `[***]` (the
+ * brackets stay, so scrubbing again changes nothing), anything else (`abc,def`) → `***`.
+ */
 function hideValue(value: string): string {
-  const quote = value.startsWith('"') || value.startsWith("'") ? value.charAt(0) : '';
-  return `${quote}***${quote}`;
+  const quote = /^\\?["']/.exec(value)?.[0];
+  if (quote !== undefined) return `${quote}***${quote}`;
+  const closer = CLOSERS[value.charAt(0)];
+  if (closer === undefined) return '***';
+  return `${value.charAt(0)}***${value.endsWith(closer) ? closer : ''}`;
 }

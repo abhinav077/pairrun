@@ -11,6 +11,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -285,6 +286,35 @@ describe('removeWorktree', () => {
     expect(await listedWorktrees()).not.toContain(dir);
 
     await expect(removeWorktree(repo, dir)).resolves.toBeUndefined();
+  });
+
+  it('makes git forget a worktree whose folder is already gone', async () => {
+    const dir = join(worktrees, 'crashed-run');
+    await addWorktree(repo, dir, commits.a);
+    rmSync(dir, { recursive: true, force: true });
+    expect(await listedWorktrees()).toContain(dir);
+
+    await removeWorktree(repo, dir);
+    expect(await listedWorktrees()).not.toContain(dir);
+  });
+
+  it("keeps the record of the user's own worktree whose folder was moved away", async () => {
+    const users = join(worktrees, 'users-own');
+    await git(['worktree', 'add', '--quiet', '--detach', users, commits.b], repo);
+    // Moved by hand (or on a drive that isn't mounted): git still has it on record.
+    const movedTo = join(base, 'moved-away');
+    renameSync(users, movedTo);
+    try {
+      const dir = join(worktrees, 'comparison');
+      await addWorktree(repo, dir, commits.a);
+      await removeWorktree(repo, dir);
+
+      expect(await listedWorktrees()).toContain(users);
+      expect(await listedWorktrees()).not.toContain(dir);
+    } finally {
+      renameSync(movedTo, users);
+      await git(['worktree', 'remove', '--force', users], repo);
+    }
   });
 
   it('refuses a folder that holds the repository, and deletes nothing', async () => {

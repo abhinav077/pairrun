@@ -121,7 +121,7 @@ export async function readFileAtCommit(
 
 /**
  * Checks out `sha` into `dir` as a worktree with no branch (a "detached HEAD"), replacing whatever
- * is there, such as a leftover from a crashed run. Stale worktree records are pruned first. The
+ * is there, such as a leftover from a crashed run (folder and git's record of it). The
  * repository's git hooks never run. A relative `dir` is taken from `root`.
  */
 export async function addWorktree(root: string, dir: string, sha: string): Promise<void> {
@@ -148,17 +148,21 @@ export async function addWorktree(root: string, dir: string, sha: string): Promi
 
 /**
  * Removes a worktree made by addWorktree, with its untracked and ignored files (node_modules,
- * builds). No error if it's already gone. A relative `dir` is taken from `root`.
+ * builds), and git's record of it, even when the folder is already gone. No error if it's already
+ * gone. Only this worktree is touched: the user's own worktrees keep their records, even ones
+ * whose folder was moved or sits on a drive that isn't mounted. A relative `dir` is taken from
+ * `root`.
  */
 export async function removeWorktree(root: string, dir: string): Promise<void> {
   const folder = worktreeFolder(root, dir);
   // git deletes the folder and forgets the worktree; the second --force also covers a locked one.
-  // It fails when git has no worktree there, which is fine: the next steps clean up either way.
+  // It also forgets a worktree whose folder is already gone, such as one from a crashed run.
+  // It fails when git has no worktree there, which is fine: the next step cleans up either way.
+  // No `git worktree prune`: it would also forget the user's own worktrees whose folder is
+  // missing for now (moved, or on a drive that isn't mounted).
   await gitIgnoringFailure(['worktree', 'remove', '--force', '--force', folder], root);
   // Whatever is left: files git wouldn't delete, or a folder it never knew about.
   await rm(folder, { recursive: true, force: true });
-  // git forgets any worktree whose folder is gone, such as one from a crashed run.
-  await git(['worktree', 'prune'], root);
 }
 
 /** The first 7 characters of a SHA, as git shows them, for messages. */

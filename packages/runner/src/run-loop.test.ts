@@ -1,7 +1,11 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import type { Browser } from '@playwright/test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { Flow, FlowBody, StorageState } from './flow-api.js';
+import { runStep, type Flow, type FlowBody, type StorageState } from './flow-api.js';
 import { catchStrayErrors, runComparison, type RunRecord, type SideTarget } from './run-loop.js';
 
 /**
@@ -21,6 +25,7 @@ function fakeBrowser(
     newContext(options: Record<string, unknown>) {
       const record = { options, closed: false };
       contexts.push(record);
+      const listeners = new Map<string, ((payload: unknown) => void)[]>();
       const page = {
         isClosed: () => record.closed,
         evaluate,
@@ -31,7 +36,13 @@ function fakeBrowser(
         addInitScript: () => Promise.resolve(),
         exposeBinding: () => Promise.resolve(),
         route: () => Promise.resolve(),
-        on: () => undefined,
+        // Keeps the listeners, so a flow can fire network events with `emit`.
+        on: (event: string, listener: (payload: unknown) => void) => {
+          listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+        },
+        emit: (event: string, payload: unknown) => {
+          for (const listener of listeners.get(event) ?? []) listener(payload);
+        },
         newPage: () => Promise.resolve(page),
         pages: () => [page],
         tracing: { start: () => Promise.resolve(), stop: () => Promise.resolve() },
@@ -55,6 +66,9 @@ const flow = (name: string, body: FlowBody, use: Flow['use'] = {}): Flow => ({
   body,
   use,
 });
+
+/** No waiting for the network to go quiet: the fake browser has no network. */
+const FAST_SETTLE = { quietMs: 0, extraMs: 0 };
 
 const pass: FlowBody = () => Promise.resolve();
 const failOn =
@@ -86,6 +100,7 @@ describe('runComparison', () => {
     const loggedOut: StorageState = { cookies: [], origins: [] };
     const runs: RunRecord[] = [];
     const result = await runComparison({
+      settle: FAST_SETTLE,
       browser,
       flows: [flow('home', pass), flow('login', pass, { storageState: loggedOut })],
       sides: { base: side('base', login), pr: side('pr', login) },
@@ -148,6 +163,7 @@ describe('runComparison', () => {
     const hiccup: FlowBody = () =>
       hiccups++ === 0 ? Promise.reject(new Error('one-off')) : Promise.resolve();
     const result = await runComparison({
+      settle: FAST_SETTLE,
       browser,
       flows: [
         flow('new', failOn('base')),
@@ -197,6 +213,7 @@ describe('runComparison', () => {
         ? Promise.reject(new Error('flake'))
         : Promise.resolve();
     const result = await runComparison({
+      settle: FAST_SETTLE,
       browser,
       flows: [flow('shaky', shaky)],
       sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
@@ -223,6 +240,7 @@ describe('runComparison', () => {
       return Promise.resolve();
     };
     const result = await runComparison({
+      settle: FAST_SETTLE,
       browser,
       flows: [flow('home', body)],
       sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
@@ -238,6 +256,7 @@ describe('runComparison', () => {
   it('fails a run that takes too long, and closes its browser context', async () => {
     const { browser, contexts } = fakeBrowser();
     const result = await runComparison({
+      settle: FAST_SETTLE,
       browser,
       flows: [flow('stuck', () => new Promise<void>(() => undefined))],
       sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
@@ -255,6 +274,7 @@ describe('runComparison', () => {
     const { browser } = fakeBrowser(() => new Promise(() => undefined));
     const state = { done: false };
     const comparison = runComparison({
+      settle: FAST_SETTLE,
       browser,
       flows: [flow('home', pass)],
       sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
@@ -286,6 +306,7 @@ describe('runComparison', () => {
           setTimeout(done, 50);
         });
       const result = await runComparison({
+        settle: FAST_SETTLE,
         browser,
         flows: [
           // A Playwright call started without `await`, failing later.
@@ -339,6 +360,7 @@ describe('runComparison', () => {
     process.on('warning', (warning) => warned.push(warning.message));
     try {
       const result = await runComparison({
+        settle: FAST_SETTLE,
         browser,
         flows: [
           flow('home', () => {
@@ -381,6 +403,7 @@ describe('runComparison', () => {
     const runs: RunRecord[] = [];
     let started = 0;
     const comparison = runComparison({
+      settle: FAST_SETTLE,
       browser,
       // The third run (base's first timing run, after one warm-up per side) is stopped while it runs.
       flows: [
@@ -409,6 +432,7 @@ describe('runComparison', () => {
     stop.abort();
     await expect(
       runComparison({
+        settle: FAST_SETTLE,
         browser,
         flows: [flow('home', pass)],
         sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } },
@@ -453,11 +477,119 @@ describe('runComparison', () => {
     const { browser } = fakeBrowser();
     await expect(
       runComparison({
+        settle: FAST_SETTLE,
         browser,
         flows: [],
         sides: { base: { url: 'http://a.test' }, pr: { url: 'http://b.test' } },
         pairs: 1,
       }),
     ).rejects.toThrow(/at least 2/);
+  });
+
+  /** A whole request, fired on the fake context a flow got. */
+  const fire = (context: unknown, url: string): void => {
+    const { emit } = context as { emit: (event: string, payload: unknown) => void };
+    const request = {
+      method: () => 'GET',
+      url: () => url,
+      headers: () => ({ cookie: 'sid=secret', accept: '*/*' }),
+    };
+    emit('request', request);
+    emit('response', {
+      status: () => 200,
+      headers: () => ({ 'set-cookie': 'sid=secret', 'content-type': 'text/html' }),
+      request: () => request,
+    });
+    emit('requestfinished', request);
+  };
+
+  const stepped: FlowBody = async ({ context, baseURL }) => {
+    fire(context, `${baseURL}/before`);
+    await runStep('open shop', () => {
+      fire(context, `${baseURL}/`);
+      fire(context, `${baseURL}/api/cart?token=secret`);
+    });
+    await runStep('open product', async () => {
+      await runStep('inner', () => {
+        fire(context, `${baseURL}/products/7`);
+      });
+    });
+  };
+
+  it('files requests under the top-level step they were made in (D2)', async () => {
+    const { browser } = fakeBrowser();
+    const result = await runComparison({
+      settle: FAST_SETTLE,
+      browser,
+      flows: [flow('browse', stepped)],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:1' } },
+      pairs: 2,
+    });
+    for (const run of result.runs) {
+      expect(run.metrics?.requests).toBe(4);
+      expect(run.metrics?.steps?.map((s) => [s.step, s.requests.map((r) => r.key)])).toEqual([
+        ['', ['GET /before']],
+        ['open shop', ['GET /', 'GET /api/cart?token']],
+        ['open product', ['GET /products/:id']],
+      ]);
+    }
+  });
+
+  it('ends each step with the settle wait, counted in the step', async () => {
+    const { browser } = fakeBrowser();
+    const result = await runComparison({
+      settle: { quietMs: 40, extraMs: 20 },
+      browser,
+      flows: [flow('browse', stepped)],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:1' } },
+      pairs: 1,
+      mode: 'quick',
+    });
+    const [first] = result.runs;
+    const duration = (name: string): number =>
+      first?.steps.find((step) => step.name === name)?.duration ?? 0;
+    expect(duration('open shop')).toBeGreaterThanOrEqual(55);
+    expect(duration('open product')).toBeGreaterThanOrEqual(55);
+    // The nested step doesn't wait again.
+    expect(duration('inner')).toBeLessThan(40);
+  });
+
+  it('quick mode: no diagnostic runs, one run per side allowed, network files saved scrubbed', async () => {
+    const outDir = mkdtempSync(join(tmpdir(), 'pairrun-quick-'));
+    try {
+      const { browser } = fakeBrowser();
+      const result = await runComparison({
+        settle: FAST_SETTLE,
+        browser,
+        flows: [flow('browse', stepped)],
+        sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:1' } },
+        pairs: 1,
+        mode: 'quick',
+        outDir,
+      });
+      expect(result.runs.map((run) => `${run.kind} ${run.side}`)).toEqual([
+        'warm-up base',
+        'warm-up pr',
+        'timing base',
+        'timing pr',
+      ]);
+      // Warm-ups save nothing; each timing run saves its network file.
+      expect(result.runs.map((run) => run.har !== undefined)).toEqual([false, false, true, true]);
+      const har = result.runs[2]?.har ?? '';
+      expect(existsSync(har)).toBe(true);
+      const text = readFileSync(har, 'utf8');
+      expect(text).not.toContain('secret');
+      const { log } = JSON.parse(text) as {
+        log: { entries: { _step: string; request: { url: string } }[] };
+      };
+      expect(log.entries.map((entry) => [entry._step, entry.request.url])).toEqual([
+        ['', 'http://base.test:1/before'],
+        ['open shop', 'http://base.test:1/'],
+        ['open shop', 'http://base.test:1/api/cart'],
+        ['open product', 'http://base.test:1/products/7'],
+      ]);
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
   });
 });

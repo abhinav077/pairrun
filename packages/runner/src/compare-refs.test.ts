@@ -100,6 +100,7 @@ function options(base: string, pr: string): CompareRefsOptions {
     base,
     pr,
     configFile: 'pairrun.yml',
+    defaultPairs: 20,
     pairs: 2,
     outDir: join(root, 'out'),
     log: () => undefined,
@@ -190,6 +191,37 @@ describe('compareRefs', () => {
     // Nothing left: no worktrees, no lock, no pid files.
     expect(git('worktree', 'list').split('\n')).toHaveLength(1);
     expect(readdirSync(workDir())).toEqual([]);
+  }, 120_000);
+
+  it('follows run.mode: quick from pairrun.yml, unless told otherwise (J6)', async () => {
+    git('switch', '--quiet', '--create', 'quick-mode', 'main');
+    write('pairrun.yml', `${CONFIG}run:\n  mode: quick\n`);
+    git('commit', '--quiet', '--no-gpg-sign', '--all', '-m', 'quick mode');
+    // Without `pairs`: the mode decides how many.
+    const { pairs, ...unset } = options('quick-mode', 'quick-mode');
+    expect(pairs).toBe(2);
+
+    // 20 pairs can't be a quick run: say so before anything is built.
+    await expect(compareRefs({ ...unset, pairs: 20 })).rejects.toThrow(
+      /Quick mode does 1 to 3 runs per side, got 20 pairs \(run\.mode is quick in pairrun\.yml/,
+    );
+
+    const plans: unknown[] = [];
+    const result = await compareRefs({ ...unset, onPlan: (plan) => plans.push(plan) });
+    expect(plans).toEqual([{ mode: 'quick', pairs: 3 }]);
+    expect(result).toMatchObject({ kind: 'compared', mode: 'quick', pairs: 3 });
+    if (result.kind !== 'compared') return;
+    // A warm-up and 3 runs per side, and no diagnostic runs.
+    expect(result.comparison.runs.map((run) => run.kind)).toEqual([
+      'warm-up',
+      'warm-up',
+      ...Array.from({ length: 6 }, () => 'timing'),
+    ]);
+    const [run] = result.comparison.runs.filter((r) => r.kind === 'timing');
+    expect(run?.metrics?.steps?.map((s) => [s.step, s.requests.map((r) => r.key)])).toEqual([
+      ['load', ['GET /']],
+    ]);
+    expect(run?.har).toMatch(/network.*\.har$/);
   }, 120_000);
 
   it("reports the PR's app failing to start as the result, not as an error", async () => {

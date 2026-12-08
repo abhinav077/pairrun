@@ -47,29 +47,58 @@ export interface StepTiming {
   readonly duration: number;
 }
 
+/**
+ * What the runner does around each top-level step (spec D2): tell the network
+ * recorder where the step starts and ends, and end it with the settle wait.
+ */
+export interface StepHooks {
+  /** A top-level step starts. */
+  start(title: string): void;
+  /** Its last line returned: the settle wait, which counts in the step. Skipped when it threw. */
+  settle(): Promise<void>;
+  /** The step is over, whether it passed or threw. */
+  end(): void;
+}
+
 interface RunScope {
   readonly started: number;
   readonly steps: StepTiming[];
+  readonly hooks: StepHooks | undefined;
+  /** How many steps are open: only the outermost one gets the hooks. */
+  depth: number;
 }
 
 const runScope = new AsyncLocalStorage<RunScope>();
 
-/** Runs `body` with step timings recorded into `steps`. */
-export async function withStepRecorder<T>(steps: StepTiming[], body: () => Promise<T>): Promise<T> {
-  return runScope.run({ started: performance.now(), steps }, body);
+/** Runs `body` with step timings recorded into `steps`, and `hooks` around each top-level step. */
+export async function withStepRecorder<T>(
+  steps: StepTiming[],
+  body: () => Promise<T>,
+  hooks?: StepHooks,
+): Promise<T> {
+  return runScope.run({ started: performance.now(), steps, hooks, depth: 0 }, body);
 }
 
 /**
  * Runs one step and records how long it took, even when it throws. This is
- * `test.step`; pairrun's own one-step flows (spec B4) use it too.
+ * `test.step`; pairrun's own one-step flows (spec B4) use it too. A top-level
+ * step ends with the settle wait (spec D2), so its requests and errors land in
+ * it on every run; the wait is part of the step's duration.
  */
 export async function runStep<T>(title: string, body: () => T | Promise<T>): Promise<T> {
   const scope = runScope.getStore();
   const start = performance.now();
+  const hooks = scope?.depth === 0 ? scope.hooks : undefined;
+  if (scope !== undefined) scope.depth++;
+  hooks?.start(title);
   try {
-    return await body();
+    const value = await body();
+    await hooks?.settle();
+    return value;
   } finally {
+    hooks?.end();
     if (scope !== undefined) {
+      scope.depth--;
       const end = performance.now();
       scope.steps.push({ name: title, start: start - scope.started, duration: end - start });
     }

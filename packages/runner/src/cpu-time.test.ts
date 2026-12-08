@@ -15,10 +15,22 @@ import {
   rendererSnapshot,
 } from './cpu-time.js';
 
-/** A `/proc/<pid>/stat` line: pid (comm) state ppid pgrp, then filler up to starttime (field 22). */
-function statLine(pid: number, comm: string, ppid: number, pgrp: number, start = 100): string {
-  const filler = Array.from({ length: 16 }, () => '0').join(' ');
-  return `${String(pid)} (${comm}) S ${String(ppid)} ${String(pgrp)} ${filler} ${String(start)} 0 0\n`;
+/**
+ * A `/proc/<pid>/stat` line: pid (comm) state ppid pgrp, then the fields up to starttime (field
+ * 22), with utime, stime, cutime and cstime (fields 14–17) in ticks.
+ */
+function statLine(
+  pid: number,
+  comm: string,
+  ppid: number,
+  pgrp: number,
+  start = 100,
+  ticks: readonly [number, number, number, number] = [0, 0, 0, 0],
+): string {
+  // After pgrp: session tty_nr tpgid flags minflt cminflt majflt cmajflt, then the ticks,
+  // then priority nice num_threads itrealvalue, then starttime.
+  const middle = ['0', '0', '0', '0', '0', '0', '0', '0', ...ticks.map(String), '0', '0', '1', '0'];
+  return `${String(pid)} (${comm}) S ${String(ppid)} ${String(pgrp)} ${middle.join(' ')} ${String(start)} 0 0\n`;
 }
 
 let proc: string;
@@ -32,6 +44,8 @@ interface FakeProcess {
   /** ns per thread id; the first is the main thread (its id is the pid). */
   readonly threads?: readonly number[];
   readonly start?: number;
+  /** utime, stime, cutime, cstime in ticks of 10 ms. */
+  readonly ticks?: readonly [number, number, number, number];
 }
 
 function addProcess(p: FakeProcess): void {
@@ -39,7 +53,7 @@ function addProcess(p: FakeProcess): void {
   mkdirSync(dir, { recursive: true });
   writeFileSync(
     join(dir, 'stat'),
-    statLine(p.pid, p.comm ?? 'x', p.ppid, p.pgrp ?? p.pid, p.start),
+    statLine(p.pid, p.comm ?? 'x', p.ppid, p.pgrp ?? p.pid, p.start, p.ticks),
   );
   writeFileSync(join(dir, 'cmdline'), (p.cmdline ?? 'x').replaceAll(' ', '\0'));
   (p.threads ?? [0]).forEach((ns, i) => {
@@ -59,10 +73,12 @@ afterEach(() => {
 
 describe('parseProcStat', () => {
   it('reads the fields after the command name, even one with spaces and brackets', () => {
-    expect(parseProcStat(statLine(42, 'Web Content (x)', 7, 9, 555))).toEqual({
+    expect(parseProcStat(statLine(42, 'Web Content (x)', 7, 9, 555, [3, 4, 5, 6]))).toEqual({
       ppid: 7,
       pgrp: 9,
       startTime: '555',
+      ownTicks: 7,
+      childTicks: 11,
     });
   });
 
@@ -118,6 +134,26 @@ describe('processGroupSnapshot', () => {
   });
 });
 
+describe('processGroupSnapshot: ended threads and children', () => {
+  it("counts a process's ended threads and waited-for children from its tick counts", () => {
+    // Live threads add up to 15 ms, but the process has used 40 ms (a thread ended) and its
+    // finished helper programs 120 ms.
+    addProcess({
+      pid: 50,
+      ppid: 1,
+      pgrp: 50,
+      threads: [5_000_000, 10_000_000],
+      ticks: [3, 1, 10, 2],
+    });
+    expect(processGroupSnapshot(50, proc)).toEqual(new Map([['50:100', 160_000_000]]));
+  });
+
+  it('keeps the precise live-thread time while it is the larger one', () => {
+    addProcess({ pid: 51, ppid: 1, pgrp: 51, threads: [12_345_678], ticks: [1, 0, 0, 0] });
+    expect(processGroupSnapshot(51, proc)).toEqual(new Map([['51:100', 12_345_678]]));
+  });
+});
+
 describe('cpuDeltaMs', () => {
   it('adds up each process growth, counting a new process from 0 and a gone one as nothing', () => {
     const before = new Map([
@@ -146,8 +182,14 @@ describe('cgroups', () => {
     mkdirSync(join(proc, '77'), { recursive: true });
     writeFileSync(join(proc, '77', 'cgroup'), '0::/system.slice/docker-abc.scope\n');
     const root = join(proc, 'cgroup');
-    const dir = cgroupDirOf(77, proc, root);
-    expect(dir).toBe(join(root, 'system.slice/docker-abc.scope'));
+    const id = 'abc123def456' + '0'.repeat(52);
+    writeFileSync(join(proc, '77', 'cgroup'), `0::/system.slice/docker-${id}.scope\n`);
+    // A short id (docker ps) names the same container.
+    expect(cgroupDirOf(77, 'abc123def456', proc, root)).toBe(
+      join(root, `system.slice/docker-${id}.scope`),
+    );
+    const dir = cgroupDirOf(77, id, proc, root);
+    expect(dir).toBe(join(root, `system.slice/docker-${id}.scope`));
     mkdirSync(dir ?? '', { recursive: true });
     writeFileSync(
       join(dir ?? '', 'cpu.stat'),
@@ -159,8 +201,16 @@ describe('cgroups', () => {
   it('gives undefined on cgroup v1 or a missing file', () => {
     mkdirSync(join(proc, '78'), { recursive: true });
     writeFileSync(join(proc, '78', 'cgroup'), '12:cpu,cpuacct:/docker/abc\n');
-    expect(cgroupDirOf(78, proc)).toBeUndefined();
-    expect(cgroupDirOf(79, proc)).toBeUndefined();
+    expect(cgroupDirOf(78, 'abc123def456', proc)).toBeUndefined();
+    expect(cgroupDirOf(79, 'abc123def456', proc)).toBeUndefined();
+  });
+
+  it("refuses a cgroup that isn't the container's: pairrun can't see Docker's processes", () => {
+    mkdirSync(join(proc, '80'), { recursive: true });
+    writeFileSync(join(proc, '80', 'cgroup'), '0::/\n');
+    expect(cgroupDirOf(80, 'abc123def456', proc)).toBeUndefined();
+    writeFileSync(join(proc, '80', 'cgroup'), '0::/user.slice/user-1000.slice/session-2.scope\n');
+    expect(cgroupDirOf(80, 'abc123def456', proc)).toBeUndefined();
     expect(cgroupCpuMs(join(proc, 'nowhere'))).toBeUndefined();
   });
 });

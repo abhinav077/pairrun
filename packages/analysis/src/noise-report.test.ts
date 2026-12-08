@@ -196,6 +196,25 @@ describe('noiseReport: settings and verdicts', () => {
     expect(verdicts?.every((v) => v.inconclusive === 0)).toBe(true);
   });
 
+  it('counts a non-blocking metric that got slower as a false warning, not a false block', () => {
+    const inputs = [1, 2].map((seed) => {
+      const input = simulate({ seed, own: 0.01 });
+      return {
+        ...input,
+        runs: input.runs.map((r) =>
+          r.metrics === undefined
+            ? r
+            : {
+                ...r,
+                metrics: { ...r.metrics, ttfb: (r.side === 'pr' ? 130 : 100) + (r.pair % 3) },
+              },
+        ),
+      };
+    });
+    const [at40] = noiseReport(inputs, { checkpoints: [40] }).groups[0]?.verdicts ?? [];
+    expect(at40).toMatchObject({ comparisons: 2, falseWarning: 2, falseBlocking: 0 });
+  });
+
   it('prints a table per group and the settings table', () => {
     const inputs = [simulate({ own: 0.05 }), simulate({ study: 'pause=off', own: 0.05, seed: 2 })];
     const text = formatNoiseReport(noiseReport(inputs, { checkpoints: [20] }));

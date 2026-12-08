@@ -265,7 +265,8 @@ export class AppSide {
       const [container] = await project.containerIds([app.service]).catch(() => []);
       const pid =
         container === undefined ? undefined : await containerPid(container, this.#options.env);
-      this.#appCgroup = pid === undefined ? undefined : cgroupDirOf(pid);
+      this.#appCgroup =
+        pid === undefined || container === undefined ? undefined : cgroupDirOf(pid, container);
       return;
     }
 

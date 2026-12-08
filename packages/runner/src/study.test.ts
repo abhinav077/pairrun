@@ -60,12 +60,21 @@ describe('cpuSplit', () => {
   it('splits by physical core, so the halves share no hyperthreads', () => {
     // 4 cores with 2 threads each; cpu N and N+4 are one core's threads.
     machine('0-7', { 0: 0, 1: 1, 2: 2, 3: 3, 4: 0, 5: 1, 6: 2, 7: 3 });
-    expect(cpuSplit(dir)).toEqual({ browser: '0,1,4,5', apps: '2,3,6,7' });
+    expect(cpuSplit(dir, join(dir, 'no-status'))).toEqual({ browser: '0,1,4,5', apps: '2,3,6,7' });
+  });
+
+  it('uses only the CPUs pairrun may use', () => {
+    machine('0-7', { 0: 0, 1: 1, 2: 2, 3: 3, 4: 0, 5: 1, 6: 2, 7: 3 });
+    const status = join(dir, 'status');
+    writeFileSync(status, 'Name:\tnode\nCpus_allowed_list:\t2-3,6-7\n');
+    expect(cpuSplit(dir, status)).toEqual({ browser: '2,6', apps: '3,7' });
+    writeFileSync(status, 'Cpus_allowed_list:\t5\n');
+    expect(cpuSplit(dir, status)).toBeUndefined();
   });
 
   it('splits the threads of a single core', () => {
     machine('0-1', { 0: 0, 1: 0 });
-    expect(cpuSplit(dir)).toEqual({ browser: '0', apps: '1' });
+    expect(cpuSplit(dir, join(dir, 'no-status'))).toEqual({ browser: '0', apps: '1' });
   });
 
   it('gives undefined with one CPU or no CPU folder', () => {
@@ -141,6 +150,13 @@ describe('studyModel', () => {
     expect(
       studyModel(bare, { databaseService: 'db', ramDisk: true }).services['db']?.volumes,
     ).toEqual([{ type: 'tmpfs', target: '/data/pg' }]);
+  });
+
+  it("refuses to guess the data folder when nothing mounts it and PGDATA isn't set", () => {
+    const bare: ComposeModel = { services: { db: { image: 'postgres:18' } } };
+    expect(() => studyModel(bare, { databaseService: 'db', ramDisk: true })).toThrow(
+      /can't tell where its data is/,
+    );
   });
 
   it('makes health checks quick while starting and hourly after, leaving disabled ones alone', () => {

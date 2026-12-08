@@ -44,6 +44,10 @@ settings=(
   "$compose|healthchecks=quiet"
 )
 count=${#settings[@]}
+# Comparisons that broke (exit 3 or more, or an app that failed): the study
+# goes on with the other settings, then fails at the end, so a job with
+# missing data is never green.
+failed=0
 
 for ((round = first_round; round < first_round + rounds; round++)); do
   for ((i = 0; i < count; i++)); do
@@ -59,11 +63,30 @@ for ((round = first_round; round < first_round + rounds; round++)); do
       --pairs "$pairs" --study "$switches" --json --out "$dir" > "$dir/last.json" 2> "$dir/last.log"
     code=$?
     set -e
-    # 0 pass, 2 inconclusive; 1 is a false alarm, kept like any other result.
-    echo "   exit $code: $(jq -r '.outcome // "no result"' "$dir/last.json" 2>/dev/null || echo 'no result')"
-    if [ "$code" -ge 3 ]; then tail -n 20 "$dir/last.log"; fi
+    # Stopped (Ctrl-C, or the job was cancelled): stop the whole study.
+    if [ "$code" -eq 130 ]; then echo 'stopped' >&2; exit 130; fi
+    # 0 pass, 2 inconclusive; 1 is a false alarm, kept like any other result,
+    # unless it's an app that failed to build or start (then nothing was measured).
+    outcome=$(jq -r '.outcome // "no result"' "$dir/last.json" 2>/dev/null || echo 'no result')
+    app=$(jq -r '.appFailure.stage // empty' "$dir/last.json" 2>/dev/null || true)
+    if [ "$code" -ge 3 ] || [ -n "$app" ]; then
+      echo "   exit $code: failed${app:+ (the app failed: $app)}"
+      tail -n 20 "$dir/last.log"
+      failed=$((failed + 1))
+    else
+      echo "   exit $code: $outcome"
+    fi
     # Traces are large and not needed here; result.json has every sample.
     rm -rf "$dir"/compare-*/diagnostics
     rm -f "$dir/last.json"
   done
 done
+
+if [ "$failed" -gt 0 ]; then
+  echo "$failed comparison(s) failed" >&2
+  exit 1
+fi
+if ! find "$out" -name result.json | grep -q .; then
+  echo 'no results were saved' >&2
+  exit 1
+fi

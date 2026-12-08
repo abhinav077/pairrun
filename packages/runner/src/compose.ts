@@ -320,6 +320,13 @@ function inMemoryData(service: ComposeService): ComposeService {
   const replaced = mounts.flatMap((mount) =>
     holdsData(mount) && isRecord(mount) ? [{ type: 'tmpfs', target: mount['target'] }] : [],
   );
+  if (replaced.length === 0 && service.environment?.['PGDATA'] == null) {
+    // Postgres 18's image keeps its data in a different folder than 17's; guessing would put the
+    // RAM disk where nothing is written, and the study would record a switch that did nothing.
+    throw new Error(
+      `ramdisk=on: the database service mounts nothing at its data folder and doesn't set PGDATA, so pairrun can't tell where its data is. Add a volume for the data folder, or set PGDATA.`,
+    );
+  }
   const tmpfs = replaced.length > 0 ? replaced : [{ type: 'tmpfs', target: dataFolder }];
   return { ...service, volumes: [...kept, ...tmpfs] };
 }

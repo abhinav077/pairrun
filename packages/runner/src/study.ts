@@ -93,14 +93,27 @@ export interface CpuSplit {
 }
 
 /**
- * Splits this machine's CPUs in two, by physical core where it can (so the two halves don't
+ * Splits the CPUs pairrun may use in two, by physical core where it can (so the two halves don't
  * share a core's hyperthreads): the first half of the cores for Chrome, the rest for the apps.
  * A machine with one core and two threads gets one thread each. undefined with a single CPU, or
  * where Linux's CPU folder can't be read.
  */
-export function cpuSplit(cpuDir = '/sys/devices/system/cpu'): CpuSplit | undefined {
+export function cpuSplit(
+  cpuDir = '/sys/devices/system/cpu',
+  statusFile = '/proc/self/status',
+): CpuSplit | undefined {
   const online = readText(join(cpuDir, 'online'));
-  const cpus = online === undefined ? [] : parseCpuList(online);
+  // Only the CPUs pairrun may use (a container or `taskset` can limit them): taskset refuses others.
+  const allowedLine = readText(statusFile)
+    ?.split('\n')
+    .find((line) => line.startsWith('Cpus_allowed_list:'));
+  const allowed =
+    allowedLine === undefined
+      ? undefined
+      : new Set(parseCpuList(allowedLine.slice('Cpus_allowed_list:'.length)));
+  const cpus = (online === undefined ? [] : parseCpuList(online)).filter(
+    (cpu) => allowed?.has(cpu) ?? true,
+  );
   if (cpus.length < 2) return undefined;
   // Threads of the same core share package and core id.
   const cores = new Map<string, number[]>();

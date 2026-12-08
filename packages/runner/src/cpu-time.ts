@@ -14,7 +14,11 @@
  *
  * Linux only: elsewhere every reading is undefined, and the metrics are left
  * out. A process that ends during a run takes its CPU time with it (its last
- * reading is lost); a process that starts during one counts from 0.
+ * reading is lost); a process that starts during one counts from 0. In the
+ * app's process group, a process also counts the threads that already ended
+ * and the child processes it waited for (`/proc/<pid>/stat`, in 10 ms ticks),
+ * so a server that starts a helper program per request is still counted. A
+ * child that leaves the process group (`setsid`, a detached daemon) isn't.
  */
 
 import { readdirSync, readFileSync } from 'node:fs';
@@ -31,7 +35,16 @@ export interface ProcEntry {
   readonly pgrp: number;
   /** When it started, in clock ticks after boot: with the pid, it names one process. */
   readonly startTime: string;
+  /**
+   * CPU time in clock ticks (1/100 s): its own (`utime + stime`, threads that ended included) and
+   * its waited-for children's (`cutime + cstime`).
+   */
+  readonly ownTicks: number;
+  readonly childTicks: number;
 }
+
+/** Linux reports CPU time in /proc/<pid>/stat in ticks of 1/100 s (USER_HZ), so 10⁷ ns each. */
+const NS_PER_TICK = 10_000_000;
 
 /**
  * The fields of `/proc/<pid>/stat`. The second field, the command name in brackets, may itself
@@ -46,13 +59,19 @@ export function parseProcStat(text: string): Omit<ProcEntry, 'pid'> | undefined 
     .slice(close + 2)
     .trim()
     .split(/\s+/);
-  const ppid = Number(fields[1]);
-  const pgrp = Number(fields[2]);
+  const [ppid, pgrp, utime, stime, cutime, cstime] = [1, 2, 11, 12, 13, 14].map((i) =>
+    Number(fields[i]),
+  );
   const startTime = fields[19];
-  if (!Number.isInteger(ppid) || !Number.isInteger(pgrp) || startTime === undefined) {
-    return undefined;
-  }
-  return { ppid, pgrp, startTime };
+  const numbers = [ppid, pgrp, utime, stime, cutime, cstime];
+  if (!numbers.every((n) => Number.isInteger(n)) || startTime === undefined) return undefined;
+  return {
+    ppid: ppid ?? 0,
+    pgrp: pgrp ?? 0,
+    startTime,
+    ownTicks: (utime ?? 0) + (stime ?? 0),
+    childTicks: (cutime ?? 0) + (cstime ?? 0),
+  };
 }
 
 /** Every process this user can see, from `/proc`. Empty where there's no `/proc`. */
@@ -99,7 +118,8 @@ export function rendererSnapshot(root = process.pid, proc = '/proc'): CpuSnapsho
 }
 
 /**
- * The CPU time of every process in a process group, all threads together. undefined where
+ * The CPU time of every process in a process group: its live threads in ns (`schedstat`), or its
+ * tick count when that's higher (a thread ended), plus its waited-for children. undefined where
  * there's no `/proc`; empty once the group has ended.
  */
 export function processGroupSnapshot(pgid: number, proc = '/proc'): CpuSnapshot | undefined {
@@ -108,8 +128,10 @@ export function processGroupSnapshot(pgid: number, proc = '/proc'): CpuSnapshot 
   const snapshot = new Map<string, number>();
   for (const entry of processes) {
     if (entry.pgrp !== pgid) continue;
-    const ns = threadsTotal(join(proc, String(entry.pid), 'task'));
-    if (ns !== undefined) snapshot.set(key(entry), ns);
+    const live = threadsTotal(join(proc, String(entry.pid), 'task'));
+    if (live === undefined) continue;
+    const own = Math.max(live, entry.ownTicks * NS_PER_TICK);
+    snapshot.set(key(entry), own + entry.childTicks * NS_PER_TICK);
   }
   return snapshot;
 }
@@ -129,11 +151,15 @@ export function cpuDeltaMs(
 }
 
 /**
- * The cgroup (v2) folder of a process, from `/proc/<pid>/cgroup`'s `0::/path` line, e.g.
- * `/sys/fs/cgroup/system.slice/docker-<id>.scope`. undefined on cgroup v1 or without `/proc`.
+ * The cgroup (v2) folder of a container's main process, from `/proc/<pid>/cgroup`'s `0::/path`
+ * line, e.g. `/sys/fs/cgroup/system.slice/docker-<id>.scope`. Only a path that names the
+ * container (`containerId`, or its short form) is taken: when pairrun can't see Docker's
+ * processes (it runs in a container itself, or Docker runs elsewhere), that pid is another
+ * process, or none. undefined then, on cgroup v1, and without `/proc`.
  */
 export function cgroupDirOf(
   pid: number,
+  containerId: string,
   proc = '/proc',
   cgroupRoot = '/sys/fs/cgroup',
 ): string | undefined {
@@ -141,7 +167,8 @@ export function cgroupDirOf(
   const line = text?.split('\n').find((l) => l.startsWith('0::'));
   if (line === undefined) return undefined;
   const path = line.slice(3).trim();
-  if (!path.startsWith('/')) return undefined;
+  const id = containerId.slice(0, 12);
+  if (!path.startsWith('/') || id.length < 12 || !path.includes(id)) return undefined;
   return join(cgroupRoot, path);
 }
 

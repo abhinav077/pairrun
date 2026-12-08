@@ -9,6 +9,7 @@ import { join, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { formatNoiseReport, noiseReport, type NoiseInput } from '@pairrun/analysis';
+import { flagOffSpeed } from '@pairrun/runner';
 
 import { ConfigError, type CompareIo } from './compare-command.js';
 
@@ -113,11 +114,19 @@ interface RawResult {
   readonly runs?: NoiseInput['runs'];
   readonly flows?: NoiseInput['flows'];
   readonly droppedPairs?: NoiseInput['droppedPairs'];
+  readonly speedChecks?: readonly {
+    readonly flow: string;
+    readonly pair: number;
+    readonly ms: number;
+  }[];
+  readonly mode?: string;
+  readonly baseUrl?: string;
+  readonly prUrl?: string;
 }
 
 /**
- * One result.json as a noise input, or undefined when it has no runs or compared two different
- * commits (then it isn't an A/A comparison).
+ * One result.json as a noise input, or undefined when it has no runs or isn't an A/A comparison:
+ * two different commits, or two different addresses (pairrun can't know they run the same code).
  */
 export function readInput(file: string): NoiseInput | undefined {
   let raw: RawResult;
@@ -127,7 +136,11 @@ export function readInput(file: string): NoiseInput | undefined {
     return undefined;
   }
   if (raw.runs === undefined || raw.flows === undefined) return undefined;
-  if (raw.base?.sha !== undefined && raw.base.sha !== raw.pr?.sha) return undefined;
+  // Only comparisons pairrun knows are A/A: one commit on both sides, or one address twice.
+  const sameCommit = raw.base?.sha !== undefined && raw.base.sha === raw.pr?.sha;
+  const sameUrl = raw.baseUrl !== undefined && raw.baseUrl === raw.prUrl;
+  if (!sameCommit && !sameUrl) return undefined;
+  const checks = raw.speedChecks;
   const machine = raw.machine ?? {};
   const where = machine.runner === 'github-hosted' ? 'GitHub' : (machine.runner ?? 'unknown');
   return {
@@ -138,6 +151,18 @@ export function readInput(file: string): NoiseInput | undefined {
     runs: raw.runs,
     flows: raw.flows,
     droppedPairs: raw.droppedPairs ?? [],
+    ...(checks === undefined
+      ? {}
+      : {
+          // As compare does (C13), but with only the checks a run stopped at n pairs had.
+          droppedPairsAt: (n: number) => {
+            const sofar = checks.filter((check) => check.pair < n);
+            const flagged = flagOffSpeed(sofar.map((check) => check.ms));
+            return sofar
+              .filter((_, i) => flagged[i] === true)
+              .map(({ flow, pair }) => ({ flow, pair }));
+          },
+        }),
   };
 }
 

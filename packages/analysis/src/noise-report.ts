@@ -51,6 +51,14 @@ export interface NoiseInput {
   readonly study: string;
   readonly runs: readonly NoiseRun[];
   readonly droppedPairs: readonly { readonly flow: string; readonly pair: number }[];
+  /**
+   * The pairs a run stopped after `n` pairs would have left out (C13: its speed checks so far,
+   * against their own median). Used to analyse the verdicts again at each checkpoint; without it,
+   * `droppedPairs` (decided on the full run) is used.
+   */
+  readonly droppedPairsAt?: (
+    n: number,
+  ) => readonly { readonly flow: string; readonly pair: number }[];
   /** What happened to each flow; flows that weren't measured are left out of the spreads. */
   readonly flows: readonly FlowOutcome[];
 }
@@ -287,9 +295,9 @@ function metricNoise(spec: (typeof TIMING_METRICS)[number], cells: readonly Cell
     sdDiff,
     sdDiffP90: quantile(sdDiffs, 0.9),
     sideBias: mean(allDiffs),
-    sideBiasT: tStatistic(cells.map((c) => mean(c.diffs))),
+    sideBiasT: tStatistic(perComparison(cells, (c) => c.diffs)),
     orderEffect: mean(allOrder),
-    orderEffectT: tStatistic(cells.map((c) => mean(c.orderDiffs))),
+    orderEffectT: tStatistic(perComparison(cells, (c) => c.orderDiffs)),
     atPairs: REPORT_CHECKPOINTS.map((n) => {
       const se = sdDiff / Math.sqrt(n);
       const delta = Math.max(floor, NOISE_MULTIPLIER * se);
@@ -303,7 +311,25 @@ function metricNoise(spec: (typeof TIMING_METRICS)[number], cells: readonly Cell
   };
 }
 
-/** Analyses each comparison again on its first `n` pairs, as pairrun would at that checkpoint. */
+/**
+ * One mean per comparison, over all its flows' pairs: the flows of one comparison ran on the
+ * same machine at the same time, so they aren't independent; comparisons are.
+ */
+function perComparison(
+  cells: readonly Cell[],
+  values: (cell: Cell) => readonly number[],
+): number[] {
+  const byInput = new Map<NoiseInput, number[]>();
+  for (const cell of cells)
+    byInput.set(cell.input, [...(byInput.get(cell.input) ?? []), ...values(cell)]);
+  return [...byInput.values()].map(mean);
+}
+
+/**
+ * Analyses each comparison again on its first `n` pairs, as pairrun would at that checkpoint.
+ * Flow statuses are the full run's: they're decided by the warm-ups, except "flaky", which a run
+ * might have reached only later (rare in A/A).
+ */
 function verdictCounts(members: readonly NoiseInput[], n: number): VerdictCounts | undefined {
   const analyses: ComparisonAnalysis[] = [];
   for (const input of members) {
@@ -326,14 +352,18 @@ function verdictCounts(members: readonly NoiseInput[], n: number): VerdictCounts
       analyzeComparison(samples, {
         seed: `${input.machine} ${input.study} ${String(n)}`,
         flows: input.flows,
-        dropPairs: input.droppedPairs.filter((d) => d.pair < n),
+        dropPairs: input.droppedPairsAt?.(n) ?? input.droppedPairs.filter((d) => d.pair < n),
       }),
     );
   }
   if (analyses.length === 0) return undefined;
+  // A blocking metric that got worse is a regression; any other timing metric, a warning (E4).
   const timing = (a: ComparisonAnalysis, blocking: boolean): boolean =>
     a.results.some(
-      (r) => r.kind === 'timing' && r.blocking === blocking && r.verdict === 'regression',
+      (r) =>
+        r.kind === 'timing' &&
+        r.blocking === blocking &&
+        r.verdict === (blocking ? 'regression' : 'warning'),
     );
   return {
     pairs: n,
@@ -429,8 +459,18 @@ export function formatNoiseReport(report: NoiseReport): string {
       '',
       `${plural(group.comparisons, 'comparison')} on ${plural(group.machines, 'machine')}.`,
       '',
-      '| Metric | Typical | One run | Paired | Noisy run (p90) | Side bias | Order effect | Δ at 20 | Δ at 30 | Δ at 40 | Caught 80% at 30 |',
-      '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+      tableRow([
+        'Metric',
+        'Typical',
+        'One run',
+        'Paired',
+        'Noisy run (p90)',
+        'Side bias',
+        'Order effect',
+        ...REPORT_CHECKPOINTS.map((n) => `Δ at ${String(n)}`),
+        ...CAUGHT_AT.map((n) => `Caught 80% at ${String(n)}`),
+      ]),
+      tableRow([...Array<string>(7 + REPORT_CHECKPOINTS.length + CAUGHT_AT.length).fill('---')]),
     );
     for (const m of group.metrics) {
       const at = (n: number): (typeof m.atPairs)[number] | undefined =>
@@ -438,7 +478,17 @@ export function formatNoiseReport(report: NoiseReport): string {
       const typical =
         m.unit === 'ms' ? `${String(Math.round(m.typical))} ms` : m.typical.toFixed(3);
       lines.push(
-        `| ${m.metric} | ${typical} | ${formatSpread(m.oneRun, m.scale)} | ${formatSpread(m.paired, m.scale)} | ${formatSpread(m.sdDiffP90 / Math.SQRT2, m.scale)} | ${signedSpread(m.sideBias, m.scale)} (t ${m.sideBiasT.toFixed(1)}) | ${signedSpread(m.orderEffect, m.scale)} (t ${m.orderEffectT.toFixed(1)}) | ${formatShift(at(20)?.delta ?? Number.NaN, m)} | ${formatShift(at(30)?.delta ?? Number.NaN, m)} | ${formatShift(at(40)?.delta ?? Number.NaN, m)} | ${formatShift(at(30)?.caughtBlocking ?? Number.NaN, m)} |`,
+        tableRow([
+          m.metric,
+          typical,
+          formatSpread(m.oneRun, m.scale),
+          formatSpread(m.paired, m.scale),
+          formatSpread(m.sdDiffP90 / Math.SQRT2, m.scale),
+          `${signedSpread(m.sideBias, m.scale)} (t ${formatT(m.sideBiasT)})`,
+          `${signedSpread(m.orderEffect, m.scale)} (t ${formatT(m.orderEffectT)})`,
+          ...REPORT_CHECKPOINTS.map((n) => formatShift(at(n)?.delta ?? Number.NaN, m)),
+          ...CAUGHT_AT.map((n) => formatShift(at(n)?.caughtBlocking ?? Number.NaN, m)),
+        ]),
       );
     }
     if (group.verdicts.length > 0) {
@@ -472,6 +522,18 @@ export function formatNoiseReport(report: NoiseReport): string {
     lines.push('');
   }
   return lines.join('\n');
+}
+
+/** A t statistic, or — when there were too few comparisons to have one. */
+function formatT(t: number): string {
+  return Number.isFinite(t) ? t.toFixed(1) : '—';
+}
+
+/** The last checkpoint of private repos (24) and the middle one of public repos (30). */
+const CAUGHT_AT = [24, 30] as const;
+
+function tableRow(cells: readonly string[]): string {
+  return `| ${cells.join(' | ')} |`;
 }
 
 function signedSpread(value: number, scale: 'log' | 'diff'): string {

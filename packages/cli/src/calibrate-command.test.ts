@@ -105,6 +105,14 @@ describe('reading result.json files', () => {
     expect(readInput(save('a/result.json', result({ pr: { sha: 'def' } })))).toBeUndefined();
     expect(readInput(save('b/result.json', result({ runs: undefined })))).toBeUndefined();
     expect(readInput(save('c/result.json', '{ not json'))).toBeUndefined();
+    // Two addresses: pairrun can't know they run the same code, so only the same one twice counts.
+    const urls = { base: undefined, pr: undefined, mode: 'urls' };
+    expect(
+      readInput(save('d/result.json', result({ ...urls, baseUrl: 'http://a', prUrl: 'http://b' }))),
+    ).toBeUndefined();
+    expect(
+      readInput(save('e/result.json', result({ ...urls, baseUrl: 'http://a', prUrl: 'http://a' }))),
+    ).toBeDefined();
   });
 });
 

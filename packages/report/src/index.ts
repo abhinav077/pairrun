@@ -9,4 +9,6 @@ export {
   formatValue,
   MAX_VISIBLE_ROWS,
   type CommentContext,
+  type ComparedCommits,
+  type ComparedUrls,
 } from './comment.js';

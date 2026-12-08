@@ -1,7 +1,14 @@
-import type { ComparisonAnalysis, TimingResult } from '@pairrun/analysis';
+import type { ComparisonAnalysis, FlowIssue, TimingResult } from '@pairrun/analysis';
 import { describe, expect, it } from 'vitest';
 
-import { COMMENT_MARKER, escape, formatChange, formatComment, formatValue } from './index.js';
+import {
+  COMMENT_MARKER,
+  escape,
+  formatChange,
+  formatComment,
+  formatValue,
+  type CommentContext,
+} from './index.js';
 
 const lcp = (overrides: Partial<TimingResult> = {}): TimingResult => ({
   kind: 'timing',
@@ -22,20 +29,41 @@ const lcp = (overrides: Partial<TimingResult> = {}): TimingResult => ({
   ...overrides,
 });
 
-const context = {
+const context: CommentContext = {
   pairs: 20,
   browser: 'chrome 158',
-  baseUrl: 'http://localhost:3001',
-  prUrl: 'http://localhost:3002',
   durationMs: 65_000,
   rawPath: '.pairrun/run/samples.json',
+  compared: { kind: 'urls', baseUrl: 'http://localhost:3001', prUrl: 'http://localhost:3002' },
 };
+
+const commits: CommentContext = {
+  ...context,
+  compared: {
+    kind: 'commits',
+    base: { ref: 'main', sha: 'a1b2c3d4e5f6' },
+    pr: { ref: 'slow-image', sha: 'f6e5d4c3b2a1' },
+    startMode: 'compose',
+    machine: { cpuModel: 'AMD EPYC 7763', vcpus: 4, runner: 'github-hosted' },
+    medianResetMs: 151.6,
+  },
+  blockedHosts: ['cdn.chat-widget.example', 'fonts.example.com'],
+};
+
+/** An analysis with only these parts set. */
+const analysisWith = (parts: Partial<ComparisonAnalysis>): ComparisonAnalysis => ({
+  results: [],
+  flowIssues: [],
+  outcome: 'pass',
+  skipped: [],
+  notes: [],
+  ...parts,
+});
 
 describe('formatComment', () => {
   it('puts a regression in the visible table, with the marker and headline', () => {
-    const analysis: ComparisonAnalysis = {
+    const analysis = analysisWith({
       outcome: 'regression',
-      skipped: [],
       results: [
         lcp(),
         {
@@ -50,7 +78,7 @@ describe('formatComment', () => {
           verdict: 'pass',
         },
       ],
-    };
+    });
     const text = formatComment(analysis, context);
     expect(text.startsWith(`${COMMENT_MARKER}\n## pairrun · ⛔ 1 regression · ✅ 1 passed`)).toBe(
       true,
@@ -63,13 +91,11 @@ describe('formatComment', () => {
   });
 
   it('folds passes away with the smallest catchable change', () => {
-    const analysis: ComparisonAnalysis = {
-      outcome: 'pass',
-      skipped: [],
+    const analysis = analysisWith({
       results: [
         lcp({ verdict: 'pass', shift: 0.01, interval: { low: -0.02, high: 0.03 }, pr: 30 }),
       ],
-    };
+    });
     const text = formatComment(analysis, context);
     expect(text).toContain('## pairrun · ✅ 1 passed');
     expect(text).not.toContain('| | Flow · step | Metric | Base |');
@@ -77,7 +103,7 @@ describe('formatComment', () => {
   });
 
   it('shows new requests and skipped metrics', () => {
-    const analysis: ComparisonAnalysis = {
+    const analysis = analysisWith({
       outcome: 'inconclusive',
       skipped: ['home page · LCP: 0 usable pairs'],
       results: [
@@ -93,13 +119,89 @@ describe('formatComment', () => {
           verdict: 'warning',
         },
       ],
-    };
+    });
     const text = formatComment(analysis, context);
     expect(text).toContain('⚠️ 1 warning · ❔ 1 inconclusive');
     expect(text).toContain(
       '| ⚠️ | home page | Requests | 2 | 3 | +1 (every run)<br>new `GET /api/x` | Requests changed |',
     );
     expect(text).toContain('❔ Not measured: home page · LCP: 0 usable pairs');
+  });
+
+  it('shows flows that failed in the PR or are flaky, and the ones not compared (spec B)', () => {
+    const issue = (parts: Partial<FlowIssue>): FlowIssue => ({
+      kind: 'failed-in-pr',
+      flow: 'checkout',
+      verdict: 'warning',
+      runs: { base: 20, pr: 20 },
+      failures: { base: 0, pr: 3 },
+      ...parts,
+    });
+    const analysis = analysisWith({
+      outcome: 'inconclusive',
+      flowIssues: [
+        issue({ failure: { message: 'Timeout 30000ms exceeded', screenshot: 'f/c-pr-9.png' } }),
+        issue({
+          kind: 'flaky',
+          flow: 'cart',
+          verdict: 'inconclusive',
+          runs: { base: 6, pr: 5 },
+          failures: { base: 0, pr: 3 },
+        }),
+        issue({ kind: 'new-ui', flow: 'wishlist', verdict: 'skipped', runs: { base: 0, pr: 0 } }),
+        issue({
+          kind: 'broken',
+          flow: 'search',
+          verdict: 'skipped',
+          failure: { message: 'no <input>' },
+        }),
+      ],
+    });
+    const text = formatComment(analysis, context);
+    expect(text).toContain('## pairrun · ⚠️ 1 warning · ❔ 1 inconclusive · ✅ 0 passed');
+    expect(text).toContain(
+      '| ⚠️ | checkout | Flow | passes | fails: `Timeout 30000ms exceeded` | 3 of 20 runs<br>screenshot: `f/c-pr-9.png` | Failed in the PR |',
+    );
+    expect(text).toContain(
+      '| ❔ | cart | Flow | 0 of 6 runs failed | 3 of 5 runs failed | — | Flaky flow |',
+    );
+    expect(text).toContain(`⏭️ New UI: "wishlist" doesn't run on base, so it wasn't compared.`);
+    expect(text).toContain(
+      '⏭️ Skipped: "search" fails on both sides (flow broken). Error: `no &lt;input&gt;`',
+    );
+  });
+
+  it('says what was compared for two commits, and the notes', () => {
+    const analysis = analysisWith({
+      results: [lcp({ verdict: 'pass' })],
+      notes: ['1 pair left out'],
+    });
+    const text = formatComment(analysis, commits);
+    expect(text).toContain('ℹ️ 1 pair left out');
+    expect(text).toContain('on one machine (GitHub-hosted, 4 vCPUs, AMD EPYC 7763)');
+    expect(text).toContain(
+      'Base: `main` at merge base `a1b2c3d`; PR: `slow-image` at `f6e5d4c`. Started with Docker Compose; the side not being measured was paused. Before each run the database was reset from its seeded copy (median 152 ms).',
+    );
+    expect(text).toContain(
+      'Third parties blocked on both sides: 2 domains (`cdn.chat-widget.example`, `fonts.example.com`).',
+    );
+  });
+
+  it('explains a PR app that failed, without its logs', () => {
+    const analysis = analysisWith({
+      outcome: 'regression',
+      appFailure: { stage: 'build', message: '"npm run build" failed: it exited with code 1' },
+    });
+    const text = formatComment(analysis, commits);
+    expect(
+      text.startsWith(`${COMMENT_MARKER}\n## pairrun · ⛔ the PR's app failed to build\n`),
+    ).toBe(true);
+    expect(text).toContain(
+      "**The PR's app failed to build**, so nothing was measured. Base (`main`) did fine, so it's the PR.",
+    );
+    expect(text).toContain('> "npm run build" failed: it exited with code 1');
+    expect(text).not.toContain('pairs, alternating');
+    expect(text).not.toContain('Third parties blocked');
   });
 });
 

@@ -1,0 +1,200 @@
+/**
+ * `node report-main.js`: the report workflow's step (spec I1). Reads the
+ * `workflow_run` event and GitHub's variables, runs the report against
+ * GitHub's REST API, and writes what it did to the log and the summary page.
+ *
+ * Environment: GITHUB_TOKEN (needs pull-requests: write, statuses: write,
+ * actions: read, contents: read), GITHUB_EVENT_PATH, GITHUB_API_URL,
+ * GITHUB_SERVER_URL, GITHUB_STEP_SUMMARY, and PAIRRUN_CONFIG (pairrun.yml's path).
+ */
+
+import { appendFileSync, readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+import {
+  runReport,
+  TooLargeError,
+  type ApiResponse,
+  type GithubApi,
+  type ReportOutcome,
+  type WorkflowRunEvent,
+} from './report-workflow.js';
+
+export class GithubApiError extends Error {
+  override name = 'GithubApiError';
+  constructor(
+    readonly status: number,
+    what: string,
+    message: string,
+  ) {
+    super(`${what}: HTTP ${String(status)} ${message}`);
+  }
+}
+
+/** GitHub's REST API over fetch, for one repository. */
+export function restApi(options: {
+  readonly apiUrl: string;
+  readonly token: string;
+  readonly repo: string;
+  readonly fetch?: typeof fetch;
+}): GithubApi {
+  const doFetch = options.fetch ?? fetch;
+  const headers = (accept = 'application/vnd.github+json'): Record<string, string> => ({
+    Accept: accept,
+    Authorization: `Bearer ${options.token}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'pairrun-report',
+  });
+  return {
+    async request(method, path, body): Promise<ApiResponse> {
+      const response = await doFetch(`${options.apiUrl}${path}`, {
+        method,
+        headers: {
+          ...headers(),
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      const text = await response.text();
+      if (!response.ok) {
+        throw new GithubApiError(
+          response.status,
+          `${method} ${path.split('?')[0] ?? ''}`,
+          text.slice(0, 300),
+        );
+      }
+      return { status: response.status, json: text === '' ? null : (JSON.parse(text) as unknown) };
+    },
+
+    async file(path, ref): Promise<string | undefined> {
+      const encoded = path.split('/').map(encodeURIComponent).join('/');
+      const url = `${options.apiUrl}/repos/${options.repo}/contents/${encoded}?ref=${encodeURIComponent(ref)}`;
+      const response = await doFetch(url, { headers: headers('application/vnd.github.raw+json') });
+      if (response.status === 404) return undefined;
+      if (!response.ok) {
+        throw new GithubApiError(
+          response.status,
+          `GET contents/${path}`,
+          (await response.text()).slice(0, 300),
+        );
+      }
+      return response.text();
+    },
+
+    async artifactZip(id, maxBytes): Promise<Buffer> {
+      // GitHub answers with a redirect to its storage: follow it by hand, so the
+      // token never goes to another host.
+      const what = `GET artifacts/${String(id)}/zip`;
+      const first = await doFetch(
+        `${options.apiUrl}/repos/${options.repo}/actions/artifacts/${String(id)}/zip`,
+        { headers: headers(), redirect: 'manual' },
+      );
+      let response = first;
+      if (first.status >= 300 && first.status < 400) {
+        const location = first.headers.get('location');
+        if (location === null) throw new GithubApiError(first.status, what, 'no Location');
+        response = await doFetch(location);
+      }
+      if (!response.ok) throw new GithubApiError(response.status, what, '');
+      return readCapped(response, maxBytes);
+    },
+  };
+}
+
+/** A response's body, refused as soon as it passes `maxBytes`. */
+async function readCapped(response: Response, maxBytes: number): Promise<Buffer> {
+  const length = Number(response.headers.get('content-length') ?? NaN);
+  if (length > maxBytes) throw new TooLargeError(`artifact too large (${String(length)} bytes)`);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  if (response.body === null) return Buffer.alloc(0);
+  for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
+    total += chunk.byteLength;
+    if (total > maxBytes) throw new TooLargeError('artifact too large');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+/** The report's step, from the environment. Returns the exit code. */
+export async function reportMain(
+  env: NodeJS.ProcessEnv,
+  log: (line: string) => void,
+): Promise<number> {
+  const eventPath = env['GITHUB_EVENT_PATH'];
+  const token = env['GITHUB_TOKEN'];
+  if (eventPath === undefined || token === undefined || token === '') {
+    log('::error title=pairrun report::GITHUB_EVENT_PATH and GITHUB_TOKEN are needed.');
+    return 1;
+  }
+  const event = JSON.parse(readFileSync(eventPath, 'utf8')) as Partial<WorkflowRunEvent>;
+  if (event.workflow_run === undefined || event.repository === undefined) {
+    log('::error title=pairrun report::This step runs on the workflow_run event only.');
+    return 1;
+  }
+  const repo = event.repository.full_name;
+  const api = restApi({ apiUrl: env['GITHUB_API_URL'] ?? 'https://api.github.com', token, repo });
+  const serverUrl = env['GITHUB_SERVER_URL'] ?? 'https://github.com';
+  let outcome: ReportOutcome;
+  try {
+    outcome = await runReport(api, {
+      event: event as WorkflowRunEvent,
+      configPath: nonEmpty(env['PAIRRUN_CONFIG']) ?? 'pairrun.yml',
+      serverUrl,
+    });
+  } catch (error) {
+    log(`::error title=pairrun report::${oneLine(String(error))}`);
+    // Best effort: the PR shouldn't wait on a status that never comes (G1).
+    try {
+      await api.request('POST', `/repos/${repo}/statuses/${event.workflow_run.head_sha}`, {
+        state: 'success',
+        context: 'pairrun',
+        description: 'pairrun error: the report step failed; it never blocks a merge',
+        target_url: `${serverUrl}/${repo}/actions/runs/${String(event.workflow_run.id)}`,
+      });
+    } catch {
+      // Nothing more to do: the log says why.
+    }
+    return 1;
+  }
+  for (const line of outcome.log) log(line);
+  const summary = [
+    `pairrun report: ${outcome.kind}`,
+    ...(outcome.pr === undefined ? [] : [`PR #${String(outcome.pr)}`]),
+    ...(outcome.status === undefined
+      ? []
+      : [`status: ${outcome.status.state}, "${outcome.status.description}"`]),
+    ...(outcome.comment === undefined ? [] : [`comment: ${outcome.comment}`]),
+  ];
+  for (const line of summary) log(line);
+  const file = env['GITHUB_STEP_SUMMARY'];
+  if (file !== undefined && file !== '') {
+    appendFileSync(
+      file,
+      `${['### pairrun report', '', ...summary.map((l) => `- ${oneLine(l).replace(/[<>`]/g, '')}`)].join('\n')}\n`,
+    );
+  }
+  return 0;
+}
+
+function nonEmpty(text: string | undefined): string | undefined {
+  return text === '' ? undefined : text;
+}
+
+function oneLine(text: string): string {
+  return text.replace(/[\r\n]+/g, ' ');
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  reportMain(process.env, (line) => {
+    process.stdout.write(`${line}\n`);
+  }).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error: unknown) => {
+      process.stderr.write(`pairrun report: ${String(error)}\n`);
+      process.exitCode = 1;
+    },
+  );
+}

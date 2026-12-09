@@ -11,5 +11,6 @@ export {
   type CommentContext,
   type ComparedCommits,
   type ComparedUrls,
+  type GithubContext,
 } from './comment.js';
 export { problemIcon, problems, summaryLine, type Problem } from './problems.js';

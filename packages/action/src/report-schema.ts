@@ -1,0 +1,269 @@
+/**
+ * Checking report.json before the report workflow uses it (spec I6, I11).
+ *
+ * The measure job ran the PR's code, so report.json may be anything. Before a
+ * byte of it reaches a comment, it must:
+ * - be at most 5 MB;
+ * - carry a schema version this report can read: the current one or the one
+ *   before (I11); a newer one asks to upgrade pairrun on the default branch;
+ * - match the shape below: every enum one of its values, every number finite,
+ *   every string and list no longer than its cap. Unknown fields are dropped.
+ *
+ * The comment is then built from the checked data by `formatComment`, which
+ * escapes every string it shows. The compile-time checks at the bottom make
+ * sure this shape stays in step with the analysis's own types.
+ */
+
+import type { ComparisonAnalysis } from '@pairrun/analysis';
+import type { CommentContext } from '@pairrun/report';
+import { z } from 'zod';
+
+import { REPORT_SCHEMA, type ReportFile } from './report-file.js';
+
+/** report.json is refused above this size (I6). */
+export const MAX_REPORT_BYTES = 5 * 1024 * 1024;
+
+/** Caps: long enough for any real result, short enough that nothing floods a comment. */
+const TEXT = 2000;
+const LONG_TEXT = 8000;
+const LIST = 1000;
+
+const text = (max = TEXT) => z.string().max(max);
+const list = <T extends z.ZodType>(item: T, max = LIST) => z.array(item).max(max);
+const count = () => z.number().int().nonnegative();
+const optional = <T extends z.ZodType>(schema: T) => schema.exactOptional();
+
+const interval = z.object({ low: z.number(), high: z.number() });
+const timingMetric = z.enum(['LCP', 'CLS', 'FCP', 'TTFB', 'Main-thread CPU', 'Server CPU']);
+
+const cause = z.object({
+  file: text(),
+  line: z.number().int().positive(),
+  label: z.enum(['in-diff', 'called-from-diff', 'likely']),
+  how: z.enum(['stack', 'url', 'ran', 'words']),
+  seen: optional(z.object({ file: text(), line: z.number().int().positive() })),
+});
+
+const timingResult = z.object({
+  kind: z.literal('timing'),
+  flow: text(),
+  metric: timingMetric,
+  unit: z.enum(['ms', 'score']),
+  scale: z.enum(['log', 'diff']),
+  blocking: z.boolean(),
+  pairs: count(),
+  base: z.number(),
+  pr: z.number(),
+  shift: z.number(),
+  interval,
+  delta: z.number(),
+  verdict: z.enum(['regression', 'warning', 'improvement', 'pass', 'inconclusive']),
+  pWorse: z.number(),
+  pBetter: z.number(),
+  cause: optional(cause),
+});
+
+const range = z.tuple([z.number(), z.number()]);
+const countResult = z.object({
+  kind: z.literal('count'),
+  flow: text(),
+  metric: z.enum(['Requests', 'Queries']),
+  runs: count(),
+  base: optional(z.number()),
+  pr: optional(z.number()),
+  baseRange: range,
+  prRange: range,
+  verdict: z.enum(['warning', 'pass']),
+});
+
+const finding = z.object({
+  type: z.enum([
+    'n-plus-one',
+    'duplicate-request',
+    'new-request',
+    'more-requests',
+    'removed-request',
+    'fewer-requests',
+    'transfer-size',
+    'uncompressed',
+    'lost-caching',
+    'new-domain',
+    'new-error',
+    'query-n-plus-one',
+    'more-queries',
+  ]),
+  flow: text(),
+  step: text(),
+  verdict: z.enum(['regression', 'warning', 'info']),
+  subject: text(LONG_TEXT),
+  base: text(),
+  pr: text(),
+  errorKind: optional(z.enum(['exception', 'rejection', 'console', 'http', 'failed-request'])),
+  header: optional(z.enum(['Cache-Control', 'ETag'])),
+  route: optional(text()),
+  extraQueries: optional(z.number()),
+  extraMs: optional(z.number()),
+  cause: optional(cause),
+});
+
+const link = z.object({
+  flow: text(),
+  step: text(),
+  metric: timingMetric,
+  shiftMs: z.number(),
+  extraQueries: z.number(),
+  extraMs: z.number(),
+});
+
+const perSide = z.object({ base: count(), pr: count() });
+const flowIssue = z.object({
+  kind: z.enum(['failed-in-pr', 'new-ui', 'broken', 'flaky']),
+  flow: text(),
+  verdict: z.enum(['warning', 'inconclusive', 'skipped']),
+  runs: perSide,
+  failures: perSide,
+  failure: optional(z.object({ message: text(LONG_TEXT), screenshot: optional(text()) })),
+});
+
+const memory = z.object({
+  flow: text(),
+  pairs: count(),
+  base: z.number(),
+  pr: z.number(),
+  shift: z.number(),
+  interval,
+  delta: z.number(),
+  pWorse: z.number(),
+  verdict: z.enum(['warning', 'pass', 'inconclusive']),
+  cause: optional(cause),
+});
+
+const lcpElement = z.object({ selector: text(), url: optional(text()) });
+const diagnostics = z.object({
+  flow: text(),
+  lcp: z.object({ base: optional(lcpElement), pr: optional(lcpElement) }),
+  screenshots: list(z.object({ step: text(), base: optional(text()), pr: optional(text()) }), 100),
+});
+
+export const analysisSchema = z.object({
+  mode: z.enum(['full', 'quick']),
+  results: list(z.discriminatedUnion('kind', [timingResult, countResult])),
+  findings: list(finding),
+  links: list(link),
+  flowIssues: list(flowIssue),
+  memory: optional(memory),
+  outcome: z.enum(['regression', 'inconclusive', 'pass']),
+  skipped: list(text()),
+  notes: list(text(LONG_TEXT)),
+  appFailure: optional(
+    z.object({
+      stage: z.enum(['build', 'start', 'seed', 'login', 'run']),
+      message: text(LONG_TEXT),
+    }),
+  ),
+  diagnostics: optional(list(diagnostics)),
+  notCovered: optional(list(text())),
+});
+
+const commit = z.object({ ref: text(), sha: text(64) });
+export const contextSchema = z.object({
+  pairs: count(),
+  browser: text(),
+  durationMs: z.number().nonnegative(),
+  rawPath: optional(text()),
+  compared: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('urls'), baseUrl: text(), prUrl: text() }),
+    z.object({
+      kind: z.literal('commits'),
+      base: commit,
+      pr: commit,
+      startMode: z.enum(['commands', 'compose']),
+      machine: z.object({
+        cpuModel: text(),
+        vcpus: count(),
+        runner: z.enum(['local', 'github-hosted', 'self-hosted', 'ci']),
+      }),
+      medianResetMs: optional(z.number()),
+    }),
+  ]),
+  blockedHosts: optional(list(text())),
+});
+
+const reportSchema = z.discriminatedUnion('kind', [
+  z.object({
+    schema: z.number(),
+    kind: z.literal('result'),
+    configFrom: optional(z.enum(['base', 'pr'])),
+    analysis: analysisSchema,
+    context: contextSchema,
+  }),
+  z.object({
+    schema: z.number(),
+    kind: z.literal('error'),
+    message: text(LONG_TEXT),
+    exitCode: z.number().int(),
+  }),
+]);
+
+export type ParsedReport = { readonly ok: true; readonly report: ReportFile } | RefusedReport;
+
+export interface RefusedReport {
+  readonly ok: false;
+  /** Why, in a few safe words (no text from the file): for the status and the comment. */
+  readonly reason: string;
+  /** More detail for the report's own log. */
+  readonly detail: string;
+  /** The file is from a newer pairrun than this report workflow (I11). */
+  readonly upgrade?: true;
+}
+
+/** Checks report.json's bytes (I6, I11). */
+export function parseReport(bytes: Uint8Array): ParsedReport {
+  if (bytes.byteLength > MAX_REPORT_BYTES) {
+    return refuse('the result is too large', `${String(bytes.byteLength)} bytes, limit 5 MB`);
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch (error) {
+    return refuse('the result is not valid JSON', String(error));
+  }
+  const version =
+    typeof json === 'object' && json !== null && 'schema' in json ? json.schema : undefined;
+  if (typeof version !== 'number' || !Number.isInteger(version)) {
+    return refuse('the result has no schema version', 'no integer "schema" field');
+  }
+  if (version > REPORT_SCHEMA) {
+    return {
+      ...refuse(
+        'upgrade pairrun on the default branch',
+        `report.json has schema ${String(version)}; this report reads ${String(REPORT_SCHEMA - 1)}–${String(REPORT_SCHEMA)}`,
+      ),
+      upgrade: true,
+    };
+  }
+  if (version < Math.max(1, REPORT_SCHEMA - 1)) {
+    return refuse(
+      'the result is from a pairrun too old to read',
+      `report.json has schema ${String(version)}`,
+    );
+  }
+  const parsed = reportSchema.safeParse(json);
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .slice(0, 5)
+      .map((issue) => `${issue.path.join('.') || '(top)'}: ${issue.message}`);
+    return refuse("the result doesn't match pairrun's format", issues.join('; '));
+  }
+  return { ok: true, report: parsed.data };
+}
+
+function refuse(reason: string, detail: string): RefusedReport {
+  return { ok: false, reason, detail };
+}
+
+// Compile-time checks: what the schema lets through is a real analysis and context.
+// If a type in @pairrun/analysis or @pairrun/report changes, these fail to build.
+type Assignable<T, U extends T> = U;
+export type AnalysisCheck = Assignable<ComparisonAnalysis, z.infer<typeof analysisSchema>>;
+export type ContextCheck = Assignable<CommentContext, z.infer<typeof contextSchema>>;

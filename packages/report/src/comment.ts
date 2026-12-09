@@ -39,6 +39,18 @@ export interface CommentContext {
   readonly compared: ComparedUrls | ComparedCommits;
   /** Other sites the pages asked for, answered with an empty 204 on both sides (C12). */
   readonly blockedHosts?: readonly string[];
+  /** Added by the report workflow (G1, G6, I3): how the result is used on the PR. */
+  readonly github?: GithubContext;
+}
+
+export interface GithubContext {
+  /** pairrun.yml's `blocking` on the default branch (G6). */
+  readonly blocking: boolean;
+  /** The measure run's page: its summary and raw files. */
+  readonly runUrl?: string;
+  /** The measure run's runner minutes, and on a private repo their approximate cost (I3). */
+  readonly minutes?: number;
+  readonly costUsd?: number;
 }
 
 export interface ComparedUrls {
@@ -681,9 +693,25 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
       "Database queries are counted per flow step from Postgres's statement log; a query's shape is its text with the values stripped. The time after a count (`24× · 14 ms`) is how long those queries kept the page waiting: each query's own time plus the wait until the next one, up to 10 ms.",
     );
   }
-  lines.push(
-    `Took ${formatDuration(context.durationMs)}${context.rawPath === undefined ? '' : ` · raw samples: \`${escapeCode(context.rawPath)}\``}`,
-  );
+  const github = context.github;
+  if (github !== undefined) {
+    lines.push(
+      github.blocking
+        ? 'Blocking: a regression (⛔) fails the `pairrun` check.'
+        : "Warn-only: a regression (⛔) is reported but doesn't fail the `pairrun` check. Run-to-run noise on this repo isn't calibrated yet; pairrun's README says how.",
+    );
+  }
+  const took = [`Took ${formatDuration(context.durationMs)}`];
+  if (github?.minutes !== undefined) {
+    const cost =
+      github.costUsd === undefined ? '' : `, about $${github.costUsd.toFixed(2)} on a private repo`;
+    took.push(`${plural(github.minutes, 'runner minute')}${cost}`);
+  }
+  if (context.rawPath !== undefined) took.push(`raw samples: \`${escapeCode(context.rawPath)}\``);
+  if (github?.runUrl !== undefined) {
+    took.push(`[summary and raw files](${github.runUrl})`, 'Re-run from the Actions tab');
+  }
+  lines.push(took.join(' · '));
   return lines;
 }
 

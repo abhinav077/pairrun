@@ -319,7 +319,12 @@ class CauseFinder {
     const wanted = words(text);
     if (wanted.size === 0) return undefined;
     let best:
-      | { file: ChangedFile; score: number; lines: readonly { line: number; text: string }[] }
+      | {
+          file: ChangedFile;
+          score: number;
+          own: number;
+          lines: readonly { line: number; text: string }[];
+        }
       | undefined;
     for (const file of this.#files) {
       for (const hunk of file.hunks) {
@@ -328,8 +333,14 @@ class CauseFinder {
         );
         if (changed.length === 0) continue;
         const score = shared(wanted, words(hunk.lines.map((l) => l.text).join('\n')));
-        if (score >= MIN_SHARED_WORDS && (best === undefined || score > best.score)) {
-          best = { file, score, lines: changed };
+        // A tie (comments and imports nearby often share words) goes to the hunk whose
+        // changed lines themselves share the most.
+        const own = shared(wanted, words(changed.map((l) => l.text).join('\n')));
+        if (
+          score >= MIN_SHARED_WORDS &&
+          (best === undefined || score > best.score || (score === best.score && own > best.own))
+        ) {
+          best = { file, score, own, lines: changed };
         }
       }
     }

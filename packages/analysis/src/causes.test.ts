@@ -365,6 +365,25 @@ describe('timing results, memory and the not-covered note', () => {
     });
   });
 
+  it('LCP: a tie between hunks goes to the one whose changed line shares the most words', () => {
+    const home = 'examples/shop/src/app/page.tsx';
+    const product = 'examples/shop/src/app/products/[slug]/page.tsx';
+    const diff = diffOf(
+      fileDiff(home, { 11: 'heroImageUrl({ original: true })' }, { 10: '// the product image' }),
+      fileDiff(product, { 35: 'productImageUrl(slug, { original: true })' }, { 34: '// image' }),
+    );
+    const url = 'http://localhost:3001/images/products/coffee-pot-original.png';
+    const evidence: FlowEvidence[] = [
+      { flow: 'browse', base: [], pr: [run([], { lcp: { selector: 'img', url } })] },
+    ];
+    const result = attachCauses(analysis({ results: [lcp] }), {
+      diff,
+      appDir: 'examples/shop',
+      evidence,
+    });
+    expect((result.results[0] as TimingResult).cause).toMatchObject({ file: product, line: 35 });
+  });
+
   it('CLS and memory: a changed line that ran in the flow', () => {
     const banner = 'examples/shop/src/components/PromoBanner.tsx';
     const diff = diffOf(fileDiff(banner, { 36: 'if (promo === null) return null;' }));

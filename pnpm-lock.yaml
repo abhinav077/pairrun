@@ -73,6 +73,9 @@ importers:
 
   packages/probes:
     dependencies:
+      '@jridgewell/trace-mapping':
+        specifier: ^0.3.31
+        version: 0.3.31
       web-vitals:
         specifier: ^6.2.3
         version: 6.2.3

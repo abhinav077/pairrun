@@ -463,6 +463,9 @@ describe('helpers', () => {
     expect(resolveFile(diff, './src/b.ts', 'examples/shop')?.path).toBe('src/b.ts');
     expect(resolveFile(diff, 'examples/shop/src/a.ts', '')?.path).toBe('examples/shop/src/a.ts');
     expect(resolveFile(diff, 'src/c.ts', '')).toBeUndefined();
+    expect(resolveFile(diff, '_next/src/b.ts', '')?.path).toBe('src/b.ts');
+    // Two changed files end in src/a.ts: too unsure.
+    expect(resolveFile(diff, '_next/src/a.ts', '')).toBeUndefined();
   });
 
   it('changeNear: the nearest changed line within the window; a deletion only if none', () => {

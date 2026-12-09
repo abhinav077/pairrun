@@ -390,7 +390,14 @@ export function resolveFile(diff: PrDiff, source: string, appDir: string): Chang
     (file) => file.path.endsWith(`/${clean}`) || clean.endsWith(`/${file.path}`),
   );
   // The longest match is the most specific.
-  return byEnding.sort((a, b) => b.path.length - a.path.length)[0];
+  const longest = byEnding.sort((a, b) => b.path.length - a.path.length)[0];
+  if (longest !== undefined) return longest;
+  // A map whose sources were resolved against its own address (`_next/src/a.ts`): the file
+  // and its folder must match, and only one changed file may.
+  const tail = (path: string): string => path.split('/').slice(-2).join('/');
+  if (!clean.includes('/')) return undefined;
+  const byTail = files.filter((file) => file.path.includes('/') && tail(file.path) === tail(clean));
+  return byTail.length === 1 ? byTail[0] : undefined;
 }
 
 /** The changed line nearest `line`, within `window` lines; a deletion's place if no changed line is. */

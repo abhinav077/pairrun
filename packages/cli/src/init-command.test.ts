@@ -196,7 +196,8 @@ describe('pairrun init', () => {
         },
         dependencies: { next: '15.0.0', postgres: '3.4.5' },
       }),
-      'pnpm-lock.yaml': "lockfileVersion: '9.0'\n",
+      // Big, like a real one: the version is read from its first line.
+      'pnpm-lock.yaml': `lockfileVersion: '9.0'\n${'#\n'.repeat(150_000)}`,
       'drizzle.config.ts':
         'export default { dbCredentials: { url: process.env.POSTGRES_URL! } };\n',
       'lib/db.ts': 'const sql = postgres(process.env.POSTGRES_URL);\n',

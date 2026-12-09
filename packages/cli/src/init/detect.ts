@@ -5,7 +5,15 @@
  * and a Lighthouse CI config. Reads files only; runs nothing.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+} from 'node:fs';
 import { dirname, join, posix, relative } from 'node:path';
 
 import { parse } from 'yaml';
@@ -235,7 +243,7 @@ const PNPM_FOR_LOCKFILE: Record<string, string> = { '5': '7', '6': '8', '9': '10
 /** pnpm-lock.yaml's `lockfileVersion`, from the app's folder or a workspace root above it. */
 function pnpmLockVersion(dir: string): string | undefined {
   for (let at = dir; ; at = dirname(at)) {
-    const text = readText(join(at, 'pnpm-lock.yaml'));
+    const text = readStart(join(at, 'pnpm-lock.yaml'));
     if (text !== '') return /^lockfileVersion:\s*['"]?([\d.]+)/m.exec(text)?.[1];
     if (existsSync(join(at, '.git')) || dirname(at) === at) return undefined;
   }
@@ -493,6 +501,21 @@ function sourceFiles(dir: string, depth = 0): string[] {
       ? [path]
       : [];
   });
+}
+
+/** The first KB of a file, for a header line in a file that may be huge (a lockfile). */
+function readStart(path: string): string {
+  try {
+    const fd = openSync(path, 'r');
+    try {
+      const buffer = Buffer.alloc(1024);
+      return buffer.toString('utf8', 0, readSync(fd, buffer, 0, buffer.length, 0));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
 }
 
 function readText(path: string): string {

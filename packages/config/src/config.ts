@@ -495,7 +495,7 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
     blocking,
     ignore,
     artifacts,
-    notes: notesFor(run, flows),
+    notes: notesFor(run),
   };
 }
 
@@ -654,9 +654,22 @@ function readFlows(r: Reader, entry: Entry | undefined): FlowEntry[] | undefined
   }
   const flows: FlowEntry[] = [];
   const seen = new Map<string, Entry>();
+  let memoryFlow: Entry | undefined;
   for (const item of items) {
     const flow = readFlow(r, item);
     if (flow === undefined) continue;
+    // One memory flow (D4.1): the check runs a single flow, so a second mark would be ignored.
+    if (flow.memory) {
+      if (memoryFlow !== undefined) {
+        r.report(
+          item.path,
+          `has memory: true, like ${memoryFlow.path}: mark one flow only`,
+          item.value,
+        );
+        continue;
+      }
+      memoryFlow = item;
+    }
     // Compare file paths as the runner would open them, so ./a.spec.ts is a.spec.ts.
     const key = flow.kind === 'file' ? `file ${posix.normalize(flow.file)}` : `url ${flow.url}`;
     const first = seen.get(key);
@@ -718,7 +731,17 @@ function readFlow(r: Reader, item: Entry): FlowEntry | undefined {
   }
   if (urlEntry !== undefined) {
     const url = readAppPath(r, urlEntry, '/products');
-    return url === undefined ? undefined : { kind: 'url', url, memory };
+    // A url flow only loads one page: it has no links of its own to loop through (D4.1).
+    const memoryEntry = flow.get('memory');
+    if (memory && memoryEntry !== undefined) {
+      r.report(
+        memoryEntry.path,
+        "can't be true on a url flow: the memory check loops a flow through the app's own links, so mark a flow file",
+        memoryEntry.value,
+      );
+      return undefined;
+    }
+    return url === undefined ? undefined : { kind: 'url', url, memory: false };
   }
   r.report(
     item.path,
@@ -889,15 +912,12 @@ function readAppPath(r: Reader, entry: Entry | undefined, example: string): stri
 }
 
 /** Notes for settings that are read but not built yet (one per setting). */
-function notesFor(run: PairrunConfig['run'], flows: readonly FlowEntry[]): string[] {
+function notesFor(run: PairrunConfig['run']): string[] {
   const notes: string[] = [];
   if (run.profile === 'mid-phone') {
     notes.push(
       "run.profile is mid-phone, but that profile isn't built yet: pairrun runs without a slowdown",
     );
-  }
-  if (flows.some((flow) => flow.memory)) {
-    notes.push("a flow has memory: true, but memory checks aren't built yet: pairrun skips them");
   }
   return notes;
 }

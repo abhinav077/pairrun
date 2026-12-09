@@ -22,8 +22,6 @@ function problems(text: string): string[] {
 const MINIMAL = ['version: 1', 'app:', '  start: npm start', 'flows:', '  - perf/home.spec.ts'];
 
 const DEFAULT_IGNORE = ['**/*.md', 'docs/**', '**/*.test.*'];
-const MEMORY_NOTE =
-  "a flow has memory: true, but memory checks aren't built yet: pairrun skips them";
 
 const SHOP_COMMANDS = `# commands mode
 version: 1
@@ -180,7 +178,7 @@ describe('parseConfig: valid files', () => {
       blocking: true,
       ignore: DEFAULT_IGNORE,
       artifacts: {},
-      notes: [MEMORY_NOTE],
+      notes: [],
     } satisfies PairrunConfig);
   });
 
@@ -211,7 +209,7 @@ describe('parseConfig: valid files', () => {
       blocking: false,
       ignore: DEFAULT_IGNORE,
       artifacts: { retentionDays: 30 },
-      notes: [MEMORY_NOTE],
+      notes: [],
     } satisfies PairrunConfig);
   });
 
@@ -878,6 +876,13 @@ describe('parseConfig: blocking and notes', () => {
   });
 
   it('adds a note for each setting that is read but not built yet', () => {
+    const text = file(...MINIMAL, 'run:', '  mode: quick', '  profile: mid-phone');
+    expect(parseConfig(text).notes).toStrictEqual([
+      "run.profile is mid-phone, but that profile isn't built yet: pairrun runs without a slowdown",
+    ]);
+  });
+
+  it('accepts one memory flow, and only a flow file (D4.1)', () => {
     const text = file(
       'version: 1',
       'app:',
@@ -887,13 +892,14 @@ describe('parseConfig: blocking and notes', () => {
       '    memory: true',
       '  - file: perf/cart.spec.ts',
       '    memory: true',
-      'run:',
-      '  mode: quick',
-      '  profile: mid-phone',
+      '  - url: /',
+      '    memory: true',
+      '  - url: /cart',
+      '    memory: false',
     );
-    expect(parseConfig(text).notes).toStrictEqual([
-      "run.profile is mid-phone, but that profile isn't built yet: pairrun runs without a slowdown",
-      MEMORY_NOTE,
+    expect(problems(text)).toEqual([
+      'pairrun.yml:7:5: flows[1] has memory: true, like flows[0]: mark one flow only',
+      "pairrun.yml:10:13: flows[2].memory can't be true on a url flow: the memory check loops a flow through the app's own links, so mark a flow file",
     ]);
   });
 });

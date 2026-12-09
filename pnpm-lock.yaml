@@ -33,7 +33,17 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@24.19.4)(vite@8.4.1(@types/node@24.19.4)(yaml@2.9.1))
 
-  packages/action: {}
+  packages/action:
+    dependencies:
+      '@pairrun/analysis':
+        specifier: workspace:*
+        version: link:../analysis
+      '@pairrun/config':
+        specifier: workspace:*
+        version: link:../config
+      '@pairrun/report':
+        specifier: workspace:*
+        version: link:../report
 
   packages/analysis:
     dependencies:
@@ -46,6 +56,9 @@ importers:
 
   packages/cli:
     dependencies:
+      '@pairrun/action':
+        specifier: workspace:*
+        version: link:../action
       '@pairrun/analysis':
         specifier: workspace:*
         version: link:../analysis

@@ -19,6 +19,7 @@
     "!dist/**/*.test.*"
   ],
   "dependencies": {
+    "@pairrun/action": "workspace:*",
     "@pairrun/analysis": "workspace:*",
     "@pairrun/config": "workspace:*",
     "@pairrun/probes": "workspace:*",

@@ -1,0 +1,185 @@
+/**
+ * Each problem a comparison found, as one plain line, most serious first:
+ * the terminal's last lines (`summaryLine`) and the line notes on GitHub
+ * (G12) both read them.
+ */
+
+import type { Cause, ComparisonAnalysis, Finding } from '@pairrun/analysis';
+import { logShiftToPercent } from '@pairrun/stats';
+
+export interface Problem {
+  /** `regression` blocks (⛔); `warning` doesn't (⚠️). */
+  readonly verdict: 'regression' | 'warning';
+  /** One line without the icon, e.g. `LCP regression in "home page": +302 ms (+1,078%)`. */
+  readonly text: string;
+  /** The changed line it most likely came from (F2, F6), when known. */
+  readonly cause?: Cause;
+}
+
+/**
+ * Regressions first (timing, then findings), then warnings (timing, findings,
+ * flows that failed in the PR, memory). The PR's app failing is one regression.
+ */
+export function problems(analysis: ComparisonAnalysis): Problem[] {
+  if (analysis.appFailure !== undefined) {
+    return [
+      {
+        verdict: 'regression',
+        text: `The PR's app failed (${analysis.appFailure.stage}): ${analysis.appFailure.message}`,
+      },
+    ];
+  }
+  // Only LCP and CLS block (⛔); FCP and TTFB getting worse is a warning (⚠️)
+  // and doesn't change the outcome or the exit code.
+  const worse = (blocking: boolean): Problem[] =>
+    analysis.results.flatMap((r) => {
+      // Blocking metrics that got worse are regressions; the others are warnings (E4).
+      const verdict = blocking ? 'regression' : 'warning';
+      if (r.kind !== 'timing' || r.verdict !== verdict || r.blocking !== blocking) return [];
+      const name = blocking ? `${r.metric} regression` : `${r.metric} got slower`;
+      const cause = r.cause === undefined ? {} : { cause: r.cause };
+      if (r.scale === 'diff') {
+        return [{ verdict, text: `${name} in "${r.flow}": +${r.shift.toFixed(3)}`, ...cause }];
+      }
+      const ms = Math.round(r.base * (Math.exp(r.shift) - 1));
+      const pct = Math.round(logShiftToPercent(r.shift)).toLocaleString('en-US');
+      return [
+        {
+          verdict,
+          text: `${name} in "${r.flow}": +${ms.toLocaleString('en-US')} ms (+${pct}%)`,
+          ...cause,
+        },
+      ];
+    });
+  const found = (verdict: Problem['verdict']): Problem[] =>
+    analysis.findings
+      .filter((f) => f.verdict === verdict)
+      .map((f) => ({
+        verdict,
+        text: findingText(f),
+        ...(f.cause === undefined ? {} : { cause: f.cause }),
+      }));
+  const failedInPr: Problem[] = analysis.flowIssues.flatMap((issue) =>
+    issue.kind === 'failed-in-pr'
+      ? [
+          {
+            verdict: 'warning' as const,
+            text: `"${issue.flow}" failed in the PR${issue.failure === undefined ? '' : `: ${shorten(issue.failure.message, 200)}`}`,
+          },
+        ]
+      : [],
+  );
+  const memory: Problem[] =
+    analysis.memory?.verdict === 'warning'
+      ? [
+          {
+            verdict: 'warning',
+            text: `Memory growth in "${analysis.memory.flow}": ${signedMb(analysis.memory.pr)} per loop (base ${signedMb(analysis.memory.base)})`,
+            ...(analysis.memory.cause === undefined ? {} : { cause: analysis.memory.cause }),
+          },
+        ]
+      : [];
+  return [
+    ...worse(true),
+    ...found('regression'),
+    ...worse(false),
+    ...found('warning'),
+    ...failedInPr,
+    ...memory,
+  ];
+}
+
+/** The icon the comment and the terminal show for a verdict. */
+export function problemIcon(problem: Problem): string {
+  return problem.verdict === 'regression' ? '⛔' : '⚠️';
+}
+
+/** One plain line for the terminal, e.g. `⛔ LCP regression in "home page": +302 ms (+1,078%)`. */
+export function summaryLine(analysis: ComparisonAnalysis): string {
+  const all = problems(analysis);
+  const lines = all.map((p) => `${problemIcon(p)} ${p.text}`);
+  if (analysis.appFailure !== undefined || all.some((p) => p.verdict === 'regression')) {
+    return lines.join('\n');
+  }
+  if (analysis.mode === 'quick' && analysis.outcome === 'pass') {
+    return [
+      ...lines,
+      `✅ Pass${lines.length > 0 ? ' (warnings only)' : ''}. Quick mode: counts only, timing not measured.`,
+    ].join('\n');
+  }
+  if (analysis.outcome === 'inconclusive') {
+    return [
+      ...lines,
+      analysis.results.length === 0
+        ? '❔ Inconclusive: no flow could be compared on both sides.'
+        : '❔ Inconclusive: not enough evidence either way (see the table above).',
+    ].join('\n');
+  }
+  const catches = analysis.results.flatMap((r) =>
+    r.kind === 'timing' && r.metric === 'LCP'
+      ? [`LCP ${logShiftToPercent(r.delta).toFixed(1)}% in "${r.flow}"`]
+      : [],
+  );
+  return [
+    ...lines,
+    `✅ Pass. Smallest change this run could catch: ${catches.join(', ') || 'see the table above'}.`,
+  ].join('\n');
+}
+
+/** `+1.0 MB`, `−0.2 MB`, `±0.0 MB`, as the comment writes them. */
+function signedMb(mb: number): string {
+  const rounded = Math.round(mb * 10) / 10;
+  const sign = rounded === 0 ? '±' : rounded < 0 ? '−' : '+';
+  return `${sign}${Math.abs(rounded).toFixed(1)} MB`;
+}
+
+/** `N+1 API calls in "browse · open shop": GET /api/ratings/:id (1× → 24×)`. */
+function findingText(finding: Finding): string {
+  const where = finding.step === '' ? finding.flow : `${finding.flow} · ${finding.step}`;
+  const what = {
+    'n-plus-one': 'N+1 API calls',
+    'duplicate-request': 'Duplicate request',
+    'new-request': 'New request',
+    'more-requests': 'More requests',
+    'removed-request': 'Removed request',
+    'fewer-requests': 'Fewer requests',
+    'transfer-size': 'Larger download',
+    uncompressed: 'Response not compressed',
+    'lost-caching': `Lost ${finding.header ?? 'caching'} header`,
+    'new-domain': 'New third-party domain',
+    'query-n-plus-one': 'N+1 queries',
+    'more-queries': 'More queries',
+    'new-error': {
+      exception: 'New uncaught exception',
+      rejection: 'New unhandled promise rejection',
+      console: 'New console error',
+      http: 'New failed response',
+      'failed-request': 'New failed request',
+    }[finding.errorKind ?? 'console'],
+  }[finding.type];
+  const change =
+    finding.type === 'new-error' || finding.type === 'new-domain'
+      ? ` (${finding.pr})`
+      : ` (${finding.base} → ${finding.pr})`;
+  const subject =
+    finding.type === 'transfer-size' || finding.type === 'more-queries'
+      ? ''
+      : finding.type === 'query-n-plus-one'
+        ? `: ${shortenMiddle(finding.subject, 200)}`
+        : `: ${shorten(finding.subject, 200)}`;
+  return `${what} in "${where}"${subject}${change}`;
+}
+
+function shorten(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * A long query cut in the middle, keeping its last 40 characters: the end of a
+ * long query's shape is its FROM and WHERE part, or the `#hash` that tells it
+ * from other long queries. Cut at the end, two such queries would read the same.
+ */
+function shortenMiddle(text: string, max: number): string {
+  const tail = 40;
+  return text.length > max ? `${text.slice(0, max - tail - 3)} … ${text.slice(-tail)}` : text;
+}

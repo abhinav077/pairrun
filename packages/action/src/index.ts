@@ -1,1 +1,24 @@
 export const PACKAGE_NAME = '@pairrun/action';
+
+export {
+  annotations,
+  escapeData,
+  escapeProperty,
+  MAX_ANNOTATIONS_PER_LEVEL,
+  workflowCommand,
+  type Annotation,
+} from './annotations.js';
+export {
+  reportErrorToGithub,
+  reportToGithub,
+  writeOutputs,
+  type GithubIo,
+  type GithubReport,
+} from './github.js';
+export {
+  errorSummary,
+  jobSummary,
+  MAX_SUMMARY_BYTES,
+  runUrl,
+  type SummaryLinks,
+} from './summary.js';

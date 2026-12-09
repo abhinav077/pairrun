@@ -1,0 +1,223 @@
+# pairrun's GitHub Action (spec G12, I2, I4, C1). It builds pairrun from this
+# repository, compares the pull request's head commit with its merge base on
+# this one machine, writes the comment to the run's summary page, adds notes on
+# the changed lines, and uploads the raw files.
+#
+# The workflow that uses it needs the whole history and should cancel older runs
+# of the same PR:
+#
+#   on: pull_request
+#   permissions: { contents: read }
+#   concurrency:
+#     group: pairrun-${{ github.event.pull_request.number }}
+#     cancel-in-progress: true
+#   jobs:
+#     measure:
+#       runs-on: ubuntu-latest
+#       steps:
+#         - uses: actions/checkout@<sha> # v7
+#           with: { fetch-depth: 0, persist-credentials: false }
+#         - uses: abhinav077/pairrun@<sha>
+#
+# Every value reaches a script through an environment variable, never pasted
+# into it (I6).
+name: pairrun
+description: Runs your app's real user flows on the base commit and the PR, alternating on one machine, and shows what got slower and which changed line caused it.
+author: abhinav077
+branding:
+  icon: activity
+  color: blue
+
+inputs:
+  config:
+    description: pairrun.yml's path, from the repository's top folder.
+    default: pairrun.yml
+  base:
+    description: "The branch to compare against. Default: the pull request's target branch. pairrun compares with the PR's merge base on it."
+    default: ''
+  pr:
+    description: "The commit to check. Default: the pull request's head commit (not GitHub's merge commit)."
+    default: ''
+  mode:
+    description: "quick (counts only, a few minutes) or full. Default: pairrun.yml's run.mode."
+    default: ''
+  pairs:
+    description: 'Base/PR pairs (in quick mode: runs per side). Default: pairrun chooses.'
+    default: ''
+  memory:
+    description: Run the memory check after a full run (true or false).
+    default: 'true'
+  fail-on-regression:
+    description: "Fail this job when pairrun finds a blocking regression. Default false: warn-only, the result is on the summary page and the changed lines. pairrun's own errors never fail the job."
+    default: 'false'
+  retention-days:
+    description: 'Days to keep the raw files. Default: 30 on public repositories, 7 on private ones.'
+    default: ''
+  cache:
+    description: "Keep downloads, Playwright's browser, base's build and Docker's build cache between runs (true or false)."
+    default: 'true'
+
+outputs:
+  outcome:
+    description: pass, regression, inconclusive or error.
+    value: ${{ steps.compare.outputs.outcome || 'error' }}
+  exit-code:
+    description: "pairrun's exit code: 0 pass, 1 regression, 2 inconclusive, 3 pairrun error, 4 config error."
+    value: ${{ steps.compare.outputs.exit-code }}
+  result-dir:
+    description: The folder with result.json, comment.md and the raw files.
+    value: ${{ steps.compare.outputs.result-dir }}
+  annotations:
+    description: How many notes pairrun put on changed lines.
+    value: ${{ steps.compare.outputs.annotations }}
+
+runs:
+  using: composite
+  steps:
+    - name: 'pairrun: find the commits'
+      id: refs
+      shell: bash
+      env:
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_PR: ${{ inputs.pr }}
+        INPUT_MODE: ${{ inputs.mode }}
+        PR_BASE_REF: ${{ github.base_ref }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" != false ]; then
+          echo "::error title=pairrun::pairrun needs the whole git history to find the merge base. Set fetch-depth: 0 on actions/checkout."
+          exit 1
+        fi
+        case "$INPUT_MODE" in
+          ''|quick|full) ;;
+          *) echo "::error title=pairrun::The mode input must be quick or full, got \"$INPUT_MODE\"."; exit 1 ;;
+        esac
+        base="${INPUT_BASE:-$PR_BASE_REF}"
+        pr="${INPUT_PR:-$PR_HEAD_SHA}"
+        if [ -z "$base" ] || [ -z "$pr" ]; then
+          echo "::error title=pairrun::Outside a pull_request event, set the base and pr inputs."
+          exit 1
+        fi
+        # actions/checkout leaves the target branch as origin/<name> only.
+        if git rev-parse --verify --quiet "refs/remotes/origin/$base^{commit}" > /dev/null; then
+          base="origin/$base"
+        fi
+        merge_base=$(git merge-base "$base" "$pr")
+        {
+          echo "base=$base"
+          echo "pr=$pr"
+          echo "merge-base=$merge_base"
+        } >> "$GITHUB_OUTPUT"
+        mkdir -p ~/.cache/pairrun-action/builds
+        # For the download cache's key. (github.action_ref would be actions/cache's own ref there.)
+        echo "pairrun-lock=$(sha256sum "$GITHUB_ACTION_PATH/pnpm-lock.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+    # pairrun needs Node 22.18 or newer; the app's own Node is left alone when it's new enough.
+    - name: 'pairrun: check Node'
+      id: node
+      shell: bash
+      run: |
+        if node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)' 2> /dev/null; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: steps.node.outputs.ok != 'true'
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24
+
+    # C1: package downloads (pairrun's and the app's), keyed on the lockfiles, and Playwright's browser.
+    - if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/pairrun-action/pnpm-store
+          ~/.cache/ms-playwright
+          ~/.npm
+          ~/.cache/yarn
+          ~/.local/share/pnpm/store
+        key: pairrun-deps-${{ runner.os }}-${{ steps.refs.outputs.pairrun-lock }}-${{ hashFiles('**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock') }}
+        restore-keys: |
+          pairrun-deps-${{ runner.os }}-
+    # C1: base's build, reused while the merge base stays the same (plain commands only).
+    - if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/pairrun-action/builds
+        key: pairrun-base-build-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}-${{ hashFiles(inputs.config) }}
+
+    - name: 'pairrun: install and build pairrun'
+      id: install
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        PNPM: pnpm@11.9.0
+        CONFIG: ${{ inputs.config }}
+      run: |
+        set -euo pipefail
+        npx --yes "$PNPM" install --frozen-lockfile --store-dir ~/.cache/pairrun-action/pnpm-store
+        npx --yes "$PNPM" build
+        npx --yes "$PNPM" exec playwright install --with-deps chromium
+        echo "mode=$(node packages/action/dist/app-mode.js "$GITHUB_WORKSPACE/$CONFIG")" >> "$GITHUB_OUTPUT"
+    # C1: Docker's build cache in GitHub's cache, for Compose apps. buildx needs its own builder
+    # to export a cache, and GitHub's cache address and token, which only actions can read.
+    - if: inputs.cache == 'true' && steps.install.outputs.mode == 'compose'
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+    - if: inputs.cache == 'true' && steps.install.outputs.mode == 'compose'
+      uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
+
+    - name: 'pairrun: compare'
+      id: compare
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        BASE: ${{ steps.refs.outputs.base }}
+        PR: ${{ steps.refs.outputs.pr }}
+        MODE: ${{ inputs.mode }}
+        PAIRS: ${{ inputs.pairs }}
+        MEMORY: ${{ inputs.memory }}
+        CACHE: ${{ inputs.cache }}
+        APP_MODE: ${{ steps.install.outputs.mode }}
+      run: |
+        # GitHub runs bash with -e; pairrun's exit code is decided by the verdict step below.
+        set +e -u
+        args=(compare --base "$BASE" --pr "$PR" --config "$CONFIG" --github --out "$RUNNER_TEMP/pairrun-results")
+        if [ -n "$MODE" ]; then args+=("--$MODE"); fi
+        if [ -n "$PAIRS" ]; then args+=(--pairs "$PAIRS"); fi
+        if [ "$MEMORY" = false ]; then args+=(--no-memory); fi
+        if [ "$CACHE" = true ]; then
+          args+=(--build-cache ~/.cache/pairrun-action/builds)
+          if [ "$APP_MODE" = compose ]; then export PAIRRUN_DOCKER_CACHE=gha; fi
+        fi
+        node "$GITHUB_ACTION_PATH/packages/cli/dist/bin.js" "${args[@]}"
+        echo "pairrun exited with $?"
+
+    # I4: one artifact with everything; no login state is ever saved to disk.
+    - if: ${{ !cancelled() && steps.compare.outputs.result-dir != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: pairrun-results
+        path: ${{ steps.compare.outputs.result-dir }}
+        retention-days: ${{ inputs.retention-days || (github.event.repository.private && '7' || '30') }}
+        if-no-files-found: warn
+
+    - name: 'pairrun: verdict'
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        CODE: ${{ steps.compare.outputs.exit-code }}
+        FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+      run: |
+        case "$CODE" in
+          0|2) exit 0 ;;
+          1)
+            if [ "$FAIL_ON_REGRESSION" = true ]; then
+              echo "::error title=pairrun::A blocking regression; the run's summary page has the details."
+              exit 1
+            fi ;;
+          *)
+            # pairrun's own failure never blocks a merge (G1).
+            echo "::warning title=pairrun::pairrun couldn't finish the comparison (exit code ${CODE:-none}); the run's summary page and log say why." ;;
+        esac

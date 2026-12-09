@@ -14,6 +14,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
+import { reportToGithub } from '@pairrun/action';
 import {
   analyzeComparison,
   appFailureAnalysis,
@@ -23,7 +24,6 @@ import {
   parseDiff,
   totalQueries,
   type ComparisonAnalysis,
-  type Finding,
   type FlowEvidence,
   type Outcome,
   type PrDiff,
@@ -31,7 +31,7 @@ import {
   type TimingMetricName,
 } from '@pairrun/analysis';
 import type { ThresholdFloors } from '@pairrun/config';
-import { formatComment, type CommentContext } from '@pairrun/report';
+import { formatComment, summaryLine, type CommentContext } from '@pairrun/report';
 import {
   compareRefs,
   compareUrls,
@@ -47,7 +47,6 @@ import {
   type RunRecord,
   type StudySettings,
 } from '@pairrun/runner';
-import { logShiftToPercent } from '@pairrun/stats';
 
 /** Exit codes (spec J7), plus the usual 130 for a run stopped with Ctrl-C. */
 export const EXIT = {
@@ -76,6 +75,8 @@ interface CommonArgs {
   readonly outDir: string;
   /** `--no-memory`: skip the memory check (D4.1). */
   readonly memory: boolean;
+  /** `--github`: line notes, the summary page and step outputs on GitHub Actions (G12). */
+  readonly github: boolean;
 }
 
 /** Two running copies of the app (J4). */
@@ -98,6 +99,8 @@ export interface RefArgs extends CommonArgs {
   readonly keep: boolean;
   /** The noise study's switches (`--study`); DEFAULT_STUDY when not given. */
   readonly study: StudySettings;
+  /** `--build-cache <dir>`: save base's build there and reuse it while the merge base stays (C1). */
+  readonly buildCache?: string;
 }
 
 export type CompareArgs = UrlArgs | RefArgs;
@@ -113,6 +116,10 @@ Two commits (builds, starts and seeds both, as pairrun.yml says):
   --pr <ref>         the commit to check (default HEAD; commit your changes first)
   --config <file>    pairrun.yml's path (default pairrun.yml)
   --keep             keep the two checkouts in pairrun's cache folder afterwards
+  --build-cache <dir>
+                     save base's build in this folder, and reuse it next time
+                     while the merge base and pairrun.yml's app settings stay
+                     the same (plain commands only; the Action keeps the folder)
   --study <settings> for the noise study only: turn pairrun's noise techniques
                      off or change them, e.g. pause=off,block=dns,cpuset=on,
                      ramdisk=on,healthchecks=quiet (saved in result.json)
@@ -137,6 +144,9 @@ Options:
                      memory that keeps growing (warns only)
   --out <dir>        where results are saved (default .pairrun)
   --json             print the result as JSON instead of the comment
+  --github           on GitHub Actions: write the comment to the run's summary
+                     page, add notes on the changed lines, and set the step's
+                     outputs (the pairrun Action passes it)
   -h, --help         show this help
 
 Exit codes: 0 pass (or warnings only), 1 blocking regression, 2 inconclusive,
@@ -152,6 +162,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         pr: { type: 'string' },
         config: { type: 'string' },
         keep: { type: 'boolean' },
+        'build-cache': { type: 'string' },
         study: { type: 'string' },
         'base-url': { type: 'string' },
         'pr-url': { type: 'string' },
@@ -163,6 +174,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         out: { type: 'string' },
         json: { type: 'boolean' },
         'no-memory': { type: 'boolean' },
+        github: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
       strict: true,
@@ -204,10 +216,11 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
     json: v.json === true,
     outDir: v.out ?? '.pairrun',
     memory: v['no-memory'] !== true,
+    github: v.github === true,
   };
 
   const urlFlags = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] !== undefined);
-  const refFlags = (['base', 'pr', 'config', 'keep', 'study'] as const).filter(
+  const refFlags = (['base', 'pr', 'config', 'keep', 'study', 'build-cache'] as const).filter(
     (k) => v[k] !== undefined,
   );
   if (urlFlags.length > 0 && refFlags.length > 0) {
@@ -247,6 +260,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
     configFile: v.config ?? 'pairrun.yml',
     keep: v.keep === true,
     study: studySettings(v.study),
+    ...(v['build-cache'] === undefined ? {} : { buildCache: v['build-cache'] }),
   };
 }
 
@@ -285,6 +299,8 @@ function checkUrl(flag: string, value: string): string {
 export interface CompareIo {
   readonly stdout: (text: string) => void;
   readonly stderr: (text: string) => void;
+  /** GitHub's variables for `--github`; process.env when not given. */
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -342,7 +358,7 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...analysisJson(analysis),
     ...comparisonJson(result, dropPairs),
   };
-  const rawPath = saveResult(dir, json);
+  const rawPath = shownPath(args, saveResult(dir, json));
   const context: CommentContext = {
     pairs: result.pairs,
     browser: result.browser,
@@ -351,7 +367,7 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     compared: { kind: 'urls', baseUrl, prUrl },
     blockedHosts: blockedHosts(result.runs),
   };
-  return print(args, io, analysis, context, json);
+  return print(args, io, analysis, context, json, dir);
 }
 
 async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Promise<number> {
@@ -376,6 +392,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     outDir: dir,
     keepWorktrees: args.keep,
     study: args.study,
+    ...(args.buildCache === undefined ? {} : { buildCache: args.buildCache }),
     log: (line) => {
       io.stderr(`${line}\n`);
     },
@@ -402,13 +419,14 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     startMode: result.config.app.mode,
     machine: result.machine,
     buildMs: result.buildMs,
+    ...(result.reusedBaseBuild === true ? { reusedBaseBuild: true } : {}),
     study: { label: studyLabel(result.study), ...result.study },
   };
 
   if (result.kind === 'pr-failed') {
     const analysis = appFailureAnalysis({ stage: result.stage, message: result.message });
     const json = { ...setup, pairs: result.pairs, durationMs, ...analysisJson(analysis) };
-    const rawPath = saveResult(dir, json);
+    const rawPath = shownPath(args, saveResult(dir, json));
     const context: CommentContext = {
       pairs: result.pairs,
       browser: '',
@@ -416,7 +434,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
       rawPath,
       compared,
     };
-    return print(args, io, analysis, context, json);
+    return print(args, io, analysis, context, json, dir);
   }
 
   const { comparison } = result;
@@ -448,7 +466,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...(diff === undefined ? {} : { changedFiles: changedFilesJson(diff) }),
     ...comparisonJson(comparison, dropPairs),
   };
-  const rawPath = saveResult(dir, json);
+  const rawPath = shownPath(args, saveResult(dir, json));
   const context: CommentContext = {
     pairs: comparison.pairs,
     browser: result.browser,
@@ -457,7 +475,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     compared: { ...compared, ...(medianResetMs === undefined ? {} : { medianResetMs }) },
     blockedHosts: blockedHosts(comparison.runs),
   };
-  return print(args, io, analysis, context, json);
+  return print(args, io, analysis, context, json, dir);
 }
 
 /**
@@ -603,14 +621,25 @@ function print(
   analysis: ComparisonAnalysis,
   context: CommentContext,
   json: unknown,
+  dir: string,
 ): number {
+  const comment = hideCredentials(formatComment(analysis, context));
+  // Next to result.json, so the uploaded raw files have the comment too (I4).
+  writeFileSync(join(dir, 'comment.md'), comment);
+  const exitCode = exitCodeFor(analysis.outcome);
   if (args.json) {
     io.stdout(`${hideCredentials(JSON.stringify(json, null, 2))}\n`);
   } else {
-    io.stdout(hideCredentials(formatComment(analysis, context)));
+    io.stdout(comment);
     io.stdout(`\n${hideCredentials(summaryLine(analysis))}\n`);
   }
-  return exitCodeFor(analysis.outcome);
+  if (args.github) {
+    reportToGithub(
+      { analysis, comment, resultDir: dir, exitCode },
+      { env: io.env ?? process.env, log: io.stderr },
+    );
+  }
+  return exitCode;
 }
 
 /** A progress line per run, on stderr, so `--json` output stays clean. */
@@ -669,130 +698,6 @@ export function exitCodeFor(outcome: Outcome): number {
   return EXIT[outcome];
 }
 
-/** One plain line for the terminal, e.g. `⛔ LCP regression in "home page": +302 ms (+1,078%)`. */
-export function summaryLine(analysis: ComparisonAnalysis): string {
-  if (analysis.appFailure !== undefined) {
-    return `⛔ The PR's app failed (${analysis.appFailure.stage}): ${analysis.appFailure.message}`;
-  }
-  const failedInPr = analysis.flowIssues.flatMap((issue) =>
-    issue.kind === 'failed-in-pr'
-      ? [
-          `⚠️ "${issue.flow}" failed in the PR${issue.failure === undefined ? '' : `: ${shorten(issue.failure.message, 200)}`}`,
-        ]
-      : [],
-  );
-  // Only LCP and CLS block (⛔); FCP and TTFB getting worse is a warning (⚠️)
-  // and doesn't change the outcome or the exit code.
-  const worse = (blocking: boolean): string[] =>
-    analysis.results.flatMap((r) => {
-      // Blocking metrics that got worse are regressions; the others are warnings (E4).
-      const worseVerdict = blocking ? 'regression' : 'warning';
-      if (r.kind !== 'timing' || r.verdict !== worseVerdict || r.blocking !== blocking) return [];
-      const icon = blocking ? '⛔' : '⚠️';
-      const name = blocking ? `${r.metric} regression` : `${r.metric} got slower`;
-      if (r.scale === 'diff') return [`${icon} ${name} in "${r.flow}": +${r.shift.toFixed(3)}`];
-      const ms = Math.round(r.base * (Math.exp(r.shift) - 1));
-      const pct = Math.round(logShiftToPercent(r.shift)).toLocaleString('en-US');
-      return [`${icon} ${name} in "${r.flow}": +${ms.toLocaleString('en-US')} ms (+${pct}%)`];
-    });
-  const found = (verdict: Finding['verdict']): string[] =>
-    analysis.findings.filter((f) => f.verdict === verdict).map(findingLine);
-  const regressions = [...worse(true), ...found('regression')];
-  const warnings = [...worse(false), ...found('warning'), ...failedInPr, ...memoryLine(analysis)];
-  if (regressions.length > 0) return [...regressions, ...warnings].join('\n');
-  if (analysis.mode === 'quick' && analysis.outcome === 'pass') {
-    return [
-      ...warnings,
-      `✅ Pass${warnings.length > 0 ? ' (warnings only)' : ''}. Quick mode: counts only, timing not measured.`,
-    ].join('\n');
-  }
-  if (analysis.outcome === 'inconclusive') {
-    return [
-      ...warnings,
-      analysis.results.length === 0
-        ? '❔ Inconclusive: no flow could be compared on both sides.'
-        : '❔ Inconclusive: not enough evidence either way (see the table above).',
-    ].join('\n');
-  }
-  const catches = analysis.results.flatMap((r) =>
-    r.kind === 'timing' && r.metric === 'LCP'
-      ? [`LCP ${logShiftToPercent(r.delta).toFixed(1)}% in "${r.flow}"`]
-      : [],
-  );
-  return [
-    ...warnings,
-    `✅ Pass. Smallest change this run could catch: ${catches.join(', ') || 'see the table above'}.`,
-  ].join('\n');
-}
-
-/** `⚠️ Memory growth in "browse": +1.0 MB per loop (base ±0.0 MB)`, when memory warns (D4.1). */
-function memoryLine(analysis: ComparisonAnalysis): string[] {
-  const memory = analysis.memory;
-  if (memory?.verdict !== 'warning') return [];
-  return [
-    `⚠️ Memory growth in "${memory.flow}": ${signedMb(memory.pr)} per loop (base ${signedMb(memory.base)})`,
-  ];
-}
-
-/** `+1.0 MB`, `−0.2 MB`, `±0.0 MB`, as the comment writes them. */
-function signedMb(mb: number): string {
-  const rounded = Math.round(mb * 10) / 10;
-  const sign = rounded === 0 ? '±' : rounded < 0 ? '−' : '+';
-  return `${sign}${Math.abs(rounded).toFixed(1)} MB`;
-}
-
-/** `⛔ N+1 API calls in "browse · open shop": GET /api/ratings/:id (1× → 24×)`. */
-function findingLine(finding: Finding): string {
-  const icon = finding.verdict === 'regression' ? '⛔' : '⚠️';
-  const where = finding.step === '' ? finding.flow : `${finding.flow} · ${finding.step}`;
-  const what = {
-    'n-plus-one': 'N+1 API calls',
-    'duplicate-request': 'Duplicate request',
-    'new-request': 'New request',
-    'more-requests': 'More requests',
-    'removed-request': 'Removed request',
-    'fewer-requests': 'Fewer requests',
-    'transfer-size': 'Larger download',
-    uncompressed: 'Response not compressed',
-    'lost-caching': `Lost ${finding.header ?? 'caching'} header`,
-    'new-domain': 'New third-party domain',
-    'query-n-plus-one': 'N+1 queries',
-    'more-queries': 'More queries',
-    'new-error': {
-      exception: 'New uncaught exception',
-      rejection: 'New unhandled promise rejection',
-      console: 'New console error',
-      http: 'New failed response',
-      'failed-request': 'New failed request',
-    }[finding.errorKind ?? 'console'],
-  }[finding.type];
-  const change =
-    finding.type === 'new-error' || finding.type === 'new-domain'
-      ? ` (${finding.pr})`
-      : ` (${finding.base} → ${finding.pr})`;
-  const subject =
-    finding.type === 'transfer-size' || finding.type === 'more-queries'
-      ? ''
-      : finding.type === 'query-n-plus-one'
-        ? `: ${shortenMiddle(finding.subject, 200)}`
-        : `: ${shorten(finding.subject, 200)}`;
-  return `${icon} ${what} in "${where}"${subject}${change}`;
-}
-
-function shorten(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
-}
-
-/**
- * A long query cut in the middle, keeping its last 40 characters: the end of a
- * long query's shape is its FROM and WHERE part, or the `#hash` that tells it
- * from other long queries. Cut at the end, two such queries would read the same.
- */
-function shortenMiddle(text: string, max: number): string {
-  const tail = 40;
-  return text.length > max ? `${text.slice(0, max - tail - 3)} … ${text.slice(-tail)}` : text;
-}
-
 /**
  * The folder for this comparison's files, e.g. `.pairrun/compare-2026-12-08T14-05-00-123-9f3a01c2`:
  * the time to the millisecond and a random part, so two comparisons started at
@@ -815,10 +720,22 @@ export function hideCredentials(text: string): string {
 /** `scheme://` and the user name and password after it, up to the `@`. */
 const URL_CREDENTIALS = /\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#@"'`]+@/gi;
 
+/**
+ * Where the comment says the raw samples are: the saved file, or with `--github`, the
+ * uploaded artifact's name (I4), since the runner's own folder means nothing on the PR.
+ */
+function shownPath(args: CompareArgs, saved: string): string {
+  return args.github ? 'result.json in the pairrun-results artifact' : saved;
+}
+
 /** Saves every sample and the analysis, so every printed number can be traced (working rule 4). */
 function saveResult(dir: string, json: unknown): string {
   const file = join(dir, 'result.json');
   mkdirSync(dir, { recursive: true });
   writeFileSync(file, `${hideCredentials(JSON.stringify(json, null, 2))}\n`);
   return relative(process.cwd(), file) || file;
+}
+
+function shorten(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }

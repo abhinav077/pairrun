@@ -32,6 +32,7 @@ import {
   type Stage,
 } from './app-side.js';
 import { browserControlScript } from './browser-controls.js';
+import { baseBuildFile, restoreBuild, saveBuild } from './build-cache.js';
 import { launchBrowser } from './browser.js';
 import { Cleanup } from './cleanup.js';
 import { ComposeProject } from './compose.js';
@@ -118,10 +119,19 @@ export interface CompareRefsOptions {
   readonly memory?: boolean;
   /** Called once the mode and the number of pairs are known (they can come from pairrun.yml). */
   readonly onPlan?: (plan: { readonly mode: RunMode; readonly pairs: number }) => void;
-  /** The apps' environment. Default: pairrun's own. */
+  /**
+   * The apps' environment. Default: pairrun's own. `PAIRRUN_DOCKER_CACHE=gha` there turns on
+   * Docker's build cache in GitHub Actions' cache for Compose builds (C1; the Action sets it).
+   */
   readonly env?: NodeJS.ProcessEnv;
   /** The noise study's switches (study.ts). Default: DEFAULT_STUDY, what every comparison does. */
   readonly study?: StudySettings;
+  /**
+   * A folder kept between runs (the Action's cache) where base's build is saved and reused
+   * while the merge base and the app settings stay the same (C1). Plain commands only:
+   * Compose builds reuse Docker's build cache instead.
+   */
+  readonly buildCache?: string;
 }
 
 /** The noise study's switches as this comparison applied them. */
@@ -150,6 +160,8 @@ export interface CompareRefsSetup {
   readonly machine: MachineInfo;
   /** How long each side's build took, in ms. */
   readonly buildMs: Readonly<Partial<Record<Side, number>>>;
+  /** Base's build came from an earlier comparison of the same merge base (C1); its buildMs is 0. */
+  readonly reusedBaseBuild?: boolean;
   readonly study: AppliedStudy;
 }
 
@@ -260,6 +272,12 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     mkdirSync(workDir, { recursive: true });
     cleanup.add('release the lock', takeLock(join(workDir, 'lock')));
     const sides = {} as Record<Side, AppSide>;
+    // Base's build, saved by an earlier comparison with the same merge base (C1).
+    const savedBuild =
+      options.buildCache === undefined || config.app.mode !== 'commands'
+        ? undefined
+        : baseBuildFile(resolve(options.buildCache), baseSha, config.app, appPath);
+    let reusedBaseBuild = false;
     for (const side of ['base', 'pr'] as const) {
       const worktree = join(workDir, side);
       const project = `pairrun-${id}-${side}`;
@@ -270,6 +288,10 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       if (options.keepWorktrees !== true) {
         cleanup.add(`remove the ${side} worktree`, () => removeWorktree(repo.root, worktree));
       }
+      if (side === 'base' && savedBuild !== undefined) {
+        reusedBaseBuild = await restoreBuild(savedBuild, worktree);
+        if (reusedBaseBuild) log(`pairrun: reusing base's build from ${savedBuild}`);
+      }
       sides[side] = new AppSide({
         side,
         app: config.app,
@@ -279,6 +301,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         env,
         cleanup,
         ...(signal === undefined ? {} : { signal }),
+        ...(env['PAIRRUN_DOCKER_CACHE'] === 'gha' ? { dockerCache: 'gha' as const } : {}),
         study: {
           pause: settings.pause,
           ...(split === undefined ? {} : { cpus: split.apps }),
@@ -295,7 +318,14 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       checkAborted();
       log(`pairrun: the PR's app failed (${stage}): ${error.message}`);
       printTail(log, error.tail);
-      return { ...setup, buildMs, kind: 'pr-failed', stage, message: error.message };
+      return {
+        ...setup,
+        buildMs,
+        ...(reusedBaseBuild ? { reusedBaseBuild } : {}),
+        kind: 'pr-failed',
+        stage,
+        message: error.message,
+      };
     };
 
     log('pairrun: preparing both sides…');
@@ -311,6 +341,11 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       checkAborted();
       log(`pairrun: building ${side}…`);
       const started = performance.now();
+      if (side === 'base' && reusedBaseBuild) {
+        log('pairrun: base was built by an earlier comparison of the same merge base');
+        buildMs[side] = 0;
+        continue;
+      }
       try {
         await sides[side].build();
       } catch (error) {
@@ -326,6 +361,18 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       log(`pairrun: built ${side} in ${seconds(buildMs[side])}`);
     }
     if (buildFailure !== undefined) return failed('build', buildFailure);
+    // Saved before anything starts: a running app may write into its folder.
+    if (savedBuild !== undefined && !reusedBaseBuild) {
+      checkAborted();
+      await saveBuild(savedBuild, join(workDir, 'base')).then(
+        () => {
+          log(`pairrun: saved base's build for the next comparison of this merge base`);
+        },
+        (error: unknown) => {
+          log(`pairrun: note: couldn't save base's build: ${errorMessage(error)}`);
+        },
+      );
+    }
 
     log('pairrun: starting both apps…');
     const started = await bothSides(sides, (side) => side.start());
@@ -442,6 +489,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     return {
       ...setup,
       buildMs,
+      ...(reusedBaseBuild ? { reusedBaseBuild } : {}),
       kind: 'compared',
       browser: description,
       comparison,

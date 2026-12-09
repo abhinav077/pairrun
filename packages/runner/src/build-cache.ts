@@ -1,0 +1,81 @@
+/**
+ * Reusing base's build (spec C1). With plain commands, base's worktree after
+ * its build (dependencies installed, app built) is saved as one tar file in a
+ * folder the GitHub Action keeps between runs. The next comparison with the
+ * same merge base and the same app settings unpacks it instead of building
+ * base again. The PR is always built.
+ *
+ * The file's name is a key made from base's commit, pairrun.yml's `app`
+ * section and the app's folder, so a different base or different build
+ * commands never reuse it. Only the newest file is kept.
+ */
+
+import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+import type { AppConfig } from '@pairrun/config';
+
+const execFileAsync = promisify(execFile);
+
+/** Longest unpacking or packing may take: a big node_modules is a few hundred MB. */
+const TAR_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** The saved build's file, e.g. `<dir>/base-3f9a0c1d2e4b5a6c.tar`. */
+export function baseBuildFile(
+  dir: string,
+  baseSha: string,
+  app: AppConfig,
+  appPath: string,
+): string {
+  const key = createHash('sha256')
+    .update(JSON.stringify({ baseSha, app, appPath, node: process.version }))
+    .digest('hex')
+    .slice(0, 16);
+  return join(dir, `base-${key}.tar`);
+}
+
+/**
+ * Unpacks a saved build into a fresh worktree of the same commit. True when it did; false when
+ * there is none, or it couldn't be unpacked (then the worktree is left for a normal build).
+ */
+export async function restoreBuild(file: string, worktree: string): Promise<boolean> {
+  if (!existsSync(file)) return false;
+  try {
+    await execFileAsync('tar', ['--extract', '--file', file, '--directory', worktree], {
+      timeout: TAR_TIMEOUT_MS,
+    });
+    return true;
+  } catch {
+    // A half-unpacked build would be worse than none; the caller rebuilds over it.
+    return false;
+  }
+}
+
+/**
+ * Saves a worktree after its build, without its `.git` link (the next worktree has its own).
+ * Written under a temporary name and renamed, so a stopped run never leaves half a file; the
+ * older saved builds go.
+ */
+export async function saveBuild(file: string, worktree: string): Promise<void> {
+  const dir = join(file, '..');
+  mkdirSync(dir, { recursive: true });
+  const draft = `${file}.${randomBytes(4).toString('hex')}.part`;
+  try {
+    await execFileAsync(
+      'tar',
+      ['--create', '--file', draft, '--directory', worktree, '--exclude=./.git', '.'],
+      { timeout: TAR_TIMEOUT_MS },
+    );
+    renameSync(draft, file);
+  } finally {
+    rmSync(draft, { force: true });
+  }
+  for (const name of readdirSync(dir)) {
+    if (name.startsWith('base-') && join(dir, name) !== file) {
+      rmSync(join(dir, name), { force: true });
+    }
+  }
+}

@@ -1,5 +1,7 @@
 /** The `pairrun` command line: dispatches subcommands and turns errors into exit codes. */
 
+import { reportErrorToGithub } from '@pairrun/action';
+
 import { CALIBRATE_USAGE, parseCalibrateArgs, runCalibrateReport } from './calibrate-command.js';
 import {
   COMPARE_USAGE,
@@ -30,6 +32,7 @@ export async function main(
   signal?: AbortSignal,
 ): Promise<number> {
   const [command, ...rest] = argv;
+  let github = false;
   try {
     if (command === undefined || command === '--help' || command === '-h' || command === 'help') {
       io.stdout(`${USAGE}\n`);
@@ -49,20 +52,32 @@ export async function main(
       io.stdout(`${COMPARE_USAGE}\n`);
       return EXIT.pass;
     }
+    github = args.github;
     return await runCompare(args, io, signal);
   } catch (error) {
-    if (signal?.aborted === true) {
+    const code =
+      signal?.aborted === true
+        ? EXIT.interrupted
+        : error instanceof ConfigError || isUsageError(error)
+          ? EXIT.config
+          : EXIT.error;
+    const message = hideCredentials(error instanceof Error ? error.message : String(error));
+    if (code === EXIT.interrupted) {
       io.stderr('pairrun: stopped.\n');
-      return EXIT.interrupted;
-    }
-    if (error instanceof ConfigError || isUsageError(error)) {
+    } else if (code === EXIT.config) {
       const usage = error instanceof ConfigError ? `\n\n${usageFor(command)}` : '';
-      io.stderr(`pairrun: ${hideCredentials(error.message)}${usage}\n`);
-      return EXIT.config;
+      io.stderr(`pairrun: ${message}${usage}\n`);
+    } else {
+      io.stderr(`pairrun error: ${message}\n`);
     }
-    const message = error instanceof Error ? error.message : String(error);
-    io.stderr(`pairrun error: ${hideCredentials(message)}\n`);
-    return EXIT.error;
+    // On GitHub, the summary page says pairrun failed, so a run with no result isn't blank.
+    if (github) {
+      reportErrorToGithub(code === EXIT.interrupted ? 'stopped' : message, code, {
+        env: io.env ?? process.env,
+        log: io.stderr,
+      });
+    }
+    return code;
   }
 }
 

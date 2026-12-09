@@ -213,6 +213,26 @@ describe('pairrun init', () => {
     expect(out).toContain('lists AUTH_SECRET.');
   });
 
+  it("doesn't use a Compose file that runs the app's published image as the database file", async () => {
+    const dir = repo({
+      'package.json': JSON.stringify({
+        scripts: { start: 'next start' },
+        dependencies: { '@prisma/client': '6' },
+      }),
+      'prisma/schema.prisma':
+        'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n}\n',
+      'docker-compose.yml':
+        'services:\n  app:\n    image: ghcr.io/me/app:latest\n  db:\n    image: postgres:15-alpine\n',
+      'src/app/api/heartbeat/route.ts': 'export function GET() {}\n',
+    });
+    await init(dir);
+    expect(parseConfig(read(dir, 'pairrun.yml')).app).toMatchObject({
+      services: 'docker-compose.pairrun-db.yml',
+      ready: '/api/heartbeat',
+      database: { service: 'db', urlEnv: 'DATABASE_URL' },
+    });
+  });
+
   it('recognises dev servers', () => {
     for (const command of [
       'next dev',

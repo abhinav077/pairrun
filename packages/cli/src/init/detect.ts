@@ -19,6 +19,12 @@ export interface ComposeInfo {
   readonly appServices: readonly { readonly name: string; readonly port?: number }[];
   /** Services running a Postgres image. */
   readonly postgres: readonly string[];
+  /**
+   * Services that run a ready-made image of an app (no `build:`), like the project's own
+   * published image: a file with one can't serve as the database-only file, since it would
+   * start that image too.
+   */
+  readonly prebuilt: readonly string[];
 }
 
 export interface LhciInfo {
@@ -284,6 +290,10 @@ function otherStacks(dir: string, notes: string[]): Pick<Detection, 'framework' 
 // Docker Compose
 // ---------------------------------------------------------------------------
 
+/** Images of services an app talks to, rather than the app itself. */
+const BACKING_SERVICE =
+  /\b(redis|valkey|memcached|rabbitmq|kafka|zookeeper|mongo|mysql|mariadb|elasticsearch|opensearch|minio|mailhog|mailpit|clickhouse|nats|localstack|adminer|pgadmin)\b/;
+
 const COMPOSE_NAME = /^(docker-)?compose(\.[\w-]+)?\.ya?ml$/;
 
 function findCompose(dir: string): ComposeInfo[] {
@@ -306,15 +316,19 @@ function readCompose(dir: string, file: string): ComposeInfo | undefined {
   if (services === undefined) return undefined;
   const appServices: { name: string; port?: number }[] = [];
   const postgres: string[] = [];
+  const prebuilt: string[] = [];
   for (const [name, service] of services) {
-    if (typeof service.image === 'string' && /(^|\/)postgres(:|$)|postgis/.test(service.image)) {
+    const image = typeof service.image === 'string' ? service.image : '';
+    if (/(^|\/)postgres(:|$)|postgis/.test(image)) {
       postgres.push(name);
     } else if (service.build !== undefined) {
       const port = containerPort(service);
       appServices.push(port === undefined ? { name } : { name, port });
+    } else if (!BACKING_SERVICE.test(image)) {
+      prebuilt.push(name);
     }
   }
-  return { file, appServices, postgres };
+  return { file, appServices, postgres, prebuilt };
 }
 
 /** A Compose file's services, with those of the files it `include`s. */
@@ -413,7 +427,16 @@ function exampleVariables(dir: string): string[] {
 // A health route: the best ready path, since pairrun seeds only after the app answers
 // ---------------------------------------------------------------------------
 
-const HEALTH_PATHS = ['/healthz', '/health', '/api/health', '/api/healthz', '/livez', '/readyz'];
+const HEALTH_PATHS = [
+  '/healthz',
+  '/health',
+  '/api/health',
+  '/api/healthz',
+  '/api/heartbeat',
+  '/heartbeat',
+  '/livez',
+  '/readyz',
+];
 
 function findHealthPath(dir: string): string | undefined {
   // Next.js, file-based routes: app/healthz/route.ts, pages/api/health.ts and so on.

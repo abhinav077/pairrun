@@ -242,7 +242,8 @@ async function chooseApp(
   said: string[],
 ): Promise<InitApp> {
   const dbOnly = detection.compose.find(
-    (file) => file.postgres.length > 0 && file.appServices.length === 0,
+    (file) =>
+      file.postgres.length > 0 && file.appServices.length === 0 && file.prebuilt.length === 0,
   );
   const whole = detection.compose.find(
     (file) => file.appServices.length > 0 && file.postgres.length > 0,

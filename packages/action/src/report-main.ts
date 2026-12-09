@@ -12,6 +12,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 import {
+  reportFirstPr,
   runReport,
   TooLargeError,
   type ApiResponse,
@@ -177,6 +178,52 @@ export async function reportMain(
   return 0;
 }
 
+/**
+ * `node report-main.js first-pr`: the measure job's last step on the PR that
+ * adds pairrun (G15). Needs GITHUB_TOKEN with pull-requests: write and
+ * statuses: write; without them it only warns. PAIRRUN_REPORT_FILE is the
+ * report.json to post, PAIRRUN_PR and PAIRRUN_SHA the PR and its head commit.
+ */
+export async function firstPrMain(
+  env: NodeJS.ProcessEnv,
+  log: (line: string) => void,
+): Promise<number> {
+  const token = env['GITHUB_TOKEN'];
+  const repo = env['GITHUB_REPOSITORY'];
+  const file = env['PAIRRUN_REPORT_FILE'];
+  const pr = Number(env['PAIRRUN_PR']);
+  const sha = env['PAIRRUN_SHA'];
+  const runId = env['GITHUB_RUN_ID'];
+  if (!token || !repo || !file || !Number.isInteger(pr) || !sha || !runId) {
+    log("::warning title=pairrun::Can't post the first PR's comment: a variable is missing.");
+    return 0;
+  }
+  const serverUrl = env['GITHUB_SERVER_URL'] ?? 'https://github.com';
+  const api = restApi({ apiUrl: env['GITHUB_API_URL'] ?? 'https://api.github.com', token, repo });
+  try {
+    const outcome = await reportFirstPr(api, {
+      repo,
+      pr,
+      sha,
+      runUrl: `${serverUrl}/${repo}/actions/runs/${runId}`,
+      report: readFileSync(file),
+    });
+    for (const line of outcome.log) log(line);
+    log(
+      `pairrun: first PR: comment ${outcome.comment ?? 'none'}, status "${outcome.status?.description ?? ''}"`,
+    );
+  } catch (error) {
+    const hint =
+      error instanceof GithubApiError && (error.status === 403 || error.status === 404)
+        ? ' Give the measure workflow pull-requests: write and statuses: write to get a comment on the setup PR.'
+        : '';
+    log(
+      `::warning title=pairrun::Couldn't post the first PR's comment: ${oneLine(String(error))}.${hint} The result is on the run's summary page.`,
+    );
+  }
+  return 0;
+}
+
 function nonEmpty(text: string | undefined): string | undefined {
   return text === '' ? undefined : text;
 }
@@ -186,7 +233,8 @@ function oneLine(text: string): string {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  reportMain(process.env, (line) => {
+  const run = process.argv[2] === 'first-pr' ? firstPrMain : reportMain;
+  run(process.env, (line) => {
     process.stdout.write(`${line}\n`);
   }).then(
     (code) => {

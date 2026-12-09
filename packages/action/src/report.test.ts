@@ -10,6 +10,7 @@ import {
   ACTIONS_BOT,
   fitComment,
   MAX_COMMENT_CHARS,
+  reportFirstPr,
   runReport,
   statusFor,
   TooLargeError,
@@ -622,5 +623,38 @@ describe('restApi', () => {
       { url: 'https://blob.example/a.zip', auth: null },
     ]);
     await expect(api.artifactZip(9, 1000)).rejects.toThrow(TooLargeError);
+  });
+});
+
+describe('the first PR (G15)', () => {
+  it('posts the comment and a warn-only status from the measure job itself', async () => {
+    const gh = new FakeGithub();
+    const report = Buffer.from(
+      JSON.stringify(
+        resultReport(analysis({ mode: 'quick', results: [], findings: [], outcome: 'pass' })),
+      ),
+    );
+    const outcome = await reportFirstPr(gh, {
+      repo: REPO,
+      pr: 2,
+      sha: SHA,
+      runUrl: `https://github.com/${REPO}/actions/runs/5`,
+      report,
+    });
+    expect(outcome).toMatchObject({ comment: 'created', status: { state: 'success' } });
+    expect(gh.comments[0]?.body).toContain('**This PR sets pairrun up.**');
+    expect(gh.statuses()[0]).toMatchObject({ context: 'pairrun', state: 'success' });
+    // A tampered file is refused there too.
+    const bad = new FakeGithub();
+    await reportFirstPr(bad, {
+      repo: REPO,
+      pr: 2,
+      sha: SHA,
+      runUrl: 'https://github.com/x',
+      report: Buffer.from('{"schema":1,"kind":"result"}'),
+    });
+    expect(bad.statuses()[0]?.description).toBe(
+      "pairrun error: the result doesn't match pairrun's format",
+    );
   });
 });

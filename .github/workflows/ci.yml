@@ -164,6 +164,7 @@ jobs:
           CODE: ${{ steps.pairrun.outputs.exit-code }}
           NOTES: ${{ steps.pairrun.outputs.annotations }}
           DIR: ${{ steps.pairrun.outputs.result-dir }}
+          REPORT: ${{ steps.pairrun.outputs.report-file }}
         run: |
           echo "outcome=$OUTCOME exit-code=$CODE annotations=$NOTES"
           [ "$OUTCOME" = regression ] && [ "$CODE" = 1 ] && [ "$NOTES" -ge 1 ]
@@ -172,6 +173,14 @@ jobs:
             any(.findings[]; .type == "query-n-plus-one"
               and .cause.file == "examples/shop/src/lib/catalog.ts")
           ' "$DIR/result.json"
+          # M11: the report.json the report workflow reads passes its own checks.
+          node --input-type=module --eval '
+            import { readFileSync } from "node:fs";
+            import { parseReport } from "./packages/action/dist/report-schema.js";
+            const parsed = parseReport(readFileSync(process.env.REPORT));
+            if (!parsed.ok) { console.error(parsed.detail); process.exit(1); }
+            console.log("report.json:", parsed.report.kind, parsed.report.analysis?.outcome);
+          '
 
   # pairrun itself (M4): it checks out two commits, builds and starts both,
   # and compares them. The same commit on both sides must not be called a

@@ -39,7 +39,7 @@ inputs:
     description: "The commit to check. Default: the pull request's head commit (not GitHub's merge commit)."
     default: ''
   mode:
-    description: "quick (counts only, a few minutes) or full. Default: pairrun.yml's run.mode."
+    description: "quick (counts only, a few minutes) or full. Default: pairrun.yml's run.mode; quick on the PR that adds pairrun."
     default: ''
   pairs:
     description: 'Base/PR pairs (in quick mode: runs per side). Default: pairrun chooses.'
@@ -56,6 +56,12 @@ inputs:
   cache:
     description: "Keep downloads, Playwright's browser, base's build and Docker's build cache between runs (true or false)."
     default: 'true'
+  secrets:
+    description: "The repository's secrets as JSON, from toJSON(secrets). pairrun gives the app only the ones pairrun.yml's app.secrets names (I5). Fork PRs get none."
+    default: ''
+  github-token:
+    description: 'Used only on the PR that adds pairrun, to post its comment and status (G15); needs pull-requests: write and statuses: write there.'
+    default: ${{ github.token }}
 
 outputs:
   outcome:
@@ -84,6 +90,7 @@ runs:
         INPUT_BASE: ${{ inputs.base }}
         INPUT_PR: ${{ inputs.pr }}
         INPUT_MODE: ${{ inputs.mode }}
+        CONFIG: ${{ inputs.config }}
         PR_BASE_REF: ${{ github.base_ref }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: |
@@ -107,10 +114,20 @@ runs:
           base="origin/$base"
         fi
         merge_base=$(git merge-base "$base" "$pr")
+        # G15: base has no pairrun.yml yet, so this PR sets pairrun up: quick mode, unless asked otherwise.
+        first_pr=false
+        mode="$INPUT_MODE"
+        if ! git cat-file -e "$merge_base:$CONFIG" 2> /dev/null; then
+          first_pr=true
+          mode="${mode:-quick}"
+          echo "pairrun: base has no $CONFIG yet, so this PR sets pairrun up: ${mode} mode, with the PR's $CONFIG."
+        fi
         {
           echo "base=$base"
           echo "pr=$pr"
           echo "merge-base=$merge_base"
+          echo "mode=$mode"
+          echo "first-pr=$first_pr"
         } >> "$GITHUB_OUTPUT"
         mkdir -p ~/.cache/pairrun-action/builds
         # For the download cache's key. (github.action_ref would be actions/cache's own ref there.)
@@ -178,11 +195,13 @@ runs:
         CONFIG: ${{ inputs.config }}
         BASE: ${{ steps.refs.outputs.base }}
         PR: ${{ steps.refs.outputs.pr }}
-        MODE: ${{ inputs.mode }}
+        MODE: ${{ steps.refs.outputs.mode }}
         PAIRS: ${{ inputs.pairs }}
         MEMORY: ${{ inputs.memory }}
         CACHE: ${{ inputs.cache }}
         APP_MODE: ${{ steps.install.outputs.mode }}
+        # I5: pairrun takes this out of its own environment and passes on only app.secrets' names.
+        PAIRRUN_SECRETS_JSON: ${{ inputs.secrets }}
       run: |
         # GitHub runs bash with -e; pairrun's exit code is decided by the verdict step below.
         set +e -u
@@ -215,6 +234,22 @@ runs:
         path: ${{ steps.compare.outputs.report-file }}
         retention-days: 7
         if-no-files-found: warn
+
+    # G15: on the PR that adds pairrun, the report workflow isn't on the default branch
+    # yet, so this job posts the comment and status itself. Same-repo PRs only (a fork
+    # PR's token can't write).
+    - name: 'pairrun: first PR'
+      if: >-
+        ${{ !cancelled() && steps.refs.outputs.first-pr == 'true' && steps.compare.outputs.report-file != ''
+        && github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PAIRRUN_REPORT_FILE: ${{ steps.compare.outputs.report-file }}
+        PAIRRUN_PR: ${{ github.event.pull_request.number }}
+        PAIRRUN_SHA: ${{ steps.refs.outputs.pr }}
+      run: node "$GITHUB_ACTION_PATH/packages/action/dist/report-main.js" first-pr
 
     - name: 'pairrun: verdict'
       if: ${{ !cancelled() }}

@@ -51,6 +51,8 @@ export interface GithubContext {
   /** The measure run's runner minutes, and on a private repo their approximate cost (I3). */
   readonly minutes?: number;
   readonly costUsd?: number;
+  /** The PR that adds pairrun (G15): measured with its own pairrun.yml, in quick mode. */
+  readonly firstPr?: boolean;
 }
 
 export interface ComparedUrls {
@@ -102,6 +104,12 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   visible.sort((a, b) => a.order - b.order);
 
   const lines: string[] = [COMMENT_MARKER, `## ${headline(analysis)}`, ''];
+  if (context.github?.firstPr === true) {
+    lines.push(
+      "**This PR sets pairrun up.** pairrun's workflows aren't on the default branch yet, so this run used the PR's own `pairrun.yml`, in quick mode, and posted this comment itself. From the next PR on, pairrun measures as usual.",
+      '',
+    );
+  }
   if (analysis.mode === 'quick' && analysis.appFailure === undefined) {
     const counted = hasQueries(analysis)
       ? 'Requests, errors and database queries'

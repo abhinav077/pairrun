@@ -219,6 +219,59 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
   return done('reported', status, comment);
 }
 
+// --- the first PR (G15) -------------------------------------------------------
+
+export interface FirstPrSettings {
+  readonly repo: string;
+  readonly pr: number;
+  readonly sha: string;
+  /** The measure run's page. */
+  readonly runUrl: string;
+  /** report.json as the measure job wrote it. */
+  readonly report: Uint8Array;
+  readonly botLogin?: string;
+}
+
+/**
+ * On the PR that adds pairrun, the report workflow can't run yet (`workflow_run`
+ * workflows only run from the default branch), so the measure job posts the
+ * comment and status itself, with its own token (same-repo PRs only). Always
+ * warn-only, and report.json is checked the same way.
+ */
+export async function reportFirstPr(
+  api: GithubApi,
+  settings: FirstPrSettings,
+): Promise<ReportOutcome> {
+  const { repo, pr, sha, runUrl } = settings;
+  const comments = new Comments(api, repo, pr, settings.botLogin ?? ACTIONS_BOT);
+  const parsed = parseReport(settings.report);
+  let status: CommitStatus;
+  let comment: ReportOutcome['comment'];
+  const log: string[] = [];
+  if (!parsed.ok || parsed.report.kind === 'error') {
+    const reason = !parsed.ok
+      ? parsed.reason
+      : `the comparison failed: ${parsed.report.kind === 'error' ? parsed.report.message : ''}`;
+    if (!parsed.ok) log.push(`Refused report.json: ${parsed.detail}`);
+    comment = await comments.write(errorComment(reason, runUrl), sha);
+    status = { state: 'success', description: `pairrun error: ${reason}` };
+  } else {
+    const { analysis, context } = parsed.report;
+    const body = fitComment(
+      formatComment(analysis, { ...context, github: { blocking: false, runUrl, firstPr: true } }),
+    );
+    comment = await comments.write(body, sha);
+    status = statusFor(analysis, false);
+  }
+  await api.request('POST', `/repos/${repo}/statuses/${sha}`, {
+    state: status.state,
+    context: 'pairrun',
+    description: cut(status.description, MAX_STATUS_CHARS),
+    target_url: runUrl,
+  });
+  return { kind: 'reported', pr, status, comment, log };
+}
+
 // --- finding the PR (G14 step 1; M10 spike) ----------------------------------
 
 /**

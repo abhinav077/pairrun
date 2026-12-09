@@ -580,8 +580,42 @@ describe('formatting helpers', () => {
     expect(escape('a\r\r## b\nc')).toBe('a ## b c');
     // A flow named like Markdown stays plain text (M10).
     expect(escape('**cart** [x](https://e.vil) ~~old~~ snake_case \\')).toBe(
-      '\\*\\*cart\\*\\* \\[x\\](https://e.vil) \\~\\~old\\~\\~ snake\\_case \\\\',
+      '\\*\\*cart\\*\\* \\[x\\](https:\u200b//e.vil) \\~\\~old\\~\\~ snake\\_case \\\\',
     );
+  });
+
+  it('pings nobody, links nothing and drops invisible characters (M11)', () => {
+    const z = '\u200b';
+    expect(escape('ask @octocat or @org/team, see #12 and GH-3')).toBe(
+      `ask @${z}octocat or @${z}org/team, see #${z}12 and GH-${z}3`,
+    );
+    expect(escape('see www.e.vil or http://e.vil')).toBe(`see www${z}.e.vil or http:${z}//e.vil`);
+    expect(escape('mail a@b.c # 1 C#')).toBe(`mail a@${z}b.c # 1 C#`);
+    // Bidirectional overrides and control characters go; a line separator becomes a space.
+    expect(escape('admin\u202e\u0007x\u2028## y')).toBe('adminx ## y');
+    // In a code span the marker is shown as typed, never on a line of its own; the report
+    // only takes a comment that starts with it (and is its own).
+    const comment = formatComment(
+      analysisWith({
+        findings: [
+          {
+            type: 'new-error',
+            flow: 'f',
+            step: '',
+            verdict: 'warning',
+            subject: '`\n<!-- pairrun -->\u2029| x |',
+            base: '—',
+            pr: '1×',
+            errorKind: 'console',
+          },
+        ],
+      }),
+      context,
+    );
+    expect(comment.split('\n').filter((line) => line.startsWith('<!--'))).toEqual([
+      '<!-- pairrun -->',
+    ]);
+    expect(comment).toContain("`' <!-- pairrun --> \\| x \\|`");
   });
 });
 

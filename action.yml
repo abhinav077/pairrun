@@ -67,6 +67,9 @@ outputs:
   result-dir:
     description: The folder with result.json, comment.md and the raw files.
     value: ${{ steps.compare.outputs.result-dir }}
+  annotations:
+    description: How many notes pairrun put on changed lines.
+    value: ${{ steps.compare.outputs.annotations }}
 
 runs:
   using: composite

@@ -124,6 +124,55 @@ jobs:
         if: always()
         run: docker compose down --volumes
 
+  # The GitHub Action (M10), as a user's workflow runs it: quick mode, a planted
+  # N+1 against this commit. It must find it, put a note on the changed line and
+  # save comment.md (its summary page and artifact show on this run's page).
+  action:
+    name: the GitHub Action
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Plant the N+1 on a branch
+        id: plant
+        run: |
+          here=$(git rev-parse HEAD)
+          echo "base=$here" >> "$GITHUB_OUTPUT"
+          git switch --create n-plus-one
+          (cd examples/shop && node scripts/plant.ts n-plus-one)
+          if git diff --quiet; then echo "nothing was planted"; exit 1; fi
+          git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant the N+1'
+          git switch --detach "$here"
+      - uses: ./
+        id: pairrun
+        with:
+          config: examples/shop/pairrun.yml
+          base: ${{ steps.plant.outputs.base }}
+          pr: n-plus-one
+          mode: quick
+      - name: The Action found the N+1 and noted its line
+        env:
+          OUTCOME: ${{ steps.pairrun.outputs.outcome }}
+          CODE: ${{ steps.pairrun.outputs.exit-code }}
+          NOTES: ${{ steps.pairrun.outputs.annotations }}
+          DIR: ${{ steps.pairrun.outputs.result-dir }}
+        run: |
+          echo "outcome=$OUTCOME exit-code=$CODE annotations=$NOTES"
+          [ "$OUTCOME" = regression ] && [ "$CODE" = 1 ] && [ "$NOTES" -ge 1 ]
+          grep --quiet '<!-- pairrun -->' "$DIR/comment.md"
+          jq --exit-status '
+            any(.findings[]; .type == "query-n-plus-one"
+              and .cause.file == "examples/shop/src/lib/catalog.ts")
+          ' "$DIR/result.json"
+
   # pairrun itself (M4): it checks out two commits, builds and starts both,
   # and compares them. The same commit on both sides must not be called a
   # regression, and a commit with the slow image planted must be. Quick mode

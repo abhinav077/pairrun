@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { parseDiff } from './diff.js';
 
-// git -c core.quotePath=false diff --src-prefix=a/ --dst-prefix=b/ -U3 -M (DIFF_ARGS)
+// git -c core.quotePath=false diff --src-prefix=a/ --dst-prefix=b/ -U3 -M (the runner's prDiff)
 const SAMPLE = [
   'diff --git a/added.ts b/added.ts',
   'new file mode 100644',

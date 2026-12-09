@@ -40,19 +40,6 @@ export interface PrDiff {
   readonly files: readonly ChangedFile[];
 }
 
-/** The git command whose output parseDiff reads (after `git diff`, before the two commits). */
-export const DIFF_ARGS = [
-  '-c',
-  'core.quotePath=false',
-  'diff',
-  '--no-color',
-  '--no-ext-diff',
-  '--src-prefix=a/',
-  '--dst-prefix=b/',
-  '-U3',
-  '-M',
-] as const;
-
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 interface FileDraft {
@@ -64,7 +51,10 @@ interface FileDraft {
   hunks: { start: number; end: number; lines: ChangedLine[] }[];
 }
 
-/** Reads `git diff` output (see DIFF_ARGS). Binary files are left out. */
+/**
+ * Reads `git diff -U3 -M` output with `a/` and `b/` prefixes (the runner's prDiff() makes it).
+ * Binary files are left out.
+ */
 export function parseDiff(text: string): PrDiff {
   const files: FileDraft[] = [];
   let file: FileDraft | undefined;

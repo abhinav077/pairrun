@@ -90,6 +90,30 @@ export function resolveCommit(root: string, ref: string): Promise<string> {
 }
 
 /**
+ * What the PR changed (spec F6): `git diff` from base to the PR, with 3 lines of context,
+ * renames followed, and fixed `a/` `b/` prefixes and plain paths whatever the user's git
+ * settings say. The analysis package's parseDiff() reads it.
+ */
+export function prDiff(root: string, base: string, pr: string): Promise<string> {
+  return runGit(
+    [
+      '-c',
+      'core.quotePath=false',
+      'diff',
+      '--no-color',
+      '--no-ext-diff',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
+      '-U3',
+      '-M',
+      base,
+      pr,
+    ],
+    root,
+  );
+}
+
+/**
  * The merge base of two commits: the newest commit both histories share, which is where a PR's
  * branch split off its target. Throws when they share no history.
  */

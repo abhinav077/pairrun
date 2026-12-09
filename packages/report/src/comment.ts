@@ -4,13 +4,16 @@
  */
 
 import {
+  CAUSE_LABELS,
   QUERY_COUNT_MIN,
   QUERY_COUNT_SHARE,
   type AppFailure,
+  type Cause,
   type ComparisonAnalysis,
   type CountResult,
   type CrossProbeLink,
   type Finding,
+  type FlowDiagnostics,
   type FlowIssue,
   type MemoryResult,
   type MetricResult,
@@ -110,7 +113,11 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     }
     lines.push('');
   }
+  // Where each regression and warning came from (F2, F6), most serious first.
+  const causes = causeLines(analysis);
+  if (causes.length > 0) lines.push(...causes, '');
   const remarks = [
+    ...lcpLines(analysis),
     ...analysis.links.map(linkLine),
     ...(nothingMeasured(analysis)
       ? ['❔ No flow could be compared on both sides, so nothing was measured.']
@@ -131,6 +138,24 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
       '| | Flow · step | Metric | Change | Could catch |',
       '|---|---|---|---|---|',
       ...passed.map((row) => `| ${[row.icon, ...row.cells].join(' | ')} |`),
+      ...notCoveredLines(analysis, true),
+      '</details>',
+      '',
+    );
+  } else if ((analysis.notCovered ?? []).length > 0) {
+    lines.push(
+      '<details><summary>Changed files no flow loaded</summary>',
+      ...notCoveredLines(analysis, false),
+      '</details>',
+      '',
+    );
+  }
+  const shots = screenshotLines(analysis);
+  if (shots.length > 0) {
+    lines.push(
+      '<details><summary>Screenshots of the slower flows</summary>',
+      '',
+      ...shots,
       '</details>',
       '',
     );
@@ -143,6 +168,114 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     '</details>',
   );
   return `${lines.join('\n')}\n`;
+}
+
+/** At most this many cause lines; the rest are in the raw results. */
+const MAX_CAUSES = 10;
+
+/**
+ * One line per regression or warning with a cause (F6), regressions first:
+ * "📍 **browse · home** · Duplicate request `GET /api/cart` → `src/components/CartLink.tsx:12` *(likely)*, seen at line 41".
+ */
+function causeLines(analysis: ComparisonAnalysis): string[] {
+  const entries: { order: number; where: string; what: string; cause: Cause }[] = [];
+  for (const result of analysis.results) {
+    if (result.kind !== 'timing' || result.cause === undefined) continue;
+    entries.push({
+      order: result.verdict === 'regression' ? 0 : 1,
+      where: result.flow,
+      what: `${result.metric} ${formatChange(result)}`,
+      cause: result.cause,
+    });
+  }
+  for (const finding of analysis.findings) {
+    if (finding.cause === undefined) continue;
+    const [, label] = FINDING_WORDS[finding.type];
+    const what = finding.errorKind === undefined ? label : ERROR_WORDS[finding.errorKind];
+    const subject =
+      finding.type === 'transfer-size' || finding.type === 'more-queries'
+        ? ''
+        : ` \`${escapeCode(shorten(finding.subject))}\``;
+    entries.push({
+      order: finding.verdict === 'regression' ? 0 : 1,
+      where: finding.step === '' ? finding.flow : `${finding.flow} · ${finding.step}`,
+      what: `${what}${subject}`,
+      cause: finding.cause,
+    });
+  }
+  const memory = analysis.memory;
+  if (memory?.cause !== undefined) {
+    entries.push({ order: 1, where: memory.flow, what: 'Memory growth', cause: memory.cause });
+  }
+  entries.sort((a, b) => a.order - b.order);
+  const lines = entries.slice(0, MAX_CAUSES).map(({ where, what, cause }) => {
+    const seen =
+      cause.seen === undefined
+        ? ''
+        : `, ${cause.how === 'stack' ? 'seen at' : 'near'} line ${String(cause.seen.line)}`;
+    return `📍 **${escape(where)}** · ${what} → \`${escapeCode(cause.file)}:${String(cause.line)}\` *(${CAUSE_LABELS[cause.label]})*${seen}`;
+  });
+  if (entries.length > MAX_CAUSES) {
+    lines.push(`…and ${String(entries.length - MAX_CAUSES)} more causes in the raw results.`);
+  }
+  return lines;
+}
+
+/** For each flow whose LCP got slower: the element and picture on each side (F9). */
+function lcpLines(analysis: ComparisonAnalysis): string[] {
+  const slower = new Set(
+    analysis.results
+      .filter(
+        (r) =>
+          r.kind === 'timing' &&
+          r.metric === 'LCP' &&
+          (r.verdict === 'regression' || r.verdict === 'warning'),
+      )
+      .map((r) => r.flow),
+  );
+  return (analysis.diagnostics ?? []).flatMap((flow: FlowDiagnostics) => {
+    if (!slower.has(flow.flow)) return [];
+    const { base, pr } = flow.lcp;
+    if (pr === undefined) return [];
+    const picture = (url: string | undefined): string =>
+      url === undefined ? '' : ` · \`${escapeCode(shorten(URL.parse(url)?.pathname ?? url))}\``;
+    const was =
+      base === undefined
+        ? ''
+        : base.selector === pr.selector && base.url === pr.url
+          ? ' (the same on base)'
+          : ` (base: \`${escapeCode(base.selector)}\`${picture(base.url)})`;
+    return [
+      `🖼️ **${escape(flow.flow)}:** LCP element \`${escapeCode(pr.selector || '(none)')}\`${picture(pr.url)}${was}`,
+    ];
+  });
+}
+
+/** The "no flow loaded these files" note (spec 7): a note, not a verdict. */
+function notCoveredLines(analysis: ComparisonAnalysis, inPassed: boolean): string[] {
+  const files = analysis.notCovered ?? [];
+  if (files.length === 0) return [];
+  const shown = files.slice(0, 10).map((file) => `\`${escapeCode(file)}\``);
+  const more = files.length > 10 ? `, and ${String(files.length - 10)} more` : '';
+  return ['', `${inPassed ? 'Changed files ' : ''}no flow loaded: ${shown.join(', ')}${more}`];
+}
+
+/** Base and PR screenshots of each step of the flows that got slower (F9), as saved files. */
+function screenshotLines(analysis: ComparisonAnalysis): string[] {
+  const slower = new Set(
+    analysis.results
+      .filter((r) => r.kind === 'timing' && (r.verdict === 'regression' || r.verdict === 'warning'))
+      .map((r) => r.flow),
+  );
+  return (analysis.diagnostics ?? []).flatMap((flow) => {
+    if (!slower.has(flow.flow)) return [];
+    return flow.screenshots.map((shot) => {
+      const where = shot.step === '' ? flow.flow : `${flow.flow} · ${shot.step}`;
+      const file = (path: string | undefined): string =>
+        path === undefined ? '—' : `\`${escapeCode(path)}\``;
+      return `- ${escape(where)}: base ${file(shot.base)}, PR ${file(shot.pr)}`;
+    });
+  });
 }
 
 /** Some flow's database queries were counted on both sides (D3). */

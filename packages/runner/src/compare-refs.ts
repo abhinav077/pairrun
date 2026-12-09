@@ -40,6 +40,7 @@ import {
   addWorktree,
   findRepo,
   mergeBase,
+  prDiff,
   readFileAtCommit,
   removeWorktree,
   resolveCommit,
@@ -49,6 +50,7 @@ import { loadFlowSources, loadFlows, type FlowSource } from './load-flows.js';
 import { machineInfo, type MachineInfo } from './machine.js';
 import { MEMORY_RUNS, type MemoryRunRecord } from './memory-loop.js';
 import { scrubLine } from './processes.js';
+import { shippedSources } from './shipped-sources.js';
 import {
   DEFAULT_STUDY,
   cpuSplit,
@@ -156,6 +158,15 @@ export type CompareRefsResult =
       readonly kind: 'compared';
       readonly browser: string;
       readonly comparison: ComparisonResult;
+      /**
+       * What the PR changed: `git diff` from base to the PR (spec F6), for the cause finder.
+       * Missing if git couldn't give it.
+       */
+      readonly diff?: string;
+      /** The app's folder (pairrun.yml's) from the repository's top folder; `''` at the top. */
+      readonly appDir: string;
+      /** The front-end files the PR's build ships (shippedSources); missing for Compose builds. */
+      readonly frontEndFiles?: readonly string[];
       /**
        * Whether database queries were counted (D3): on only when they were on both sides,
        * else with the reason of the first side that was off. Missing when the app has no
@@ -425,12 +436,18 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const probes = { base: sides.base.databaseProbe, pr: sides.pr.databaseProbe };
     for (const note of probeNotes(probes, probesAtStart)) log(note);
     const databaseProbe = comparisonProbe(probes.base, probes.pr);
+    // For the cause finder (F6), read before the worktrees go.
+    const diff = await prDiff(repo.root, baseSha, prSha).catch(() => undefined);
+    const shipped = shippedSources(join(workDir, 'pr', appPath));
     return {
       ...setup,
       buildMs,
       kind: 'compared',
       browser: description,
       comparison,
+      ...(diff === undefined ? {} : { diff }),
+      appDir: appPath === '.' ? '' : appPath,
+      ...(shipped.length === 0 ? {} : { frontEndFiles: shipped }),
       ...(databaseProbe === undefined ? {} : { databaseProbe }),
     };
   } catch (error) {

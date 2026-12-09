@@ -42,14 +42,7 @@ export {
   type FlowDiagnostics,
   type FlowEvidence,
 } from './causes.js';
-export {
-  DIFF_ARGS,
-  parseDiff,
-  type ChangedFile,
-  type ChangedLine,
-  type Hunk,
-  type PrDiff,
-} from './diff.js';
+export { parseDiff, type ChangedFile, type ChangedLine, type Hunk, type PrDiff } from './diff.js';
 export { describeDrift, findDrift, type Drift } from './drift.js';
 export {
   ERROR_SHARE,

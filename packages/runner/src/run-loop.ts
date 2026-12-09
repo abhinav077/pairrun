@@ -25,8 +25,11 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
+  EvidenceRecorder,
   harDocument,
   RunCollector,
+  SourceMaps,
+  type RunEvidence,
   type RunMetrics,
   type RunQueries,
   type SettleOptions,
@@ -115,6 +118,11 @@ export interface RunRecord {
   readonly trace?: string;
   /** The run's saved network file, scrubbed (I6): diagnostic runs, and every quick-mode run. */
   readonly har?: string;
+  /**
+   * What the run recorded to find causes (F2, F9): diagnostic runs, and the PR's runs in
+   * quick mode, which has no diagnostic runs.
+   */
+  readonly evidence?: RunEvidence;
 }
 
 /**
@@ -178,6 +186,11 @@ export interface ComparisonOptions {
   readonly block?: BlockMode;
   /** Where screenshots and traces are saved. Nothing is saved when it's missing. */
   readonly outDir?: string;
+  /**
+   * Record evidence for finding causes (F2, F9) in diagnostic runs, and in quick mode in the
+   * PR's runs. Default true.
+   */
+  readonly evidence?: boolean;
   /** Called after every run, warm-ups and diagnostic runs included. */
   readonly onRun?: (run: RunRecord) => void;
   /**
@@ -273,6 +286,11 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
   const runs: RunRecord[] = [];
   const speedChecks: SpeedCheckRecord[] = [];
   const speedCheck = createSpeedCheck();
+  // Each side's scripts and source maps, fetched once for all its runs (F2).
+  const maps: Record<Side, SourceMaps> = {
+    base: new SourceMaps(appFetcher(options.sides.base.url)),
+    pr: new SourceMaps(appFetcher(options.sides.pr.url)),
+  };
   const states = new Map<Flow, FlowState>(
     options.flows.map((flow) => [
       flow,
@@ -297,6 +315,9 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
     throwIfStopped(options.signal);
     const state = stateOf(flow);
     const saveScreenshot = state.screenshots[side] < MAX_SCREENSHOTS;
+    const evidence =
+      options.evidence !== false &&
+      (kind === 'diagnostic' || (kind === 'timing' && options.mode === 'quick' && side === 'pr'));
     const record = await runOnce({
       browser: options.browser,
       flow,
@@ -315,6 +336,9 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
       ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
       saveScreenshot,
       saveHar: kind === 'diagnostic' || (kind === 'timing' && options.mode === 'quick'),
+      ...(evidence ? { maps: maps[side] } : {}),
+      // One set of step screenshots per side and flow is enough to compare (F9).
+      stepScreenshots: evidence && kind === 'diagnostic' && pair === 0,
       settle: options.settle ?? {},
       timeoutMs: options.runTimeoutMs ?? RUN_TIMEOUT_MS,
       strays,
@@ -479,6 +503,10 @@ interface RunOnceArgs {
   readonly saveScreenshot: boolean;
   /** Save the run's network file (HAR), scrubbed. Needs `outDir`. */
   readonly saveHar: boolean;
+  /** Record evidence for causes (F2) with these source maps. */
+  readonly maps?: SourceMaps;
+  /** Save a screenshot at the end of each step (F9). Needs `outDir` and `maps`. */
+  readonly stepScreenshots: boolean;
   readonly settle: SettleOptions;
   readonly timeoutMs: number;
   readonly strays: StrayErrors;
@@ -655,10 +683,21 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     const collector = new RunCollector(origin, { har: savingHar });
     await collector.attach(context);
     const { network } = collector;
+    // Like the database probe, evidence never fails a run: without it, there's simply none.
+    let evidence = args.maps === undefined ? undefined : new EvidenceRecorder(origin, args.maps);
+    const starting = evidence;
+    if (starting !== undefined && !(await succeeds(() => starting.attachContext(context)))) {
+      evidence = undefined;
+    }
     if (tracing) await context.tracing.start({ screenshots: true, snapshots: true });
 
     const steps: StepTiming[] = [];
     const page = await context.newPage();
+    const watching = evidence;
+    if (watching !== undefined && !(await succeeds(() => watchPages(context, page, watching)))) {
+      evidence = undefined;
+    }
+    let stepIndex = 0;
     // The work metrics (D1.6, D1.7), read around the flow and its last paint only.
     const rendererBefore = rendererSnapshot();
     const serverBefore = target.serverCpu?.();
@@ -686,11 +725,26 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
           {
             start: (title) => {
               network.startStep(title);
+              evidence?.startStep(title);
               markStep(title);
             },
-            settle: settleNetwork,
+            settle: async () => {
+              await settleNetwork();
+              if (evidence === undefined) return;
+              const index = stepIndex++;
+              await evidence.takeCoverage();
+              if (args.stepScreenshots && outDir !== undefined) {
+                const shot = await saveScreenshot(
+                  page,
+                  join(outDir, 'diagnostics'),
+                  fileName(args, `step-${String(index + 1)}.png`),
+                );
+                if (shot !== undefined) evidence.recordScreenshot(network.currentStep, shot);
+              }
+            },
             end: () => {
               network.endStep();
+              evidence?.endStep();
               // What the database logs from here on is outside any step again.
               markStep('');
             },
@@ -699,6 +753,7 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
         // Not again if the last step has just settled and nothing has happened since.
         if (settledAt < 0 || network.lastActivity > settledAt) await settleNetwork();
         await settle(context);
+        await evidence?.takeCoverage();
       };
       await Promise.race([body(), limit.promise, interrupted]);
       work = {
@@ -726,6 +781,12 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       else await finished;
     } catch {
       // No query data for this run. The probe never fails a run.
+    }
+
+    // Mapped while the app still runs: its scripts and maps are fetched from it. Never fails a run.
+    let runEvidence: RunEvidence | undefined;
+    if (evidence !== undefined && failure === undefined && signal?.aborted !== true) {
+      runEvidence = await evidence.result().catch(() => undefined);
     }
 
     let trace: string | undefined;
@@ -769,6 +830,7 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       blockedHosts: blocker.blockedHosts(),
       ...(trace === undefined ? {} : { trace }),
       ...(har === undefined ? {} : { har }),
+      ...(runEvidence === undefined ? {} : { evidence: runEvidence }),
     };
   } finally {
     // Stop listening before the context closes: closing it rejects any call the flow
@@ -790,6 +852,49 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   }
   if (failure !== undefined) return { ...record, failure };
   return metrics === undefined ? record : { ...record, metrics };
+}
+
+/**
+ * Gives every page of the run a DevTools session for the evidence recorder: the first page
+ * now, before it loads anything, and any page the flow opens later (a popup) as it opens.
+ */
+async function watchPages(
+  context: BrowserContext,
+  first: Page,
+  evidence: EvidenceRecorder,
+): Promise<void> {
+  await evidence.attach(await context.newCDPSession(first));
+  context.on('page', (page) => {
+    if (page === first) return;
+    context
+      .newCDPSession(page)
+      .then((session) => evidence.attach(session))
+      .catch(() => undefined);
+  });
+}
+
+/** Whether `action` finished without throwing. */
+async function succeeds(action: () => Promise<unknown>): Promise<boolean> {
+  try {
+    await action();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Fetches the app's own scripts and source maps (F2); other sites, and failures, give nothing. */
+export function appFetcher(appUrl: string): (url: string) => Promise<string | undefined> {
+  const origin = new URL(appUrl).origin;
+  return async (url) => {
+    if (URL.parse(url)?.origin !== origin) return undefined;
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+      return response.ok ? await response.text() : undefined;
+    } catch {
+      return undefined;
+    }
+  };
 }
 
 /** Runs `action`; if it throws, gives undefined instead. For the database probe, which must never fail a run. */

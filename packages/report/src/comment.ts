@@ -770,12 +770,16 @@ function escapeCode(text: string): string {
 }
 
 /**
- * Keep table cells and HTML intact: escape Markdown table pipes and HTML. For
- * text outside backticks; inside them, use escapeCode.
+ * Keep table cells and HTML intact: escape Markdown table pipes and HTML, and
+ * the characters that would turn a name into emphasis, a link or a strike
+ * (`*`, `_`, `[`, `]`, `~`). For text outside backticks; inside them, use escapeCode.
  */
 export function escape(text: string): string {
   return (
     text
+      // First, so the backslashes added below stay as they are.
+      .replaceAll('\\', '\\\\')
+      .replace(/[*_[\]~]/g, '\\$&')
       .replaceAll('&', '&amp;')
       .replaceAll('<', '&lt;')
       .replaceAll('>', '&gt;')

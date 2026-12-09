@@ -9,10 +9,11 @@ export {
   parseCompareArgs,
   RESULT_SCHEMA,
   runCompare,
-  summaryLine,
   type CompareArgs,
   type CompareIo,
   type RefArgs,
   type UrlArgs,
 } from './compare-command.js';
 export { main, USAGE } from './main.js';
+// Lives in @pairrun/report since M10.
+export { summaryLine } from '@pairrun/report';

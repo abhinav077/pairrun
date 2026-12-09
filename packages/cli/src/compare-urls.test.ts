@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -146,5 +146,65 @@ describe('the result folder', () => {
     expect([...names][0]).toMatch(
       /^\.pairrun\/compare-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}-[0-9a-f]{8}$/,
     );
+  });
+});
+
+describe('pairrun compare --github (G12)', () => {
+  const urls = ['compare', '--base-url', 'http://a', '--pr-url', 'http://b', '--flow', 'f.ts'];
+  const github = (): { env: NodeJS.ProcessEnv; summary: string; output: string } => {
+    const dir = mkdtempSync(join(tmpdir(), 'pairrun-gh-'));
+    const summary = join(dir, 'summary.md');
+    const output = join(dir, 'output');
+    writeFileSync(summary, '');
+    writeFileSync(output, '');
+    const env = {
+      GITHUB_STEP_SUMMARY: summary,
+      GITHUB_OUTPUT: output,
+      GITHUB_SERVER_URL: 'https://github.com',
+      GITHUB_REPOSITORY: 'octo/shop',
+      GITHUB_RUN_ID: '42',
+    };
+    return { env, summary, output };
+  };
+
+  it('writes the comment to the summary page, saves comment.md and sets the outputs', async () => {
+    const out = mkdtempSync(join(tmpdir(), 'pairrun-cli-'));
+    const gh = github();
+    const c = capture();
+    const code = await main([...urls, '--out', out, '--github'], { ...c.io, env: gh.env });
+    const summary = readFileSync(gh.summary, 'utf8');
+    expect(summary).toContain('<!-- pairrun -->');
+    expect(summary).toContain('https://github.com/octo/shop/actions/runs/42#artifacts');
+    const [dir] = readdirSync(out);
+    expect(readFileSync(join(out, dir ?? '', 'comment.md'), 'utf8')).toBe(c.out[0]);
+    const output = readFileSync(gh.output, 'utf8');
+    expect(output).toMatch(/^exit-code<<(pairrun_[0-9a-f]+)\n2\n\1$/m);
+    expect(output).toMatch(/^outcome<<(pairrun_[0-9a-f]+)\ninconclusive\n\1$/m);
+    expect(output).toContain(join(out, dir ?? ''));
+    expect(code).toBe(2);
+  });
+
+  it('says pairrun failed on the summary page when there is no result', async () => {
+    failWith = 'could not reach <b>|x|</b>';
+    const gh = github();
+    const c = capture();
+    const out = mkdtempSync(join(tmpdir(), 'pairrun-cli-'));
+    const code = await main([...urls, '--out', out, '--github'], { ...c.io, env: gh.env });
+    expect(code).toBe(3);
+    const summary = readFileSync(gh.summary, 'utf8');
+    expect(summary).toContain('## pairrun · pairrun error');
+    expect(summary).toContain('could not reach &lt;b&gt;\\|x\\|&lt;/b&gt;');
+    expect(readFileSync(gh.output, 'utf8')).toMatch(/^exit-code<<(pairrun_[0-9a-f]+)\n3\n\1$/m);
+  });
+
+  it('without --github, touches neither file', async () => {
+    const gh = github();
+    const c = capture();
+    await main([...urls, '--out', mkdtempSync(join(tmpdir(), 'pairrun-cli-'))], {
+      ...c.io,
+      env: gh.env,
+    });
+    expect(readFileSync(gh.summary, 'utf8')).toBe('');
+    expect(readFileSync(gh.output, 'utf8')).toBe('');
   });
 });

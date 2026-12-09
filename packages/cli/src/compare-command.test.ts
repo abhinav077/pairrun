@@ -19,6 +19,7 @@ describe('parseCompareArgs', () => {
       json: false,
       outDir: '.pairrun',
       memory: true,
+      github: false,
     });
     expect(
       parseCompareArgs([...required, '--flow', 'f.ts', '--pairs', '30', '--json', '--out', 'x']),
@@ -27,6 +28,7 @@ describe('parseCompareArgs', () => {
       memory: false,
     });
     expect(parseCompareArgs(['--base', 'main', '--no-memory'])).toMatchObject({ memory: false });
+    expect(parseCompareArgs(['--base', 'main', '--github'])).toMatchObject({ github: true });
   });
 
   it('reads --quick and --full, and checks --pairs against the mode (J6)', () => {
@@ -104,6 +106,7 @@ describe('parseCompareArgs', () => {
       json: false,
       outDir: '.pairrun',
       memory: true,
+      github: false,
     });
     expect(
       parseCompareArgs([

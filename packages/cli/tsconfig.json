@@ -6,6 +6,7 @@
   },
   "include": ["src"],
   "references": [
+    { "path": "../action" },
     { "path": "../analysis" },
     { "path": "../config" },
     { "path": "../probes" },

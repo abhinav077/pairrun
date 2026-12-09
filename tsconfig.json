@@ -7,7 +7,7 @@
     { "path": "packages/runner" },
     { "path": "packages/analysis" },
     { "path": "packages/report" },
-    { "path": "packages/cli" },
-    { "path": "packages/action" }
+    { "path": "packages/action" },
+    { "path": "packages/cli" }
   ]
 }

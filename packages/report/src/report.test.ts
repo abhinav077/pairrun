@@ -578,6 +578,10 @@ describe('formatting helpers', () => {
   it('escapes text that could break the table or forge HTML', () => {
     expect(escape('a|b <!-- pairrun --> `x`')).toBe("a\\|b &lt;!-- pairrun --&gt; 'x'");
     expect(escape('a\r\r## b\nc')).toBe('a ## b c');
+    // A flow named like Markdown stays plain text (M10).
+    expect(escape('**cart** [x](https://e.vil) ~~old~~ snake_case \\')).toBe(
+      '\\*\\*cart\\*\\* \\[x\\](https://e.vil) \\~\\~old\\~\\~ snake\\_case \\\\',
+    );
   });
 });
 

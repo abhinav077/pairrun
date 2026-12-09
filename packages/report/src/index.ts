@@ -12,3 +12,4 @@ export {
   type ComparedCommits,
   type ComparedUrls,
 } from './comment.js';
+export { problemIcon, problems, summaryLine, type Problem } from './problems.js';

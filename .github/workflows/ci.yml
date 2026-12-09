@@ -202,6 +202,7 @@ jobs:
           flow: examples/test-page/flow.ts
           pairs: '10'
           memory: 'false'
+          artifact-suffix: '-urls'
       - name: Two-URL mode found the slow image
         env:
           OUTCOME: ${{ steps.urls.outputs.outcome }}

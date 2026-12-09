@@ -71,6 +71,9 @@ inputs:
   secrets:
     description: "The repository's secrets as JSON, from toJSON(secrets). pairrun gives the app only the ones pairrun.yml's app.secrets names (I5). Fork PRs get none."
     default: ''
+  artifact-suffix:
+    description: 'Added to the names of the two artifacts this step uploads, for a job that runs pairrun more than once. The report workflow reads only the unsuffixed pairrun-report.'
+    default: ''
   github-token:
     description: 'Used only on the PR that adds pairrun, to post its comment and status (G15); needs pull-requests: write and statuses: write there.'
     default: ${{ github.token }}
@@ -257,7 +260,7 @@ runs:
     - if: ${{ !cancelled() && steps.compare.outputs.result-dir != '' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: pairrun-results
+        name: pairrun-results${{ inputs.artifact-suffix }}
         path: ${{ steps.compare.outputs.result-dir }}
         retention-days: ${{ inputs.retention-days || (github.event.repository.private && '7' || '30') }}
         if-no-files-found: warn
@@ -267,7 +270,7 @@ runs:
     - if: ${{ !cancelled() && steps.compare.outputs.report-file != '' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: pairrun-report
+        name: pairrun-report${{ inputs.artifact-suffix }}
         path: ${{ steps.compare.outputs.report-file }}
         retention-days: 7
         if-no-files-found: warn

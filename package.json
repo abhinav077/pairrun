@@ -16,13 +16,15 @@
     "test:watch": "vitest",
     "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test",
     "clean": "tsc --build --clean",
-    "pairrun": "node packages/cli/dist/bin.js"
+    "pairrun": "node packages/cli/dist/bin.js",
+    "build:npm": "node scripts/build-npm.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@playwright/test": "^1.65.2",
     "@types/node": "^24.19.4",
     "ajv": "^8.20.0",
+    "esbuild": "^0.28.2",
     "eslint": "^10.16.0",
     "prettier": "^3.10.2",
     "typescript": "~6.0.3",

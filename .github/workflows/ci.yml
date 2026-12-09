@@ -35,6 +35,9 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      # M12: the npm package bundles; packed, it holds only what it should.
+      - run: pnpm build:npm
+      - run: cd .npm-package && npm pack --dry-run
 
   # The example shop (examples/shop): it builds, its flows pass, and every
   # planted regression shows up.

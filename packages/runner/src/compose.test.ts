@@ -39,6 +39,7 @@ import {
   parseImageCommand,
   pauseContainers,
   unpauseContainers,
+  withBuildCache,
   type ComposeModel,
   type ComposeService,
 } from './compose.js';
@@ -437,6 +438,35 @@ describe('isolateModel', () => {
 
 // ---------------------------------------------------------------------------
 // ComposeError and ComposeProject without Docker
+
+describe('withBuildCache (C1)', () => {
+  const model: ComposeModel = {
+    services: {
+      Web: { build: { context: '/app', dockerfile: 'Dockerfile', cache_from: ['myapp:cache'] } },
+      db: SHOP_DB,
+    },
+  };
+
+  it("reads both sides' Docker caches and writes its own, for services that build", () => {
+    const cached = withBuildCache(model, { side: 'pr' });
+    expect(cached.services['Web']?.build).toEqual({
+      context: '/app',
+      dockerfile: 'Dockerfile',
+      cache_from: [
+        'myapp:cache',
+        'type=gha,scope=pairrun-web-pr',
+        'type=gha,scope=pairrun-web-base',
+      ],
+      cache_to: ['type=gha,mode=max,scope=pairrun-web-pr'],
+    });
+    expect(withBuildCache(model, { side: 'base' }).services['Web']?.build).toMatchObject({
+      cache_to: ['type=gha,mode=max,scope=pairrun-web-base'],
+    });
+    // A service that runs an image someone else built is left alone, and the input isn't changed.
+    expect(cached.services['db']).toBe(SHOP_DB);
+    expect(model.services['Web']?.build).not.toHaveProperty('cache_to');
+  });
+});
 
 describe('parseImageCommand', () => {
   it('reads a JSON list of words, and null as no command', () => {

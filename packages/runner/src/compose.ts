@@ -308,6 +308,42 @@ export function studyModel(model: ComposeModel, rewrite: StudyRewrite): ComposeM
   return { ...model, services };
 }
 
+/**
+ * Docker's build cache in GitHub Actions' cache (spec C1): every service that builds an image
+ * reads the cache both sides saved and writes its own side's (`type=gha`, one scope per service
+ * and side, so base's build doesn't overwrite the PR's). Needs a buildx builder that can export
+ * a cache, and GitHub's cache variables in Docker's environment: the Action sets up both. A pure
+ * function; the model is returned as it is when no service builds.
+ */
+export function withBuildCache(
+  model: ComposeModel,
+  options: { readonly side: 'base' | 'pr' },
+): ComposeModel {
+  const services = Object.fromEntries(
+    Object.entries(model.services).map(([name, service]) => {
+      if (!isRecord(service.build)) return [name, service];
+      const scope = (side: string): string => `pairrun-${name}-${side}`.toLowerCase();
+      const from = (service.build['cache_from'] ?? []) as readonly unknown[];
+      return [
+        name,
+        {
+          ...service,
+          build: {
+            ...service.build,
+            cache_from: [
+              ...from,
+              `type=gha,scope=${scope(options.side)}`,
+              `type=gha,scope=${scope(options.side === 'pr' ? 'base' : 'pr')}`,
+            ],
+            cache_to: [`type=gha,mode=max,scope=${scope(options.side)}`],
+          },
+        },
+      ];
+    }),
+  );
+  return { ...model, services };
+}
+
 /** The database's data folder as a `tmpfs` instead of whatever held it. */
 function inMemoryData(service: ComposeService): ComposeService {
   const dataFolder = postgresDataFolder(service);

@@ -32,6 +32,7 @@ import {
   pauseContainers,
   studyModel,
   unpauseContainers,
+  withBuildCache,
   type ComposeModel,
 } from './compose.js';
 import {
@@ -99,6 +100,8 @@ export interface AppSideOptions {
   readonly signal?: AbortSignal;
   /** The noise study's settings for this side (study.ts). Default: none of them. */
   readonly study?: SideStudy;
+  /** `gha`: Docker builds read and write GitHub Actions' cache (C1; the Action sets it up). */
+  readonly dockerCache?: 'gha';
 }
 
 /** What the noise study changes about a side (study.ts). */
@@ -244,7 +247,9 @@ export class AppSide {
       ramDisk: study.ramDisk === true,
       quietHealthchecks: study.quietHealthchecks === true,
     });
-    this.#model = this.#withQueryProbe(studied);
+    const cached =
+      this.#options.dockerCache === 'gha' ? withBuildCache(studied, { side: this.side }) : studied;
+    this.#model = this.#withQueryProbe(cached);
     this.#warnings = isolated.warnings;
     this.#project = new ComposeProject(
       this.#options.project,

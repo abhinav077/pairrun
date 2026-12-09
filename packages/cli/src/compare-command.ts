@@ -99,6 +99,8 @@ export interface RefArgs extends CommonArgs {
   readonly keep: boolean;
   /** The noise study's switches (`--study`); DEFAULT_STUDY when not given. */
   readonly study: StudySettings;
+  /** `--build-cache <dir>`: save base's build there and reuse it while the merge base stays (C1). */
+  readonly buildCache?: string;
 }
 
 export type CompareArgs = UrlArgs | RefArgs;
@@ -114,6 +116,10 @@ Two commits (builds, starts and seeds both, as pairrun.yml says):
   --pr <ref>         the commit to check (default HEAD; commit your changes first)
   --config <file>    pairrun.yml's path (default pairrun.yml)
   --keep             keep the two checkouts in pairrun's cache folder afterwards
+  --build-cache <dir>
+                     save base's build in this folder, and reuse it next time
+                     while the merge base and pairrun.yml's app settings stay
+                     the same (plain commands only; the Action keeps the folder)
   --study <settings> for the noise study only: turn pairrun's noise techniques
                      off or change them, e.g. pause=off,block=dns,cpuset=on,
                      ramdisk=on,healthchecks=quiet (saved in result.json)
@@ -156,6 +162,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         pr: { type: 'string' },
         config: { type: 'string' },
         keep: { type: 'boolean' },
+        'build-cache': { type: 'string' },
         study: { type: 'string' },
         'base-url': { type: 'string' },
         'pr-url': { type: 'string' },
@@ -213,7 +220,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
   };
 
   const urlFlags = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] !== undefined);
-  const refFlags = (['base', 'pr', 'config', 'keep', 'study'] as const).filter(
+  const refFlags = (['base', 'pr', 'config', 'keep', 'study', 'build-cache'] as const).filter(
     (k) => v[k] !== undefined,
   );
   if (urlFlags.length > 0 && refFlags.length > 0) {
@@ -253,6 +260,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
     configFile: v.config ?? 'pairrun.yml',
     keep: v.keep === true,
     study: studySettings(v.study),
+    ...(v['build-cache'] === undefined ? {} : { buildCache: v['build-cache'] }),
   };
 }
 
@@ -384,6 +392,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     outDir: dir,
     keepWorktrees: args.keep,
     study: args.study,
+    ...(args.buildCache === undefined ? {} : { buildCache: args.buildCache }),
     log: (line) => {
       io.stderr(`${line}\n`);
     },
@@ -410,6 +419,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     startMode: result.config.app.mode,
     machine: result.machine,
     buildMs: result.buildMs,
+    ...(result.reusedBaseBuild === true ? { reusedBaseBuild: true } : {}),
     study: { label: studyLabel(result.study), ...result.study },
   };
 

@@ -11,6 +11,8 @@
  * while the machine was off speed are left out (C13), and values that trend
  * with run order get a note (C9).
  *
+ * Memory growth (D4.1; memory.ts) is compared from its own runs, and only warns.
+ *
  * In quick mode (spec J6) only the counts are compared: no timing verdicts.
  */
 
@@ -33,6 +35,7 @@ import { DEFAULT_FLOORS } from './defaults.js';
 import { describeDrift, findDrift } from './drift.js';
 import { flowIssues, type FlowIssue, type FlowOutcome } from './flow-issues.js';
 import { median } from './median.js';
+import { analyzeMemory, type MemoryResult, type MemorySamples } from './memory.js';
 import { networkFindings, unsettledSteps, type Finding } from './network-findings.js';
 import { queryFindings, totalQueries } from './query-findings.js';
 
@@ -166,6 +169,8 @@ export interface ComparisonAnalysis {
   readonly links: readonly CrossProbeLink[];
   /** Flows that didn't simply run on both sides (spec B): failed in the PR, new UI, broken, flaky. */
   readonly flowIssues: readonly FlowIssue[];
+  /** Memory growth (D4.1), warn-only: it never changes the outcome. */
+  readonly memory?: MemoryResult;
   readonly outcome: Outcome;
   /**
    * Metrics with too few usable pairs to analyse, e.g. "home page · LCP: 1 usable pair",
@@ -225,6 +230,8 @@ export interface AnalyzeComparisonOptions {
   readonly dropPairs?: readonly { readonly flow: string; readonly pair: number }[];
   /** `quick` (spec J6): compare the counts only; one pair is enough. Default `full`. */
   readonly mode?: 'full' | 'quick';
+  /** The memory runs (D4.1), when there were any. */
+  readonly memory?: MemorySamples;
 }
 
 /**
@@ -418,12 +425,15 @@ export function analyzeComparison(
     results.push(...counts.filter((c) => c.flow === flow));
     results.push(...queryCounts.filter((c) => c.flow === flow));
   }
+  const memory =
+    options.memory === undefined || quick ? undefined : analyzeMemory(options.memory, options.seed);
   const notes = [
     ...droppedNote(options.dropPairs ?? []),
     ...baseFailureNotes(options.flows ?? []),
     ...unsettled,
     ...databaseNotes,
     ...(quick ? [] : findDrift(measured).map(describeDrift)),
+    ...(memory?.notes ?? []),
   ];
   const order = { regression: 0, warning: 1, info: 2 } as const;
   const sorted = findings
@@ -446,6 +456,7 @@ export function analyzeComparison(
       return link === undefined ? [] : [link];
     }),
     flowIssues: issues,
+    ...(memory?.result === undefined ? {} : { memory: memory.result }),
     outcome: outcomeOf(timings, sorted, skipped, issues, quick, counts.length),
     skipped,
     notes,

@@ -12,10 +12,16 @@ import {
   runCompare,
   type CompareIo,
 } from './compare-command.js';
+import { INIT_USAGE, parseInitArgs, runInit, type InitIo } from './init-command.js';
+
+/** What the commands need from the outside world. `ask` is missing when nobody can answer. */
+export type MainIo = CompareIo & Pick<InitIo, 'ask' | 'cwd'>;
 
 export const USAGE = `Usage: pairrun <command> [options]
 
 Commands:
+  init               set pairrun up in this repository: pairrun.yml, the
+                     workflows and a starter flow
   compare            compare two commits (--base) or two running copies of an app
                      (--base-url, --pr-url)
   calibrate-report   how noisy each metric is, from A/A comparisons' result.json
@@ -28,7 +34,7 @@ Run "pairrun <command> --help" for a command's options.`;
  */
 export async function main(
   argv: readonly string[],
-  io: CompareIo,
+  io: MainIo,
   signal?: AbortSignal,
 ): Promise<number> {
   const [command, ...rest] = argv;
@@ -45,6 +51,14 @@ export async function main(
         return EXIT.pass;
       }
       return runCalibrateReport(args, io);
+    }
+    if (command === 'init') {
+      const args = parseInitArgs(rest);
+      if (args === 'help') {
+        io.stdout(`${INIT_USAGE}\n`);
+        return EXIT.pass;
+      }
+      return await runInit(args, io);
     }
     if (command !== 'compare') throw new ConfigError(`Unknown command "${command}"`);
     const args = parseCompareArgs(rest);
@@ -95,5 +109,6 @@ function isUsageError(error: unknown): error is Error {
 function usageFor(command: string | undefined): string {
   if (command === 'compare') return COMPARE_USAGE;
   if (command === 'calibrate-report') return CALIBRATE_USAGE;
+  if (command === 'init') return INIT_USAGE;
   return USAGE;
 }

@@ -1,0 +1,442 @@
+/**
+ * What `pairrun init` can work out about an app before asking anything (spec
+ * A1): its package manager and framework, how to build and start it, its
+ * Compose files and Postgres service, a seed script, existing Playwright tests
+ * and a Lighthouse CI config. Reads files only; runs nothing.
+ */
+
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, posix, relative } from 'node:path';
+
+import { parse } from 'yaml';
+
+export type PackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun';
+
+export interface ComposeInfo {
+  /** Relative to the app's folder. */
+  readonly file: string;
+  /** Services with a `build:`: the app itself. */
+  readonly appServices: readonly { readonly name: string; readonly port?: number }[];
+  /** Services running a Postgres image. */
+  readonly postgres: readonly string[];
+}
+
+export interface LhciInfo {
+  readonly file: string;
+  /** Paths on the app, like `/` or `/products`, from `ci.collect.url`. */
+  readonly paths: readonly string[];
+  readonly startServerCommand?: string;
+  /** Set when the file couldn't be read (a .js config, say): what to tell the user. */
+  readonly problem?: string;
+}
+
+export interface Detection {
+  readonly packageManager?: PackageManager;
+  /** A name to show, like "Next.js". */
+  readonly framework?: string;
+  readonly build?: string;
+  readonly start?: string;
+  /** Where `start` came from, for the summary. */
+  readonly startFrom?: string;
+  readonly seed?: string;
+  /** Every Compose file found, with what it runs. */
+  readonly compose: readonly ComposeInfo[];
+  readonly playwright?: { readonly config: string; readonly tests: readonly string[] };
+  readonly lhci?: LhciInfo;
+  /** Things worth saying that don't change the answers, like "found a Gemfile". */
+  readonly notes: readonly string[];
+}
+
+interface PackageJson {
+  readonly scripts?: Record<string, string>;
+  readonly dependencies?: Record<string, string>;
+  readonly devDependencies?: Record<string, string>;
+  readonly packageManager?: string;
+}
+
+/** Looks at the app in `dir` (the folder pairrun.yml goes in). */
+export function detectProject(dir: string): Detection {
+  const notes: string[] = [];
+  const pkg = readJson(join(dir, 'package.json'));
+  const packageManager = pkg === undefined ? undefined : findPackageManager(dir, pkg);
+  const framework = pkg === undefined ? undefined : findFramework(pkg);
+  const commands =
+    pkg === undefined || packageManager === undefined
+      ? {}
+      : nodeCommands(pkg, packageManager, framework, notes);
+  const other = pkg === undefined ? otherStacks(dir, notes) : {};
+  const compose = findCompose(dir);
+  const playwright = findPlaywright(dir);
+  const lhci = findLhci(dir);
+  return {
+    ...(packageManager === undefined ? {} : { packageManager }),
+    ...(framework === undefined ? {} : { framework: framework.name }),
+    ...commands,
+    ...other,
+    compose,
+    ...(playwright === undefined ? {} : { playwright }),
+    ...(lhci === undefined ? {} : { lhci }),
+    notes,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Node apps
+// ---------------------------------------------------------------------------
+
+function findPackageManager(dir: string, pkg: PackageJson): PackageManager {
+  const declared = /^(npm|pnpm|yarn|bun)@/.exec(pkg.packageManager ?? '')?.[1];
+  if (declared !== undefined) return declared as PackageManager;
+  // The lock file may sit in a workspace root above the app.
+  for (let at = dir; ; at = dirname(at)) {
+    if (existsSync(join(at, 'pnpm-lock.yaml'))) return 'pnpm';
+    if (existsSync(join(at, 'yarn.lock'))) return 'yarn';
+    if (existsSync(join(at, 'bun.lockb')) || existsSync(join(at, 'bun.lock'))) return 'bun';
+    if (existsSync(join(at, 'package-lock.json'))) return 'npm';
+    if (existsSync(join(at, '.git')) || dirname(at) === at) return 'npm';
+  }
+}
+
+interface Framework {
+  readonly name: string;
+  /** How to start the built app on $PORT, when the package has no start script. */
+  readonly start?: string;
+}
+
+/** The first match wins, so meta-frameworks come before the libraries they're built on. */
+const FRAMEWORKS: readonly (readonly [string, Framework])[] = [
+  ['next', { name: 'Next.js', start: 'npx next start' }],
+  ['nuxt', { name: 'Nuxt', start: 'node .output/server/index.mjs' }],
+  ['@remix-run/serve', { name: 'Remix' }],
+  ['@react-router/serve', { name: 'React Router' }],
+  ['@sveltejs/kit', { name: 'SvelteKit', start: 'node build' }],
+  ['astro', { name: 'Astro', start: 'npx astro preview --port $PORT' }],
+  ['@angular/core', { name: 'Angular' }],
+  ['react-scripts', { name: 'Create React App' }],
+  ['vite', { name: 'Vite', start: 'npx vite preview --port $PORT --strictPort' }],
+  ['express', { name: 'Express' }],
+  ['fastify', { name: 'Fastify' }],
+];
+
+function findFramework(pkg: PackageJson): Framework | undefined {
+  const deps = { ...pkg.devDependencies, ...pkg.dependencies };
+  return FRAMEWORKS.find(([name]) => name in deps)?.[1];
+}
+
+/** `npm run build`, `pnpm build` and so on, written so they work on a bare GitHub machine. */
+function nodeCommands(
+  pkg: PackageJson,
+  pm: PackageManager,
+  framework: Framework | undefined,
+  notes: string[],
+): Pick<Detection, 'build' | 'start' | 'startFrom' | 'seed'> {
+  const scripts = pkg.scripts ?? {};
+  const run = runner(pm, pkg);
+  const startCommand = pm === 'npm' ? 'npm start' : `${run} start`;
+  const install = installCommand(pm, pkg);
+  const build = scripts['build'] === undefined ? install : `${install} && ${run} build`;
+
+  let start: string | undefined;
+  let startFrom: string | undefined;
+  const startScript = scripts['start'];
+  if (startScript !== undefined && !isDevServer(startScript)) {
+    start = startCommand;
+    startFrom = `package.json's start script (${startScript})`;
+  } else if (framework?.start !== undefined) {
+    start = framework.start;
+    startFrom = `${framework.name}'s production server`;
+    if (startScript !== undefined) {
+      notes.push(
+        `package.json's start script (${startScript}) is a dev server, so pairrun.yml starts ${framework.name}'s production server instead`,
+      );
+    }
+  } else if (startScript !== undefined) {
+    start = startCommand;
+    startFrom = `package.json's start script (${startScript})`;
+    notes.push(
+      `package.json's start script (${startScript}) looks like a dev server: pairrun would measure a development build. Change app.start to the production server if there is one`,
+    );
+  }
+
+  const seedScript = ['seed', 'db:seed', 'seed:db'].find((name) => scripts[name] !== undefined);
+  return {
+    build,
+    ...(start === undefined ? {} : { start }),
+    ...(startFrom === undefined ? {} : { startFrom }),
+    ...(seedScript === undefined ? {} : { seed: `${run} ${seedScript}` }),
+  };
+}
+
+/**
+ * GitHub's machines have npm and yarn but not pnpm or bun, so those run
+ * through npx at the version package.json names (or a current one).
+ */
+function runner(pm: PackageManager, pkg: PackageJson): string {
+  if (pm === 'npm') return 'npm run';
+  if (pm === 'yarn') return 'yarn';
+  return `npx --yes ${pinned(pm, pkg)}${pm === 'bun' ? ' run' : ''}`;
+}
+
+function installCommand(pm: PackageManager, pkg: PackageJson): string {
+  if (pm === 'npm') return 'npm ci';
+  if (pm === 'yarn') return 'yarn install --frozen-lockfile';
+  return `npx --yes ${pinned(pm, pkg)} install --frozen-lockfile`;
+}
+
+function pinned(pm: 'pnpm' | 'bun', pkg: PackageJson): string {
+  const version = new RegExp(`^${pm}@([\\w.-]+)`).exec(pkg.packageManager ?? '')?.[1];
+  return `${pm}@${version ?? 'latest'}`;
+}
+
+/**
+ * Commands that start a development server: pairrun would measure an
+ * unoptimised build, with hot reload running. Used by init and doctor (A6).
+ */
+export function isDevServer(command: string): boolean {
+  return DEV_SERVERS.some((pattern) => pattern.test(command));
+}
+
+const DEV_SERVERS: readonly RegExp[] = [
+  /\bnext\s+dev\b/,
+  /\bnuxt\s+dev\b|\bnuxi\s+dev\b/,
+  /\bastro\s+dev\b/,
+  /\bremix\s+(vite:)?dev\b|\breact-router\s+dev\b/,
+  /\bvite(\s+(dev|serve)\b|\s*$|\s+--)/,
+  /\bnodemon\b|\bts-node-dev\b|\btsx\s+watch\b|\bnode\s+--watch\b/,
+  /\bwebpack(-dev-server|\s+serve)\b/,
+  /\breact-scripts\s+start\b/,
+  /\bng\s+serve\b/,
+  /\bmanage\.py\s+runserver\b/,
+  /\bflask\s+run\b.*--debug|\bFLASK_DEBUG=1\b/,
+];
+
+// ---------------------------------------------------------------------------
+// Other stacks: just enough to suggest a start command
+// ---------------------------------------------------------------------------
+
+function otherStacks(dir: string, notes: string[]): Pick<Detection, 'framework' | 'start'> {
+  if (existsSync(join(dir, 'Gemfile')) && existsSync(join(dir, 'config.ru'))) {
+    notes.push(
+      'Found a Rails app: app.start runs it in production mode; it may need SECRET_KEY_BASE (add it to app.secrets)',
+    );
+    return {
+      framework: 'Rails',
+      start: 'bundle exec rails server -e production -b 127.0.0.1 -p $PORT',
+    };
+  }
+  if (existsSync(join(dir, 'manage.py'))) {
+    notes.push(
+      "Found a Django app: Django's runserver is a dev server, so set app.start to your production server (gunicorn, say) listening on $PORT",
+    );
+    return { framework: 'Django' };
+  }
+  return {};
+}
+
+// ---------------------------------------------------------------------------
+// Docker Compose
+// ---------------------------------------------------------------------------
+
+const COMPOSE_NAME = /^(docker-)?compose(\.[\w-]+)?\.ya?ml$/;
+
+function findCompose(dir: string): ComposeInfo[] {
+  return listFiles(dir)
+    .filter((name) => COMPOSE_NAME.test(name))
+    .toSorted()
+    .map((name) => readCompose(dir, name))
+    .filter((info): info is ComposeInfo => info !== undefined);
+}
+
+interface ComposeService {
+  readonly build?: unknown;
+  readonly image?: unknown;
+  readonly ports?: unknown;
+  readonly expose?: unknown;
+}
+
+function readCompose(dir: string, file: string): ComposeInfo | undefined {
+  const services = composeServices(join(dir, file), 0);
+  if (services === undefined) return undefined;
+  const appServices: { name: string; port?: number }[] = [];
+  const postgres: string[] = [];
+  for (const [name, service] of services) {
+    if (typeof service.image === 'string' && /(^|\/)postgres(:|$)|postgis/.test(service.image)) {
+      postgres.push(name);
+    } else if (service.build !== undefined) {
+      const port = containerPort(service);
+      appServices.push(port === undefined ? { name } : { name, port });
+    }
+  }
+  return { file, appServices, postgres };
+}
+
+/** A Compose file's services, with those of the files it `include`s. */
+function composeServices(path: string, depth: number): Map<string, ComposeService> | undefined {
+  let doc: unknown;
+  try {
+    doc = parse(readFileSync(path, 'utf8'));
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(doc)) return undefined;
+  const services = new Map<string, ComposeService>();
+  const includes = Array.isArray(doc['include']) ? doc['include'] : [];
+  for (const entry of includes) {
+    const target = typeof entry === 'string' ? entry : isRecord(entry) ? entry['path'] : undefined;
+    if (typeof target !== 'string' || depth > 3) continue;
+    for (const [name, service] of composeServices(join(dirname(path), target), depth + 1) ?? []) {
+      services.set(name, service);
+    }
+  }
+  if (isRecord(doc['services'])) {
+    for (const [name, service] of Object.entries(doc['services'])) {
+      if (isRecord(service)) services.set(name, service);
+    }
+  }
+  return services;
+}
+
+/** The port inside the container: `"3000:3000"`, `127.0.0.1:8080:80`, `{ target: 80 }` or `expose`. */
+function containerPort(service: ComposeService): number | undefined {
+  const entries: unknown[] = [
+    ...(Array.isArray(service.ports) ? (service.ports as unknown[]) : []),
+    ...(Array.isArray(service.expose) ? (service.expose as unknown[]) : []),
+  ];
+  for (const entry of entries) {
+    const text =
+      typeof entry === 'number' || typeof entry === 'string'
+        ? String(entry)
+        : isRecord(entry) && typeof entry['target'] === 'number'
+          ? String(entry['target'])
+          : '';
+    const port = Number(/(\d+)(\/\w+)?$/.exec(text)?.[1]);
+    if (Number.isInteger(port) && port > 0 && port < 65_536) return port;
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Playwright and Lighthouse CI
+// ---------------------------------------------------------------------------
+
+function findPlaywright(dir: string): Detection['playwright'] {
+  const config = listFiles(dir).find((name) => /^playwright\.config\.(ts|js|mjs|cjs)$/.test(name));
+  if (config === undefined) return undefined;
+  const text = readFileSync(join(dir, config), 'utf8');
+  const testDir = /testDir\s*:\s*['"`]([^'"`]+)['"`]/.exec(text)?.[1] ?? 'tests';
+  const tests = findSpecs(join(dir, testDir))
+    .map((path) => relative(dir, path).split('\\').join('/'))
+    .toSorted();
+  return { config, tests };
+}
+
+function findSpecs(dir: string, depth = 0): string[] {
+  if (depth > 4 || !isDirectory(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    if (entry.name === 'node_modules' || entry.name.startsWith('.')) return [];
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return findSpecs(path, depth + 1);
+    return /\.(spec|test)\.(ts|js|mjs)$/.test(entry.name) ? [path] : [];
+  });
+}
+
+const LHCI_FILES = [
+  'lighthouserc.json',
+  '.lighthouserc.json',
+  'lighthouserc.yml',
+  '.lighthouserc.yml',
+  'lighthouserc.yaml',
+  '.lighthouserc.yaml',
+  'lighthouserc.js',
+  '.lighthouserc.js',
+  'lighthouserc.cjs',
+  '.lighthouserc.cjs',
+];
+
+function findLhci(dir: string): LhciInfo | undefined {
+  const file = LHCI_FILES.find((name) => existsSync(join(dir, name)));
+  return file === undefined ? undefined : readLhci(join(dir, file), file);
+}
+
+/** Reads a Lighthouse CI config (spec A1 `--from-lhci`): its URLs and its start command. */
+export function readLhci(path: string, shown: string = path): LhciInfo {
+  if (/\.c?js$/.test(path)) {
+    return {
+      file: shown,
+      paths: [],
+      problem: `${shown} is JavaScript, which pairrun doesn't run: copy its URLs into flows by hand, or save it as lighthouserc.json`,
+    };
+  }
+  let doc: unknown;
+  try {
+    doc = parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { file: shown, paths: [], problem: `${shown} couldn't be read: ${message}` };
+  }
+  const collect = isRecord(doc) && isRecord(doc['ci']) ? doc['ci']['collect'] : undefined;
+  if (!isRecord(collect)) {
+    return { file: shown, paths: [], problem: `${shown} has no ci.collect section` };
+  }
+  const urls = Array.isArray(collect['url'])
+    ? collect['url']
+    : collect['url'] === undefined
+      ? []
+      : [collect['url']];
+  const paths = [...new Set(urls.filter((url) => typeof url === 'string').map(toAppPath))].filter(
+    (path): path is string => path !== undefined,
+  );
+  const start = collect['startServerCommand'];
+  // Static sites (staticDistDir) have no server: pairrun would need one.
+  const problem =
+    typeof collect['staticDistDir'] === 'string'
+      ? `${shown} serves a static folder (staticDistDir); pairrun needs a command that serves it on $PORT, like npx serve ${collect['staticDistDir']} -l $PORT`
+      : undefined;
+  return {
+    file: shown,
+    paths,
+    ...(typeof start === 'string' ? { startServerCommand: start } : {}),
+    ...(problem === undefined ? {} : { problem }),
+  };
+}
+
+/** `http://localhost:3000/products?x=1` → `/products?x=1`; a bare path stays. */
+function toAppPath(url: string): string | undefined {
+  if (url.startsWith('/')) return url;
+  try {
+    const parsed = new URL(url);
+    return posix.normalize(parsed.pathname) + parsed.search;
+  } catch {
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+function readJson(path: string): PackageJson | undefined {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')) as PackageJson;
+  } catch {
+    return undefined;
+  }
+}
+
+function listFiles(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}

@@ -1,0 +1,210 @@
+/**
+ * The files `pairrun init` writes (spec A1): pairrun.yml, the two workflow
+ * stubs and a starter flow. The default stubs are the ones the README shows,
+ * word for word (a test checks).
+ */
+
+/** The ref the stubs call pairrun's reusable workflows at (I10). */
+export const PAIRRUN_REF = 'main';
+export const SCHEMA_URL =
+  'https://raw.githubusercontent.com/abhinav077/pairrun/main/schema/pairrun.schema.json';
+
+export const MEASURE_STUB_PATH = '.github/workflows/pairrun-measure.yml';
+export const REPORT_STUB_PATH = '.github/workflows/pairrun-report.yml';
+
+/**
+ * When pairrun runs (spec A1, J6):
+ * - `every-push`: a full run on every push to a PR (drafts skipped);
+ * - `quick-then-full`: quick on every push, full when a PR is marked ready
+ *   for review (the default on private repos, where minutes cost money);
+ * - `label`: only PRs with the `pairrun` label.
+ */
+export type Schedule = 'every-push' | 'quick-then-full' | 'label';
+
+export type InitApp =
+  | {
+      readonly mode: 'commands';
+      readonly build?: string;
+      readonly start: string;
+      readonly services?: string;
+      readonly database?: string;
+      readonly seed?: string;
+    }
+  | {
+      readonly mode: 'compose';
+      readonly compose: string;
+      readonly service: string;
+      readonly port: number;
+      readonly database?: string;
+      readonly seed?: string;
+    };
+
+export type InitFlow = { readonly file: string } | { readonly url: string };
+
+export interface InitAnswers {
+  readonly app: InitApp;
+  readonly ready: string;
+  readonly flows: readonly InitFlow[];
+  readonly schedule: Schedule;
+  /** pairrun.yml's path from the repository's top folder. */
+  readonly configPath: string;
+  /** Lines to put at the top of pairrun.yml, like where the answers came from. */
+  readonly comments: readonly string[];
+}
+
+export function renderConfig(answers: InitAnswers): string {
+  const { app } = answers;
+  const lines = [
+    `# yaml-language-server: $schema=${SCHEMA_URL}`,
+    '#',
+    "# pairrun's settings: https://github.com/abhinav077/pairrun#readme",
+    ...answers.comments.map((line) => `# ${line}`),
+    'version: 1',
+    '',
+    'app:',
+  ];
+  if (app.mode === 'commands') {
+    if (app.build !== undefined) lines.push(`  build: ${scalar(app.build)}`);
+    lines.push(`  start: ${scalar(app.start)}  # must listen on $PORT`);
+    if (app.services !== undefined) {
+      lines.push(`  services: ${scalar(app.services)}  # backing services only (the database)`);
+    }
+  } else {
+    lines.push(
+      `  compose: ${scalar(app.compose)}`,
+      `  service: ${scalar(app.service)}`,
+      `  port: ${String(app.port)}  # inside the container`,
+    );
+  }
+  lines.push(`  ready: ${scalar(answers.ready)}  # polled until it answers 200`);
+  if (app.seed !== undefined) lines.push(`  seed: ${scalar(app.seed)}`);
+  if (app.database !== undefined) {
+    lines.push(
+      '  database:',
+      `    service: ${scalar(app.database)}  # Postgres 15+: reset between runs, queries counted`,
+      '    url_env: DATABASE_URL',
+    );
+  }
+  lines.push('', 'flows:');
+  for (const flow of answers.flows) {
+    lines.push('file' in flow ? `  - ${scalar(flow.file)}` : `  - url: ${scalar(flow.url)}`);
+  }
+  if (answers.schedule === 'quick-then-full') {
+    lines.push(
+      '',
+      '# Counts only on each push; the stub asks for a full run when a PR is marked ready for review.',
+      'run:',
+      '  mode: quick',
+    );
+  }
+  lines.push(
+    '',
+    '# Warn-only to start. Measure the noise first (README: "Warn-only, then blocking").',
+    'blocking: off',
+    '',
+  );
+  return lines.join('\n');
+}
+
+/** A YAML value, quoted only when it has to be. */
+function scalar(value: string): string {
+  return /^[\w./$@-][\w ./$@&|=:'"-]*$/.test(value) && !/: |\s#|:$/.test(value)
+    ? value
+    : JSON.stringify(value);
+}
+
+export function measureStub(schedule: Schedule = 'every-push', configPath = 'pairrun.yml'): string {
+  const types =
+    schedule === 'label'
+      ? '[opened, synchronize, reopened, ready_for_review, labeled]'
+      : '[opened, synchronize, reopened, ready_for_review]';
+  // A label other than pairrun's must not cancel a running measure.
+  const group =
+    schedule === 'label'
+      ? "pairrun-${{ github.event.pull_request.number || github.run_id }}${{ github.event.action == 'labeled' && github.event.label.name != 'pairrun' && '-other' || '' }}"
+      : 'pairrun-${{ github.event.pull_request.number || github.run_id }}';
+  const mode =
+    schedule === 'quick-then-full'
+      ? "${{ inputs.mode || (github.event.action == 'ready_for_review' && 'full' || '') }}"
+      : '${{ inputs.mode }}';
+  const condition =
+    schedule === 'label'
+      ? [
+          '    # Only PRs with the pairrun label (and runs started by hand).',
+          "    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'pairrun')",
+        ]
+      : [];
+  const config = configPath === 'pairrun.yml' ? [] : [`      config: ${configPath}`];
+  return [
+    '# .github/workflows/pairrun-measure.yml',
+    'name: pairrun measure',
+    'on:',
+    '  pull_request:',
+    `    types: ${types}`,
+    '  workflow_dispatch:',
+    '    inputs:',
+    '      mode:',
+    "        description: 'aa: compare this commit with itself, to measure noise'",
+    '        type: choice',
+    '        options: [aa]',
+    'permissions:',
+    '  contents: read',
+    '  # Only used on the PR that adds pairrun, which posts its own comment.',
+    '  pull-requests: write',
+    '  statuses: write',
+    'concurrency:',
+    `  group: ${group}`,
+    '  cancel-in-progress: true',
+    'jobs:',
+    '  measure:',
+    ...condition,
+    `    uses: abhinav077/pairrun/.github/workflows/measure.yml@${PAIRRUN_REF}`,
+    '    with:',
+    `      mode: ${mode}`,
+    ...config,
+    '    secrets: inherit',
+    '',
+  ].join('\n');
+}
+
+export function reportStub(): string {
+  return [
+    '# .github/workflows/pairrun-report.yml',
+    'name: pairrun report',
+    'on:',
+    '  workflow_run:',
+    '    workflows: [pairrun measure]',
+    '    types: [completed]',
+    'permissions:',
+    '  pull-requests: write',
+    '  statuses: write',
+    '  actions: read',
+    '  contents: read',
+    'concurrency:',
+    '  group: pairrun-report-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}',
+    'jobs:',
+    '  report:',
+    `    uses: abhinav077/pairrun/.github/workflows/report.yml@${PAIRRUN_REF}`,
+    '',
+  ].join('\n');
+}
+
+export const STARTER_FLOW_PATH = 'perf/home.spec.ts';
+
+/** One flow to start from: open the home page. A plain Playwright test (B1). */
+export function starterFlow(): string {
+  return `// A pairrun flow: a plain Playwright test. Each test.step is measured on its own.
+// Record more steps with \`npx playwright codegen http://localhost:3000\` and paste them in.
+// It also runs with \`npx playwright test\` if @playwright/test is installed.
+import { expect, test } from '@playwright/test';
+
+test('home', async ({ page }) => {
+  await test.step('open home', async () => {
+    await page.goto('/');
+    // Wait for something the page shows once it's ready, like its main heading:
+    // await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+    await expect(page.locator('body')).toBeVisible();
+  });
+});
+`;
+}

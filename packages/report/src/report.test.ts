@@ -1,4 +1,10 @@
-import type { ComparisonAnalysis, Finding, FlowIssue, TimingResult } from '@pairrun/analysis';
+import type {
+  ComparisonAnalysis,
+  Finding,
+  FlowIssue,
+  MemoryResult,
+  TimingResult,
+} from '@pairrun/analysis';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -103,6 +109,59 @@ describe('formatComment', () => {
     expect(text).toContain('## pairrun · ✅ 1 passed');
     expect(text).not.toContain('| | Flow · step | Metric | Base |');
     expect(text).toContain('| ✅ | home page | LCP | +1% (±0 ms) (−2% … +3%) | 5.0% |');
+  });
+
+  it('shows memory growth as a warning, and folds it away otherwise (D4.1)', () => {
+    const memory: MemoryResult = {
+      flow: 'browse',
+      pairs: 5,
+      base: 0.02,
+      pr: 1.04,
+      shift: 1.01,
+      interval: { low: 0.95, high: 1.08 },
+      delta: 0.5,
+      pWorse: 1 / 32,
+      verdict: 'warning',
+    };
+    const warned = formatComment(
+      analysisWith({ results: [lcp({ verdict: 'pass' })], memory }),
+      commits,
+    );
+    expect(warned).toContain('## pairrun · ⚠️ 1 warning · ✅ 1 passed');
+    expect(warned).toContain(
+      '| ⚠️ | browse | Memory growth | ±0.0 MB/loop | +1.0 MB/loop | +1.0 MB/loop (+0.9 … +1.1) | Memory growth (warns only) |',
+    );
+    expect(warned).toContain('Memory: "browse" looped 6 times in one page');
+
+    const quiet = formatComment(
+      analysisWith({
+        results: [lcp({ verdict: 'pass' })],
+        memory: {
+          ...memory,
+          pr: 0.03,
+          shift: 0.01,
+          interval: { low: -0.04, high: 0.05 },
+          verdict: 'pass',
+        },
+      }),
+      commits,
+    );
+    expect(quiet).toContain('## pairrun · ✅ 2 passed');
+    expect(quiet).toContain(
+      '| ✅ | browse | Memory growth | ±0.0 MB/loop (±0.0 … +0.1); base ±0.0 MB/loop, PR ±0.0 MB/loop | 0.5 MB/loop |',
+    );
+
+    const unclear = formatComment(
+      analysisWith({
+        results: [lcp({ verdict: 'pass' })],
+        memory: { ...memory, verdict: 'inconclusive' },
+      }),
+      commits,
+    );
+    // Warn-only: an unclear memory check isn't counted as inconclusive.
+    expect(unclear).toContain('## pairrun · ✅ 1 passed');
+    expect(unclear).toContain('| ❔ | browse | Memory growth |');
+    expect(unclear).toContain('unclear (warns only, so it never blocks)');
   });
 
   it('shows a changed request count and skipped metrics', () => {

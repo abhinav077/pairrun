@@ -10,6 +10,7 @@
 
 import { launchBrowser } from './browser.js';
 import { loadFlows } from './load-flows.js';
+import type { MemoryRunRecord } from './memory-loop.js';
 import { hostResolverRules } from './study.js';
 import { runComparison, type ComparisonResult, type RunMode, type RunRecord } from './run-loop.js';
 
@@ -26,6 +27,10 @@ export interface CompareOptions {
   readonly outDir?: string;
   /** Called after every run, warm-ups and diagnostic runs included. */
   readonly onRun?: (run: RunRecord) => void;
+  /** The memory check (D4.1) on the file's first flow. Full mode only. Default true. */
+  readonly memory?: boolean;
+  /** Called after every memory run. */
+  readonly onMemoryRun?: (run: MemoryRunRecord) => void;
   /** Stops the comparison early (Ctrl-C). */
   readonly signal?: AbortSignal;
 }
@@ -64,6 +69,8 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
       ...(options.allow === undefined ? {} : { allow: options.allow }),
       ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
       ...(options.onRun === undefined ? {} : { onRun: options.onRun }),
+      ...(options.memory === false || flows[0] === undefined ? {} : { memory: { flow: flows[0] } }),
+      ...(options.onMemoryRun === undefined ? {} : { onMemoryRun: options.onMemoryRun }),
       ...(signal === undefined ? {} : { signal }),
     });
     // A run cut short by Ctrl-C is not a result.

@@ -26,6 +26,14 @@ export {
 export { loadFlows, loadFlowSources, urlFlow, type FlowSource } from './load-flows.js';
 export { flagOffSpeed, machineInfo, type MachineInfo } from './machine.js';
 export {
+  MEMORY_LOOPS,
+  MEMORY_RUNS,
+  runMemoryOnce,
+  type MemoryReport,
+  type MemoryRunArgs,
+  type MemoryRunRecord,
+} from './memory-loop.js';
+export {
   QueryLog,
   withStatementLog,
   type LogFollower,

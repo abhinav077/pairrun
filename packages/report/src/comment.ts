@@ -12,6 +12,7 @@ import {
   type CrossProbeLink,
   type Finding,
   type FlowIssue,
+  type MemoryResult,
   type MetricResult,
   type TimingResult,
 } from '@pairrun/analysis';
@@ -73,6 +74,12 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     else passed.push(passedRow(result, analysis.findings));
   }
   for (const finding of analysis.findings) visible.push(findingRow(finding));
+  // Memory growth (D4.1) only warns: a warning is shown, anything else is folded away.
+  if (analysis.memory !== undefined) {
+    const row = memoryRow(analysis.memory);
+    if (analysis.memory.verdict === 'warning') visible.push(row);
+    else passed.push(row);
+  }
   for (const issue of analysis.flowIssues) {
     const row = flowIssueRow(issue);
     if (row) visible.push(row);
@@ -177,10 +184,17 @@ function headline(analysis: ComparisonAnalysis): string {
   const findings = (verdict: Finding['verdict']): number =>
     analysis.findings.filter((f) => f.verdict === verdict).length;
   const regressions = count((r) => r.verdict === 'regression') + findings('regression');
-  const warnings = count((r) => r.verdict === 'warning') + issues('warning') + findings('warning');
+  const memory = analysis.memory?.verdict;
+  const warnings =
+    count((r) => r.verdict === 'warning') +
+    issues('warning') +
+    findings('warning') +
+    (memory === 'warning' ? 1 : 0);
   const unsure =
     count((r) => r.verdict === 'inconclusive') + analysis.skipped.length + issues('inconclusive');
-  const passed = count((r) => r.verdict === 'pass' || r.verdict === 'improvement');
+  // A memory check that couldn't decide is in the folded list, but not counted: it never blocks.
+  const passed =
+    count((r) => r.verdict === 'pass' || r.verdict === 'improvement') + (memory === 'pass' ? 1 : 0);
   const parts = [analysis.mode === 'quick' ? 'pairrun (quick)' : 'pairrun'];
   if (regressions > 0) parts.push(`⛔ ${plural(regressions, 'regression')}`);
   if (warnings > 0) parts.push(`⚠️ ${plural(warnings, 'warning')}`);
@@ -379,6 +393,47 @@ function notComparedLine(issue: FlowIssue): string | undefined {
   return undefined;
 }
 
+/**
+ * Memory growth (D4.1): ⚠️ in the table when the PR grows more, otherwise a folded row,
+ * ✅ or ❔. Its cells fit either table: the visible one has Base, PR, Change and Verdict, the
+ * folded one only Change and Could catch, so a folded row says both sides in its Change.
+ */
+function memoryRow(memory: MemoryResult): Row {
+  const perLoop = (mb: number): string => `${signedMb(mb)} MB/loop`;
+  const range = `${signed(memory.interval.low, 1)} … ${signed(memory.interval.high, 1)}`;
+  const change = `${perLoop(memory.shift)} (${range})`;
+  const couldCatch = `${memory.delta.toFixed(1)} MB/loop`;
+  if (memory.verdict === 'warning') {
+    return {
+      icon: '⚠️',
+      order: 1,
+      cells: [
+        escape(memory.flow),
+        'Memory growth',
+        perLoop(memory.base),
+        perLoop(memory.pr),
+        change,
+        'Memory growth (warns only)',
+      ],
+    };
+  }
+  return {
+    icon: memory.verdict === 'pass' ? '✅' : '❔',
+    order: 0,
+    cells: [
+      escape(memory.flow),
+      'Memory growth',
+      `${change}; base ${perLoop(memory.base)}, PR ${perLoop(memory.pr)}${memory.verdict === 'inconclusive' ? ', unclear (warns only, so it never blocks)' : ''}`,
+      couldCatch,
+    ],
+  };
+}
+
+/** `+1.0`, `−0.2`, `±0.0`: MB to one decimal. */
+function signedMb(mb: number): string {
+  return signed(mb, 1);
+}
+
 function passedRow(result: MetricResult, findings: readonly Finding[]): Row {
   if (result.kind === 'count') return countPassedRow(result, findings);
   return {
@@ -478,6 +533,11 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
     }
     lines.push(
       'Requests and errors are exact counts per flow step (each step waits until the network is quiet). A finding is reported only if it shows in every PR run and in no base run; a new error, in at least half of the PR runs and no base run.',
+    );
+  }
+  if (analysis.memory !== undefined) {
+    lines.push(
+      `Memory: "${escape(analysis.memory.flow)}" looped 6 times in one page (back to its start page through the app's own links), ${plural(analysis.memory.pairs, 'run')} per side; after each loop, garbage collection, then the JS heap. Growth per loop is the slope over loops 2–6; it warns when the PR grows more than base, significantly and by at least 0.5 MB per loop, and never blocks.`,
     );
   }
   if (hasQueries(analysis)) {

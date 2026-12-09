@@ -47,6 +47,7 @@ import {
 } from './git.js';
 import { loadFlowSources, loadFlows, type FlowSource } from './load-flows.js';
 import { machineInfo, type MachineInfo } from './machine.js';
+import { MEMORY_RUNS, type MemoryRunRecord } from './memory-loop.js';
 import { scrubLine } from './processes.js';
 import {
   DEFAULT_STUDY,
@@ -106,6 +107,13 @@ export interface CompareRefsOptions {
   /** Progress lines for the terminal. */
   readonly log: (line: string) => void;
   readonly onRun?: (run: RunRecord) => void;
+  /** Called after every memory run (D4.1). */
+  readonly onMemoryRun?: (run: MemoryRunRecord) => void;
+  /**
+   * The memory check (D4.1) on the flow pairrun.yml marks `memory: true`, or the first flow
+   * file's first flow. Full mode only. Default true; `--no-memory` turns it off.
+   */
+  readonly memory?: boolean;
   /** Called once the mode and the number of pairs are known (they can come from pairrun.yml). */
   readonly onPlan?: (plan: { readonly mode: RunMode; readonly pairs: number }) => void;
   /** The apps' environment. Default: pairrun's own. */
@@ -334,6 +342,10 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       );
     }
     const { flows, setupFlows } = loaded;
+    const memoryFlow =
+      options.memory === false || mode === 'quick'
+        ? undefined
+        : pickMemoryFlow(config, join(workDir, 'pr', appPath), flows);
     checkAborted();
 
     // With cpuset, pairrun moves to the browser's CPUs first, so Chrome starts there too.
@@ -383,7 +395,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     // Per side: a warm-up, the pairs and, in a full run, 2 diagnostic runs.
     const perFlow = 1 + pairs + (quick ? 0 : 2);
     log(
-      `pairrun: ${String(flows.length)} flows × ${String(pairs)} ${quick ? 'quick runs per side (counts only)' : 'pairs'}, about ${String(flows.length * perFlow * 2)} runs`,
+      `pairrun: ${String(flows.length)} flows × ${String(pairs)} ${quick ? 'quick runs per side (counts only)' : 'pairs'}, about ${String(flows.length * perFlow * 2)} runs${memoryFlow === undefined ? '' : `, then ${String(MEMORY_RUNS * 2)} memory runs of "${memoryFlow.name}"`}`,
     );
     let comparison: ComparisonResult;
     try {
@@ -397,6 +409,8 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         block: settings.block,
         outDir: options.outDir,
         ...(options.onRun === undefined ? {} : { onRun: options.onRun }),
+        ...(memoryFlow === undefined ? {} : { memory: { flow: memoryFlow } }),
+        ...(options.onMemoryRun === undefined ? {} : { onMemoryRun: options.onMemoryRun }),
         ...(signal === undefined ? {} : { signal }),
       });
     } catch (error) {
@@ -551,6 +565,23 @@ async function logIn(args: LogInArgs): Promise<StorageState> {
 type LoadedFlows =
   | { readonly kind: 'loaded'; readonly flows: Flow[]; readonly setupFlows: Flow[] }
   | { readonly kind: 'pr-failed'; readonly stage: 'run' | 'login'; readonly message: string };
+
+/**
+ * The memory check's flow (D4.1): the first flow of the file pairrun.yml marks
+ * `memory: true`, or else the first flow of the first flow file. A `url:` flow
+ * only opens one page, so it's never chosen. Undefined when there's no flow file.
+ */
+export function pickMemoryFlow(
+  config: Pick<PairrunConfig, 'flows'>,
+  appDir: string,
+  flows: readonly Flow[],
+): Flow | undefined {
+  const files = config.flows.flatMap((entry) => (entry.kind === 'file' ? [entry] : []));
+  const entry = files.find((file) => file.memory) ?? files[0];
+  if (entry === undefined) return undefined;
+  const path = resolve(appDir, entry.file);
+  return flows.find((flow) => flow.file === path);
+}
 
 /** Loads the flows and `auth.setup` from one checkout's app folder. */
 async function loadFromDir(

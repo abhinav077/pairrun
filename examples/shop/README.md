@@ -124,6 +124,8 @@ It prints `⛔ LCP regression in "browse"`. With `--pr main`, the same commit on
 
 Add `--quick` for quick mode: 3 runs per side, counting requests and errors only, in about 2 minutes. On a branch with `'duplicate-request', 'console-error', 'uncaught-error'` in `PLANTED_IN_CODE` it prints a ⚠️ duplicate `GET /api/cart` in every flow, a ⚠️ new console error and a ⛔ new uncaught exception in the `open product` steps, and exits with 1.
 
+A full run also checks memory growth on `browse`. On a branch with `'memory-leak'` in `PLANTED_IN_CODE` it prints `⚠️ Memory growth in "browse": +1.1 MB per loop (base +0.1 MB)`, a warning, so it doesn't change the exit code.
+
 `--config examples/shop/pairrun.compose.yml` does the same with Docker Compose. Each side is its own Compose project, with no fixed ports or names, so it doesn't clash with a shop you started yourself.
 
 Good to know:

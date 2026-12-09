@@ -42,6 +42,18 @@ export {
   type FindingVerdict,
 } from './network-findings.js';
 export {
+  analyzeMemory,
+  growthPerLoop,
+  MEMORY_FLOOR_MB,
+  MEMORY_QUIET_MB,
+  MEMORY_SKIP_LOOPS,
+  slope,
+  type MemoryAnalysis,
+  type MemoryResult,
+  type MemorySampleRun,
+  type MemorySamples,
+} from './memory.js';
+export {
   QUERY_COUNT_MIN,
   QUERY_COUNT_SHARE,
   queryFindings,

@@ -12,6 +12,8 @@ import { parseArgs } from 'node:util';
 import { ConfigError, EXIT } from './compare-command.js';
 import { detectProject, isDevServer, readLhci, type Detection } from './init/detect.js';
 import {
+  DB_COMPOSE_PATH,
+  databaseCompose,
   MEASURE_STUB_PATH,
   measureStub,
   renderConfig,
@@ -135,6 +137,9 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
     [join(root, MEASURE_STUB_PATH), measureStub(schedule, configPath)],
     [join(root, REPORT_STUB_PATH), reportStub()],
   ];
+  if (app.mode === 'commands' && app.services === DB_COMPOSE_PATH) {
+    files.push([join(cwd, DB_COMPOSE_PATH), databaseCompose()]);
+  }
   if (flows.some((flow) => 'file' in flow && flow.file === STARTER_FLOW_PATH)) {
     files.push([join(cwd, STARTER_FLOW_PATH), starterFlow()]);
   }
@@ -157,7 +162,7 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
   }
   for (const note of detection.notes) io.stdout(`\nNote: ${note}.\n`);
   if (lhci?.problem !== undefined) io.stdout(`\nNote: ${lhci.problem}.\n`);
-  io.stdout(nextSteps(app, schedule, written.length > 0, detection.health));
+  io.stdout(nextSteps(app, schedule, written.length > 0, detection.health, detection.envExample));
 
   if (interactive && io.runDoctor !== undefined) {
     const doctor = await prompt.yesNo(
@@ -282,8 +287,10 @@ async function chooseApp(
         compose: composeApp.file,
         service: service.name,
         port,
-        ...(composeApp.postgres[0] === undefined ? {} : { database: composeApp.postgres[0] }),
-        ...(detection.seed === undefined ? {} : { seed: detection.seed }),
+        ...(composeApp.postgres[0] === undefined
+          ? {}
+          : { database: { service: composeApp.postgres[0], urlEnv: urlEnv(detection) } }),
+        ...seedOf(detection),
       };
     }
   }
@@ -296,18 +303,39 @@ async function chooseApp(
       "pairrun couldn't work out how to start the app. Run init without --yes to answer, or write app.start in pairrun.yml",
     );
   }
+  // The app uses Postgres but no Compose file runs one: init writes one (A1).
+  const dbFile =
+    dbOnly?.file ??
+    (detection.postgres !== undefined && whole === undefined ? DB_COMPOSE_PATH : undefined);
+  const dbService = dbOnly?.postgres[0] ?? (dbFile === DB_COMPOSE_PATH ? 'db' : undefined);
+  if (dbFile === DB_COMPOSE_PATH) {
+    said.push(
+      `the app uses Postgres (${urlEnv(detection)}), so init wrote ${DB_COMPOSE_PATH} for it`,
+    );
+  }
   return {
     mode: 'commands',
     ...(detection.build === undefined ? {} : { build: detection.build }),
     start,
-    ...(dbOnly === undefined
+    ...(dbFile === undefined ? {} : { services: dbFile }),
+    ...(dbService === undefined
       ? {}
-      : {
-          services: dbOnly.file,
-          ...(dbOnly.postgres[0] === undefined ? {} : { database: dbOnly.postgres[0] }),
-        }),
-    ...(detection.seed === undefined ? {} : { seed: detection.seed }),
+      : { database: { service: dbService, urlEnv: urlEnv(detection) } }),
+    ...seedOf(detection),
   };
+}
+
+function urlEnv(detection: Detection): string {
+  return detection.postgres?.urlEnv ?? 'DATABASE_URL';
+}
+
+/** The seed, after the migrations that create the tables (unless the seed already migrates). */
+function seedOf(detection: Detection): { seed?: string } {
+  const { migrate, seed } = detection;
+  if (migrate === undefined || seed?.includes('migrat') === true) {
+    return seed === undefined ? {} : { seed };
+  }
+  return { seed: seed === undefined ? migrate : `${migrate} && ${seed}` };
 }
 
 async function chooseFlows(
@@ -386,7 +414,9 @@ function describeDetection(detection: Detection, app: InitApp): string {
   } else {
     lines.push(`  compose  ${app.compose}, service ${app.service}, port ${String(app.port)}`);
   }
-  if (app.database !== undefined) lines.push(`  database ${app.database} (Postgres)`);
+  if (app.database !== undefined) {
+    lines.push(`  database ${app.database.service} (Postgres), address in ${app.database.urlEnv}`);
+  }
   if (app.seed !== undefined) lines.push(`  seed     ${app.seed}`);
   if (detection.health !== undefined) lines.push(`  ready    ${detection.health}`);
   return `${lines.join('\n')}\n`;
@@ -397,8 +427,16 @@ function nextSteps(
   schedule: Schedule,
   wroteSomething: boolean,
   health: string | undefined,
+  envExample: readonly string[],
 ): string {
   const lines = [''];
+  const variables = envExample.filter((name) => !['PORT', 'NODE_ENV', 'HOST'].includes(name));
+  if (variables.length > 0) {
+    lines.push(
+      `The app's example environment lists ${variables.join(', ')}. pairrun's copies of the app only get the variables you give them: add the ones it needs to build and start as Actions secrets (test values), list them under app.secrets in pairrun.yml, and export them before running doctor here.`,
+      '',
+    );
+  }
   if (app.database !== undefined && health === undefined) {
     lines.push(
       "app.ready is /. pairrun seeds the database only after the app answers there, so if / reads the database it can't answer yet: add a health route that answers 200 without the database (like /healthz) and set app.ready to it.",

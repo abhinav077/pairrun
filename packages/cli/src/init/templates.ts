@@ -27,7 +27,7 @@ export type InitApp =
       readonly build?: string;
       readonly start: string;
       readonly services?: string;
-      readonly database?: string;
+      readonly database?: InitDatabase;
       readonly seed?: string;
     }
   | {
@@ -35,9 +35,14 @@ export type InitApp =
       readonly compose: string;
       readonly service: string;
       readonly port: number;
-      readonly database?: string;
+      readonly database?: InitDatabase;
       readonly seed?: string;
     };
+
+export interface InitDatabase {
+  readonly service: string;
+  readonly urlEnv: string;
+}
 
 export type InitFlow = { readonly file: string } | { readonly url: string };
 
@@ -81,8 +86,8 @@ export function renderConfig(answers: InitAnswers): string {
   if (app.database !== undefined) {
     lines.push(
       '  database:',
-      `    service: ${scalar(app.database)}  # Postgres 15+: reset between runs, queries counted`,
-      '    url_env: DATABASE_URL',
+      `    service: ${scalar(app.database.service)}  # Postgres 15+: reset between runs, queries counted`,
+      `    url_env: ${app.database.urlEnv}  # pairrun sets it to each side's database`,
     );
   }
   lines.push('', 'flows:');
@@ -187,6 +192,28 @@ export function reportStub(): string {
     `    uses: abhinav077/pairrun/.github/workflows/report.yml@${PAIRRUN_REF}`,
     '',
   ].join('\n');
+}
+
+export const DB_COMPOSE_PATH = 'docker-compose.pairrun-db.yml';
+
+/** A Postgres service for an app that has none in Compose: pairrun runs one copy per side. */
+export function databaseCompose(): string {
+  return `# Postgres for pairrun, written by \`pairrun init\`: pairrun starts one copy for
+# each side, sets app.database.url_env to its address, and resets it between runs.
+# Run it yourself with: docker compose -f ${DB_COMPOSE_PATH} up -d
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U app -d app']
+      interval: 2s
+      timeout: 5s
+      retries: 30
+`;
 }
 
 export const STARTER_FLOW_PATH = 'perf/home.spec.ts';

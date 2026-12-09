@@ -185,6 +185,34 @@ describe('pairrun init', () => {
     expect(detectProject(dir).health).toBe('/health');
   });
 
+  it('gives a Postgres app without Compose its own database file, migrations and notes', async () => {
+    const dir = repo({
+      'package.json': JSON.stringify({
+        scripts: {
+          build: 'next build',
+          start: 'next start',
+          'db:migrate': 'drizzle-kit migrate',
+          'db:seed': 'tsx seed.ts',
+        },
+        dependencies: { next: '15.0.0', postgres: '3.4.5' },
+      }),
+      'pnpm-lock.yaml': "lockfileVersion: '9.0'\n",
+      'drizzle.config.ts':
+        'export default { dbCredentials: { url: process.env.POSTGRES_URL! } };\n',
+      'lib/db.ts': 'const sql = postgres(process.env.POSTGRES_URL);\n',
+      '.env.example': 'POSTGRES_URL=postgresql://***\nAUTH_SECRET=***\n',
+    });
+    const { out } = await init(dir);
+    expect(parseConfig(read(dir, 'pairrun.yml')).app).toMatchObject({
+      build: 'npx --yes pnpm@10 install --frozen-lockfile && npx --yes pnpm@10 build',
+      services: 'docker-compose.pairrun-db.yml',
+      seed: 'npx --yes pnpm@10 db:migrate && npx --yes pnpm@10 db:seed',
+      database: { service: 'db', urlEnv: 'POSTGRES_URL' },
+    });
+    expect(read(dir, 'docker-compose.pairrun-db.yml')).toContain('image: postgres:17-alpine');
+    expect(out).toContain('lists AUTH_SECRET.');
+  });
+
   it('recognises dev servers', () => {
     for (const command of [
       'next dev',

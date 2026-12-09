@@ -39,6 +39,15 @@ export interface Detection {
   /** Where `start` came from, for the summary. */
   readonly startFrom?: string;
   readonly seed?: string;
+  /** A command that creates the database's tables, like `npm run db:migrate`. */
+  readonly migrate?: string;
+  /**
+   * The app talks to Postgres (a driver in its dependencies). `urlEnv` is the variable its
+   * code reads the address from, like POSTGRES_URL; DATABASE_URL when none is seen.
+   */
+  readonly postgres?: { readonly urlEnv: string };
+  /** Variable names in .env.example (or .env.sample) other than the database's address. */
+  readonly envExample: readonly string[];
   /** A health route the app has, like `/healthz`: a ready path that needs no data. */
   readonly health?: string;
   /** Every Compose file found, with what it runs. */
@@ -65,12 +74,14 @@ export function detectProject(dir: string): Detection {
   const commands =
     pkg === undefined || packageManager === undefined
       ? {}
-      : nodeCommands(pkg, packageManager, framework, notes);
+      : nodeCommands(dir, pkg, packageManager, framework, notes);
   const other = pkg === undefined ? otherStacks(dir, notes) : {};
   const compose = findCompose(dir);
   const playwright = findPlaywright(dir);
   const lhci = findLhci(dir);
   const health = findHealthPath(dir);
+  const postgres = pkg === undefined ? undefined : findPostgres(dir, pkg);
+  const envExample = exampleVariables(dir).filter((name) => name !== postgres?.urlEnv);
   return {
     ...(packageManager === undefined ? {} : { packageManager }),
     ...(framework === undefined ? {} : { framework: framework.name }),
@@ -80,6 +91,8 @@ export function detectProject(dir: string): Detection {
     ...(playwright === undefined ? {} : { playwright }),
     ...(lhci === undefined ? {} : { lhci }),
     ...(health === undefined ? {} : { health }),
+    ...(postgres === undefined ? {} : { postgres }),
+    envExample,
     notes,
   };
 }
@@ -129,15 +142,17 @@ function findFramework(pkg: PackageJson): Framework | undefined {
 
 /** `npm run build`, `pnpm build` and so on, written so they work on a bare GitHub machine. */
 function nodeCommands(
+  dir: string,
   pkg: PackageJson,
   pm: PackageManager,
   framework: Framework | undefined,
   notes: string[],
-): Pick<Detection, 'build' | 'start' | 'startFrom' | 'seed'> {
+): Pick<Detection, 'build' | 'start' | 'startFrom' | 'seed' | 'migrate'> {
   const scripts = pkg.scripts ?? {};
-  const run = runner(pm, pkg);
+  const lock = pm === 'pnpm' ? pnpmLockVersion(dir) : undefined;
+  const run = runner(pm, pkg, lock);
   const startCommand = pm === 'npm' ? 'npm start' : `${run} start`;
-  const install = installCommand(pm, pkg);
+  const install = installCommand(pm, pkg, lock);
   const build = scripts['build'] === undefined ? install : `${install} && ${run} build`;
 
   let start: string | undefined;
@@ -163,7 +178,17 @@ function nodeCommands(
   }
 
   const seedScript = ['seed', 'db:seed', 'seed:db'].find((name) => scripts[name] !== undefined);
+  const migrateScript = ['db:migrate', 'migrate', 'migrate:deploy', 'prisma:migrate'].find(
+    (name) => scripts[name] !== undefined,
+  );
+  const migrate =
+    migrateScript !== undefined
+      ? `${run} ${migrateScript}`
+      : existsSync(join(dir, 'prisma/schema.prisma'))
+        ? 'npx prisma migrate deploy'
+        : undefined;
   return {
+    ...(migrate === undefined ? {} : { migrate }),
     build,
     ...(start === undefined ? {} : { start }),
     ...(startFrom === undefined ? {} : { startFrom }),
@@ -175,21 +200,39 @@ function nodeCommands(
  * GitHub's machines have npm and yarn but not pnpm or bun, so those run
  * through npx at the version package.json names (or a current one).
  */
-function runner(pm: PackageManager, pkg: PackageJson): string {
+function runner(pm: PackageManager, pkg: PackageJson, lock?: string): string {
   if (pm === 'npm') return 'npm run';
   if (pm === 'yarn') return 'yarn';
-  return `npx --yes ${pinned(pm, pkg)}${pm === 'bun' ? ' run' : ''}`;
+  return `npx --yes ${pinned(pm, pkg, lock)}${pm === 'bun' ? ' run' : ''}`;
 }
 
-function installCommand(pm: PackageManager, pkg: PackageJson): string {
+function installCommand(pm: PackageManager, pkg: PackageJson, lock?: string): string {
   if (pm === 'npm') return 'npm ci';
   if (pm === 'yarn') return 'yarn install --frozen-lockfile';
-  return `npx --yes ${pinned(pm, pkg)} install --frozen-lockfile`;
+  return `npx --yes ${pinned(pm, pkg, lock)} install --frozen-lockfile`;
 }
 
-function pinned(pm: 'pnpm' | 'bun', pkg: PackageJson): string {
+function pinned(pm: 'pnpm' | 'bun', pkg: PackageJson, lockVersion?: string): string {
   const version = new RegExp(`^${pm}@([\\w.-]+)`).exec(pkg.packageManager ?? '')?.[1];
-  return `${pm}@${version ?? 'latest'}`;
+  if (version !== undefined) return `${pm}@${version}`;
+  // No pin: the pnpm major that writes this lockfile format, so --frozen-lockfile can read it.
+  if (pm === 'pnpm' && lockVersion !== undefined) {
+    const major = PNPM_FOR_LOCKFILE[lockVersion.split('.')[0] ?? ''];
+    if (major !== undefined) return `pnpm@${major}`;
+  }
+  return `${pm}@latest`;
+}
+
+/** pnpm-lock.yaml's lockfileVersion (major) → a pnpm major that reads and writes it. */
+const PNPM_FOR_LOCKFILE: Record<string, string> = { '5': '7', '6': '8', '9': '10' };
+
+/** pnpm-lock.yaml's `lockfileVersion`, from the app's folder or a workspace root above it. */
+function pnpmLockVersion(dir: string): string | undefined {
+  for (let at = dir; ; at = dirname(at)) {
+    const text = readText(join(at, 'pnpm-lock.yaml'));
+    if (text !== '') return /^lockfileVersion:\s*['"]?([\d.]+)/m.exec(text)?.[1];
+    if (existsSync(join(at, '.git')) || dirname(at) === at) return undefined;
+  }
 }
 
 /**
@@ -317,6 +360,53 @@ function containerPort(service: ComposeService): number | undefined {
     if (Number.isInteger(port) && port > 0 && port < 65_536) return port;
   }
   return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Postgres and the app's variables
+// ---------------------------------------------------------------------------
+
+const POSTGRES_DRIVERS = [
+  'pg',
+  'postgres',
+  'pg-promise',
+  '@neondatabase/serverless',
+  '@vercel/postgres',
+  '@prisma/adapter-pg',
+];
+
+function findPostgres(dir: string, pkg: PackageJson): Detection['postgres'] {
+  const deps = { ...pkg.devDependencies, ...pkg.dependencies };
+  const prisma = /provider\s*=\s*"postgres(ql)?"/.test(readText(join(dir, 'prisma/schema.prisma')));
+  if (!prisma && !POSTGRES_DRIVERS.some((name) => name in deps)) return undefined;
+  const names = new Map<string, number>();
+  for (const file of sourceFiles(dir)) {
+    for (const match of readText(file).matchAll(
+      /process\.env\.([A-Z_]*(?:DATABASE|POSTGRES|PG|DB)[A-Z_]*URL)\b/g,
+    )) {
+      const name = match[1] ?? '';
+      names.set(name, (names.get(name) ?? 0) + 1);
+    }
+  }
+  for (const file of ['drizzle.config.ts', 'drizzle.config.js', 'prisma/schema.prisma']) {
+    const found = /env\(\s*"([A-Z_]+)"\s*\)|process\.env\.([A-Z_]+URL)/.exec(
+      readText(join(dir, file)),
+    );
+    const name = found?.[1] ?? found?.[2];
+    if (name !== undefined) names.set(name, (names.get(name) ?? 0) + 10);
+  }
+  const urlEnv = [...names].toSorted((a, b) => b[1] - a[1])[0]?.[0] ?? 'DATABASE_URL';
+  return { urlEnv };
+}
+
+function exampleVariables(dir: string): string[] {
+  const text = ['.env.example', '.env.sample', '.env.template']
+    .map((name) => readText(join(dir, name)))
+    .find((found) => found !== '');
+  if (text === undefined) return [];
+  return [...text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/gm)].map(
+    (m) => m[1] ?? '',
+  );
 }
 
 // ---------------------------------------------------------------------------

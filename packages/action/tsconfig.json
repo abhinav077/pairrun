@@ -5,5 +5,5 @@
     "outDir": "dist"
   },
   "include": ["src"],
-  "references": [{ "path": "../analysis" }, { "path": "../report" }]
+  "references": [{ "path": "../analysis" }, { "path": "../config" }, { "path": "../report" }]
 }

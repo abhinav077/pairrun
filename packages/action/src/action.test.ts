@@ -14,6 +14,7 @@ import {
   workflowCommand,
   writeOutputs,
 } from './index.js';
+import { appMode } from './app-mode.js';
 
 const analysisWith = (parts: Partial<ComparisonAnalysis>): ComparisonAnalysis => ({
   mode: 'full',
@@ -162,5 +163,21 @@ describe('step outputs', () => {
     const delimiter = first?.split('<<')[1] ?? '';
     expect(delimiter).toMatch(/^pairrun_[0-9a-f]{24}$/);
     expect(text).toBe(`result-dir<<${delimiter}\na\nexit-code=0\n${delimiter}\n`);
+  });
+});
+
+describe('appMode', () => {
+  it('says how the app starts, or unknown', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pairrun-mode-'));
+    const compose = join(dir, 'compose.yml');
+    writeFileSync(
+      compose,
+      'version: 1\napp:\n  compose: docker-compose.yml\n  service: web\n  port: 3000\nflows: [f.ts]\n',
+    );
+    const commands = join(dir, 'commands.yml');
+    writeFileSync(commands, 'version: 1\napp:\n  start: npm start\nflows: [f.ts]\n');
+    expect(appMode(compose)).toBe('compose');
+    expect(appMode(commands)).toBe('commands');
+    expect(appMode(join(dir, 'missing.yml'))).toBe('unknown');
   });
 });

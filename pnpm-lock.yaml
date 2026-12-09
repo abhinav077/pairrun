@@ -38,6 +38,9 @@ importers:
       '@pairrun/analysis':
         specifier: workspace:*
         version: link:../analysis
+      '@pairrun/config':
+        specifier: workspace:*
+        version: link:../config
       '@pairrun/report':
         specifier: workspace:*
         version: link:../report

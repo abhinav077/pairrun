@@ -16,15 +16,21 @@ import { build } from 'esbuild';
 
 const root = join(import.meta.dirname, '..');
 const out = join(root, '.npm-package');
-const read = (path) => JSON.parse(readFileSync(join(root, path), 'utf8'));
+interface PackageJson {
+  readonly version: string;
+  readonly dependencies: Record<string, string>;
+}
+const read = (path: string): PackageJson =>
+  JSON.parse(readFileSync(join(root, path), 'utf8')) as PackageJson;
 
 const cli = read('packages/cli/package.json');
 const runner = read('packages/runner/package.json');
 const probes = read('packages/probes/package.json');
+const { pg } = runner.dependencies;
 const external = {
-  '@playwright/test': runner.dependencies['@playwright/test'],
-  pg: runner.dependencies.pg,
-  'web-vitals': probes.dependencies['web-vitals'],
+  '@playwright/test': runner.dependencies['@playwright/test'] ?? '',
+  pg: pg ?? '',
+  'web-vitals': probes.dependencies['web-vitals'] ?? '',
 };
 
 rmSync(out, { recursive: true, force: true });

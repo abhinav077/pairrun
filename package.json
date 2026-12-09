@@ -8,7 +8,7 @@
   },
   "scripts": {
     "build": "tsc --build",
-    "typecheck": "tsc --build",
+    "typecheck": "tsc --build && tsc -p scripts",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
@@ -17,7 +17,7 @@
     "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test",
     "clean": "tsc --build --clean",
     "pairrun": "node packages/cli/dist/bin.js",
-    "build:npm": "node scripts/build-npm.mjs"
+    "build:npm": "node scripts/build-npm.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

@@ -1,0 +1,94 @@
+# Getting started
+
+From nothing to a first pairrun result on a pull request, in about 10 minutes plus your app's build time.
+
+## What you need
+
+- A web app in a GitHub repository that starts with one command and listens on a port given in `$PORT`. Plain commands (`npm start`) or Docker Compose both work.
+- If it has a database: Postgres 15 or newer, run from a Compose file.
+- Node 22.18 or newer on your machine, to run `npx pairrun`.
+- To try it locally (`doctor`, `compare`): Chrome (or `npx playwright install chromium`), and Docker if the app or its database runs in Compose.
+
+On GitHub, pairrun runs on the free `ubuntu-latest` machines. Public repositories don't pay for Actions minutes; private ones use their free monthly minutes, then pay.
+
+## 1. Run init
+
+In your repository (in the app's folder, if it's a monorepo):
+
+```bash
+npx pairrun init
+```
+
+It reads `package.json`, any Compose files, `playwright.config.*` and `lighthouserc.*`, shows what it found, and asks only what it couldn't work out: how to start the app, if that isn't clear, and when pairrun should run.
+
+It writes four files and never overwrites one without asking:
+
+| File                                    | What it is                                                                                                                        |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `pairrun.yml`                           | How to build, start and seed the app, and which flows to run. Your editor autocompletes it (the first line points at its schema). |
+| `.github/workflows/pairrun-measure.yml` | Runs on every PR: measures base and PR on one machine.                                                                            |
+| `.github/workflows/pairrun-report.yml`  | Runs after measure: posts the comment and the `pairrun` status.                                                                   |
+| `perf/home.spec.ts`                     | A starter flow: opens the home page.                                                                                              |
+
+Already using Lighthouse CI? `npx pairrun init --from-lhci` turns its URLs and start command into `pairrun.yml`.
+
+`npx pairrun init --yes` takes what it found and the defaults without asking (and leaves existing files alone).
+
+## 2. Check it with doctor (optional, recommended)
+
+```bash
+npx pairrun doctor
+```
+
+doctor checks `pairrun.yml` and the files it names, then tries a run: it builds and starts your working tree twice, as a real run would, runs each flow once, and checks that two copies of the same code give the same counts. Each problem comes with a code, a fix and a link to [the list of error codes](errors.md).
+
+`npx pairrun doctor --no-run` does only the quick checks.
+
+## 3. Write a real flow
+
+The starter flow only opens the home page. A flow is a plain Playwright test, and each `test.step` is measured on its own:
+
+```ts
+import { expect, test } from '@playwright/test';
+
+test('checkout', async ({ page }) => {
+  await test.step('open product', async () => {
+    await page.goto('/products/blue-mug');
+    await expect(page.getByRole('heading', { name: 'Blue mug' })).toBeVisible();
+  });
+  await test.step('add to cart', async () => {
+    await page.getByRole('button', { name: 'Add to cart' }).click();
+    await expect(page.getByText('1 item in your cart')).toBeVisible();
+  });
+});
+```
+
+Record one with `npx playwright codegen http://localhost:3000` while the app runs. List the file under `flows:` in `pairrun.yml`. For a page with nothing to click, `- url: /pricing` is enough.
+
+Wait for what the page shows (`toBeVisible()`), not for fixed times: a flow that fails now and then makes results inconclusive.
+
+## 4. Commit and open a pull request
+
+```bash
+git switch -c add-pairrun
+git add pairrun.yml .github/workflows/pairrun-*.yml perf/
+git commit -m "Add pairrun"
+git push -u origin add-pairrun
+gh pr create --fill
+```
+
+GitHub only runs the report workflow once it's on the default branch, so this first PR is special. pairrun runs in quick mode (counts only, a few minutes) and posts its own comment. The result is also on the run's summary page (Actions tab → pairrun measure → the run).
+
+Merge it. From the next PR on, every PR gets the full comparison: page speed, requests, errors, database queries and memory, with the changed line behind each problem.
+
+## 5. Later: let it block merges
+
+pairrun starts warn-only. When you trust its results on your app, follow [Warn-only, then blocking](../README.md#warn-only-then-blocking) in the README: about 20 runs to measure the noise, then `blocking: on`.
+
+## Removing it
+
+```bash
+npx pairrun uninstall
+```
+
+It removes the workflow files and `pairrun.yml`, and takes `pairrun` out of the required status checks if the GitHub CLI is logged in. Your flows stay.

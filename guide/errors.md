@@ -9,7 +9,7 @@ Every `pairrun` command ends with one of these. Scripts and AI agents can rely o
 | Code | Meaning                                                                                                           |
 | ---- | ----------------------------------------------------------------------------------------------------------------- |
 | 0    | Pass, or warnings only. For `doctor`: no errors (warnings are allowed).                                           |
-| 1    | A blocking regression (⛔): LCP, INP or CLS clearly worse, a new uncaught exception, or N+1 queries or API calls. |
+| 1    | A blocking regression (⛔): LCP or CLS clearly worse, a new uncaught exception, or N+1 queries or API calls.      |
 | 2    | Inconclusive: too noisy to tell, a flaky flow, or nothing could be measured.                                      |
 | 3    | pairrun itself failed. Not your app's fault; please open an issue with the message.                               |
 | 4    | A setup problem: a bad option, a `pairrun.yml` that doesn't parse, an unknown branch, or `doctor` found an error. |

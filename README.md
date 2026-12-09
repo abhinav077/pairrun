@@ -4,67 +4,61 @@ See what a pull request changes when your app actually runs.
 
 On every pull request, pairrun runs your app's real user flows on the base branch and on the PR, side by side on the same machine. It compares page speed, network calls, errors, database queries and memory, and posts one comment naming the line that caused each problem.
 
-**Status:** early development. Not ready to use yet.
+**Status:** V0. It works end to end on GitHub ([demo pull requests](https://github.com/abhinav077/pairrun-playground/pulls)). Its false-alarm rate is still being measured, so it starts warn-only.
 
-## Try it: compare two URLs
-
-The first working piece compares two running copies of a page. It needs Chrome: either Playwright's Chromium (`npx playwright install chromium`) or Google Chrome.
+## Quick start
 
 ```bash
-pnpm install
-pnpm build
-
-# Two copies of a tiny test page; the second one holds its main image back by 300 ms.
-PORT=3001 node examples/test-page/server.js &
-PORT=3002 DELAY_MS=300 node examples/test-page/server.js &
-
-pnpm pairrun compare --base-url http://localhost:3001 --pr-url http://localhost:3002 \
-  --flow examples/test-page/flow.ts --pairs 20
+npx pairrun init      # writes pairrun.yml, two workflow files and a starter flow
+npx pairrun doctor    # optional: checks the setup and tries a run here
 ```
 
-It prints `⛔ LCP regression … +300 ms`. Point both URLs at identical copies and it prints `✅ Pass` with the smallest change it could have caught. `node examples/test-page/aa-check.js` runs 50 identical comparisons and counts false alarms.
+Commit the new files and open a pull request. The first PR gets a quick result and a comment within a few minutes; from the next PR on, every PR gets the full comparison. [Getting started](guide/getting-started.md) walks through it, including how to write a real flow.
 
-A flow is a plain Playwright test file. Each `test(...)` is one flow. Flows can use `test`, `test.step`, `test.describe`, `test.use({ storageState })`, `expect`, and the `page`, `context`, `browser` and `baseURL` fixtures. The same file still runs with `npx playwright test`.
+## What it checks
 
-Requests to any other site get an empty answer, so a slow ad or widget can't make one side look slower; the comment lists the blocked sites. To let one through, add `--allow fonts.googleapis.com` (or `--allow '*.example.com'`); repeat it for more.
+- **Page speed** (LCP, FCP, TTFB, CLS, CPU time) with paired statistics: a regression must be clearly beyond the noise, and a "pass" means the change is provably small, not just "nothing found".
+- **Requests and errors** per flow step: new and duplicate requests, N+1 API calls, bigger downloads, lost caching, new console errors and exceptions.
+- **Database queries** (Postgres): more queries, and N+1 queries per step.
+- **Memory** that grows each time a flow repeats.
+- **The cause:** the changed line behind each problem, from stack traces, source maps and coverage.
 
-Exit codes: 0 pass, 1 blocking regression, 2 inconclusive, 3 pairrun error, 4 bad options, 130 stopped with Ctrl-C. Raw samples go to `.pairrun/`.
+The result is a PR comment and a `pairrun` status, plus the run's summary page, notes on the changed lines, and `pairrun-report.html` with a chart of every run. [How pairrun measures](guide/how-it-measures.md) explains each check.
 
-## Try it: compare two commits
+## Commands
 
-pairrun can also build two commits itself and run them side by side, as the GitHub Action does. The app needs a `pairrun.yml` that says how to build, start and seed it; the example shop has one. You need Docker and Chrome.
+| Command                                            | What it does                                                                                                                                                    |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pairrun init`                                     | Sets pairrun up: works out how your app builds and starts, writes `pairrun.yml`, the workflows and a starter flow. `--from-lhci` reuses a Lighthouse CI config. |
+| `pairrun doctor`                                   | Checks the setup and tries a run of your working tree. Every problem has a [code and a fix](guide/errors.md).                                                   |
+| `pairrun compare --base main`                      | Builds and compares two commits here, like the GitHub run. `--quick` for counts only, `--json` for scripts.                                                     |
+| `pairrun compare --base-url … --pr-url … --flow …` | Compares two running copies of an app, like two preview deploys.                                                                                                |
+| `pairrun calibrate-report <folder>`                | How noisy each metric is, from A/A runs.                                                                                                                        |
+| `pairrun uninstall`                                | Removes the files and the required `pairrun` check.                                                                                                             |
 
-```bash
-pnpm install && pnpm build
-pnpm pairrun compare --base main --pr my-branch --config examples/shop/pairrun.yml
+Exit codes: 0 pass or warnings, 1 blocking regression, 2 inconclusive, 3 pairrun error, 4 setup problem, 130 stopped. Local runs need Node 22.18+, Chrome, and Docker when the app or its database runs in Compose.
+
+## pairrun.yml
+
+```yaml
+version: 1
+app:
+  build: npm ci && npm run build
+  start: npm start # must listen on $PORT
+  ready: /healthz # polled until it answers 200
+  services: docker-compose.db.yml # backing services only (the database)
+  seed: npm run seed
+  database:
+    service: db # Postgres 15+
+flows:
+  - perf/checkout.spec.ts # plain Playwright tests; each test.step is measured
+  - url: /pricing # or a single page
+auth:
+  setup: perf/login.setup.ts # logs in once per side
+blocking: off # warn-only until you've measured the noise
 ```
 
-Base is where `my-branch` split off `main` (their merge base). pairrun checks both commits out into its cache folder, builds and starts each with its own database, runs the flows on both, and cleans up. The shop's README shows [the whole demo](examples/shop/README.md#compare-two-commits-with-pairrun), with a planted slow image.
-
-## Requests and errors, and quick mode
-
-Besides page speed, pairrun counts what each flow step does on the network and which errors its pages raise, and reports what the PR changed:
-
-- new, removed and duplicate requests, and N+1 API calls (5 or more `fetch` or XHR requests to one URL in a step where base made at most 1);
-- a step that downloads clearly more, text responses sent without compression, and a lost `Cache-Control` or `ETag` header;
-- new third-party domains;
-- new console errors, uncaught exceptions, unhandled promise rejections, 4xx and 5xx responses, and failed requests.
-
-These are exact counts, not statistics. Every `test.step` waits until the network has been quiet for half a second, so each request lands in the same step on every run. A finding is reported only if it shows in every PR run and in no base run (a new error: in at least half of the PR runs and no base run). N+1 API calls and uncaught exceptions block (⛔, exit code 1); the rest are warnings.
-
-`--quick` does only this: 3 runs per side, counts only, no timing. It takes about 2 minutes on the example shop, where a full run takes longer and also measures page speed.
-
-```bash
-pnpm pairrun compare --base main --pr my-branch --config examples/shop/pairrun.yml --quick
-```
-
-`run: { mode: quick }` in `pairrun.yml` makes quick the default, and `--full` overrides it. In quick mode each run's network file (HAR) is saved under `.pairrun/…/network/`; a full run saves them for its diagnostic runs. Cookies, `Authorization` headers, and any header or query parameter whose name contains `token`, `key`, `secret`, `session` or `auth` are removed (from URLs inside `Referer` and `Location` too), and bodies are never saved.
-
-## Memory growth
-
-After a full run, pairrun checks whether the PR keeps more JavaScript memory than base each time a flow repeats. It takes the flow marked `memory: true` in `pairrun.yml`, or else the first flow, and runs it 6 times in one page, 5 runs per side. Between loops it goes back to the start page by clicking the app's own link there, because a full page load would throw the memory away. After each loop it collects garbage and reads the JS heap. The growth per loop is the slope over loops 2 to 6.
-
-It only warns (⚠️), and only when the PR grows more than base in every pair, by at least 0.5 MB per loop. A PR growing less than 0.1 MB per loop always passes. If the flow can't stay in one page (no link back to where it starts, or a reload), the check is skipped with a note. `--no-memory` turns it off; quick mode skips it.
+To run the whole app with Docker Compose, use `compose: docker-compose.yml`, `service: web` and `port: 3000` instead of `build`, `start` and `services`. Editors autocomplete every key from [the JSON Schema](schema/pairrun.schema.json); `init` adds the line that links it. The [example shop's file](examples/shop/pairrun.yml) is a complete one.
 
 ## On GitHub
 
@@ -73,7 +67,7 @@ pairrun runs as two workflows:
 - **measure** (on every pull request) runs your flows on the PR's merge base and on the PR, alternating on one GitHub machine. It writes the full result to the run's summary page, puts a note on each changed line that caused a problem, and uploads the raw files (samples, traces, network files, screenshots) as the `pairrun-results` artifact. It runs the PR's code, so on fork PRs it only gets a read-only token.
 - **report** (when measure finishes) runs from your default branch and never runs the PR's code. It writes one comment on the PR and sets the `pairrun` commit status. It works for fork PRs too.
 
-Add both files to `.github/workflows/`. They call pairrun's own reusable workflows:
+`pairrun init` writes both files into `.github/workflows/`. They call pairrun's own reusable workflows:
 
 ```yaml
 # .github/workflows/pairrun-measure.yml
@@ -181,6 +175,21 @@ Both sides get them as environment variables, and the app never sees the reposit
 
 You can also use the Action directly (`uses: abhinav077/pairrun@main` after `actions/checkout` with `fetch-depth: 0`) to get the summary page and line notes without the comment.
 
+### Two preview deploys
+
+If every PR already gets a preview deploy, the Action can compare two running copies instead of building anything. There's no database probe, and the two apps may not run on the same machine, so expect more noise:
+
+```yaml
+- uses: actions/checkout@v6
+- uses: abhinav077/pairrun@main
+  with:
+    base-url: https://main.preview.example.com
+    pr-url: ${{ steps.deploy.outputs.url }}
+    flow: perf/checkout.spec.ts
+```
+
+`allow` lists third-party hosts not to block. For dependency-update PRs, see [Dependabot and Renovate](guide/dependabot.md).
+
 ## Example app
 
 [`examples/shop`](examples/shop) is a small Next.js and Postgres shop with nine performance bugs planted in it, each switched on with an environment variable: a slow image, a layout shift, a slow click, a duplicate request, N+1 queries, a console error, an uncaught error, a memory leak and a third-party script. pairrun's tests and demos run against it; [its README](examples/shop/README.md) explains how to run it and how to see each bug in DevTools.
@@ -199,13 +208,22 @@ pnpm pairrun compare --base-url http://localhost:3011 --pr-url http://localhost:
 
 It prints `⛔ LCP regression in "browse"`, and lists the swapped image requests.
 
+## More
+
+- [Getting started](guide/getting-started.md)
+- [How pairrun measures](guide/how-it-measures.md)
+- [Error codes and exit codes](guide/errors.md)
+- [pairrun, Lighthouse CI and perfgate](guide/comparison.md)
+- [Dependabot and Renovate](guide/dependabot.md)
+
 ## Development
 
 Needs Node 22.18+ and pnpm.
 
 ```bash
 pnpm install
-pnpm check
+pnpm check         # Prettier, ESLint, TypeScript, Vitest
+pnpm build:npm     # the npm package, in .npm-package/
 ```
 
 ## License

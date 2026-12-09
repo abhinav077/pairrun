@@ -84,7 +84,7 @@ describe('annotations (G12)', () => {
         line: 12,
         title: 'pairrun · likely cause (likely)',
         message:
-          'LCP regression in "browse": +300 ms (+300%). This changed line is the likely cause; the run\'s summary page has the details.',
+          'LCP regression in "browse": +300 ms (+300%).\nThis changed line is the likely cause; the run\'s summary page has the details.',
       },
       {
         level: 'warning',
@@ -92,15 +92,35 @@ describe('annotations (G12)', () => {
         line: 7,
         title: 'pairrun · likely cause (in your diff)',
         message:
-          'Duplicate request in "browse · open shop": GET /api/cart (1× → 2×). The browser saw it at src/components/CartLink.tsx:9. This changed line is the likely cause; the run\'s summary page has the details.',
+          'Duplicate request in "browse · open shop": GET /api/cart (1× → 2×). The browser saw it at src/components/CartLink.tsx:9.\nThis changed line is the likely cause; the run\'s summary page has the details.',
       },
     ]);
   });
 
-  it('sends at most 10 per level', () => {
+  it('gives problems on the same line one note', () => {
     const cause = { file: 'a.ts', line: 1, label: 'likely', how: 'words' } as const;
+    const notes = annotations(
+      analysisWith({
+        findings: [
+          finding({ flow: 'browse', cause }),
+          finding({ flow: 'checkout', cause }),
+          finding({ flow: 'checkout', cause }),
+          finding({ flow: 'login', verdict: 'regression', cause }),
+        ],
+      }),
+    );
+    expect(notes.map((n) => [n.level, n.message.split('\n').length])).toEqual([
+      ['error', 2],
+      ['warning', 3],
+    ]);
+  });
+
+  it('sends at most 10 per level', () => {
     const many = Array.from({ length: 15 }, (_, i) =>
-      finding({ subject: `GET /${String(i)}`, cause }),
+      finding({
+        subject: `GET /${String(i)}`,
+        cause: { file: 'a.ts', line: i + 1, label: 'likely', how: 'words' },
+      }),
     );
     const errors = many.map((f) => ({ ...f, verdict: 'regression' as const }));
     const notes = annotations(analysisWith({ findings: [...errors, ...many] }));

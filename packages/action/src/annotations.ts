@@ -1,11 +1,11 @@
 /**
  * Line notes on the PR's changed lines (spec G12): one GitHub annotation per
- * problem whose cause is a changed line, written as a workflow command
+ * changed line that caused a problem, written as a workflow command
  * (`::error file=…,line=…,title=…::message`) on the step's output. Needs no
  * write token, so it works on fork and Dependabot PRs too.
  */
 
-import { CAUSE_LABELS, type ComparisonAnalysis } from '@pairrun/analysis';
+import { CAUSE_LABELS, type Cause, type ComparisonAnalysis } from '@pairrun/analysis';
 import { problems } from '@pairrun/report';
 
 /** GitHub shows at most 10 of each level per step; pairrun sends no more (G12). */
@@ -21,29 +21,44 @@ export interface Annotation {
   readonly message: string;
 }
 
-/** The line notes for a comparison, most important first, at most 10 per level. */
+/**
+ * The line notes for a comparison, most important first, at most 10 per level. Problems on
+ * the same line share one note (one per level), which lists each of them on its own line:
+ * one changed line often causes the same problem in several flows.
+ */
 export function annotations(analysis: ComparisonAnalysis): Annotation[] {
-  const counts = { error: 0, warning: 0 };
-  const notes: Annotation[] = [];
+  const notes = new Map<string, { level: Annotation['level']; cause: Cause; lines: string[] }>();
   for (const problem of problems(analysis)) {
     const cause = problem.cause;
     if (cause === undefined) continue;
     const level = problem.verdict === 'regression' ? 'error' : 'warning';
-    if (counts[level] >= MAX_ANNOTATIONS_PER_LEVEL) continue;
-    counts[level] += 1;
+    const key = JSON.stringify([level, cause.file, cause.line]);
     const seen =
       cause.seen === undefined
         ? ''
         : ` The browser saw it at ${cause.seen.file}:${String(cause.seen.line)}.`;
-    notes.push({
+    const line = `${problem.text}.${seen}`;
+    const note = notes.get(key);
+    if (note === undefined) notes.set(key, { level, cause, lines: [line] });
+    else if (!note.lines.includes(line)) note.lines.push(line);
+  }
+  const counts = { error: 0, warning: 0 };
+  const shown: Annotation[] = [];
+  for (const { level, cause, lines } of notes.values()) {
+    if (counts[level] >= MAX_ANNOTATIONS_PER_LEVEL) continue;
+    counts[level] += 1;
+    shown.push({
       level,
       file: cause.file,
       line: cause.line,
       title: `pairrun · likely cause (${CAUSE_LABELS[cause.label]})`,
-      message: `${problem.text}.${seen} This changed line is the likely cause; the run's summary page has the details.`,
+      message: [
+        ...lines,
+        `This changed line is the likely cause; the run's summary page has the details.`,
+      ].join('\n'),
     });
   }
-  return notes;
+  return shown;
 }
 
 /** One annotation as a workflow command, escaped so its text can't end or forge the command. */

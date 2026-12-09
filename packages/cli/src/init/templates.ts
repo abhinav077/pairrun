@@ -5,7 +5,7 @@
  */
 
 /** The ref the stubs call pairrun's reusable workflows at (I10). */
-export const PAIRRUN_REF = 'main';
+export const PAIRRUN_REF = 'v1';
 export const SCHEMA_URL =
   'https://raw.githubusercontent.com/abhinav077/pairrun/main/schema/pairrun.schema.json';
 

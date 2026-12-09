@@ -27,7 +27,7 @@
 #     cancel-in-progress: true
 #   jobs:
 #     measure:
-#       uses: abhinav077/pairrun/.github/workflows/measure.yml@main
+#       uses: abhinav077/pairrun/.github/workflows/measure.yml@v1
 #       with:
 #         mode: ${{ inputs.mode }}
 #       secrets: inherit
@@ -85,7 +85,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # A reusable workflow can't name its own ref here: this follows pairrun's main branch (v1 from M12).
-      - uses: abhinav077/pairrun@main
+      - uses: abhinav077/pairrun@v1
         with:
           config: ${{ inputs.config }}
           mode: ${{ inputs.mode == 'aa' && 'full' || inputs.mode }}

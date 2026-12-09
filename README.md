@@ -91,7 +91,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   measure:
-    uses: abhinav077/pairrun/.github/workflows/measure.yml@main
+    uses: abhinav077/pairrun/.github/workflows/measure.yml@v1
     with:
       mode: ${{ inputs.mode }}
     secrets: inherit
@@ -113,8 +113,10 @@ concurrency:
   group: pairrun-report-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
 jobs:
   report:
-    uses: abhinav077/pairrun/.github/workflows/report.yml@main
+    uses: abhinav077/pairrun/.github/workflows/report.yml@v1
 ```
+
+`@v1` is a tag that moves with every 1.x release, so fixes arrive without editing these files; pin a commit SHA instead if you'd rather update by hand.
 
 Measure's inputs are `config`, `mode` (`quick`, `full` or `aa`), `pairs`, `memory`, `fail-on-regression`, `retention-days`, `cache`, `runs-on` and `timeout-minutes`. With `cache` on (the default) it keeps package downloads, Playwright's browser and base's build between runs, so a new push to the same PR doesn't build base again; Compose apps use Docker's build cache in GitHub's cache.
 
@@ -173,7 +175,7 @@ Both sides get them as environment variables, and the app never sees the reposit
 - **pairrun is not a security gate.** The measure job runs the PR's code, so a hostile PR could change its own numbers. The checks above stop it from doing more than that.
 - App logs never go into comments or summaries, only the run log, and run logs are public on public repos.
 
-You can also use the Action directly (`uses: abhinav077/pairrun@main` after `actions/checkout` with `fetch-depth: 0`) to get the summary page and line notes without the comment.
+You can also use the Action directly (`uses: abhinav077/pairrun@v1` after `actions/checkout` with `fetch-depth: 0`) to get the summary page and line notes without the comment.
 
 ### Two preview deploys
 
@@ -181,7 +183,7 @@ If every PR already gets a preview deploy, the Action can compare two running co
 
 ```yaml
 - uses: actions/checkout@v6
-- uses: abhinav077/pairrun@main
+- uses: abhinav077/pairrun@v1
   with:
     base-url: https://main.preview.example.com
     pr-url: ${{ steps.deploy.outputs.url }}

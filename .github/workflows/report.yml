@@ -19,7 +19,7 @@
 #     group: pairrun-report-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
 #   jobs:
 #     report:
-#       uses: abhinav077/pairrun/.github/workflows/report.yml@main
+#       uses: abhinav077/pairrun/.github/workflows/report.yml@v1
 name: pairrun report (reusable)
 
 on:
@@ -36,6 +36,6 @@ jobs:
     timeout-minutes: 10
     steps:
       # A reusable workflow can't name its own ref here: this follows pairrun's main branch (v1 from M12).
-      - uses: abhinav077/pairrun/report@main
+      - uses: abhinav077/pairrun/report@v1
         with:
           config: ${{ inputs.config }}

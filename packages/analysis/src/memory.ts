@@ -18,6 +18,7 @@
  * part of the Benjamini–Hochberg family (E5): one flow, one number, its own runs.
  */
 
+import type { Cause } from './causes.js';
 import { analyzePairs, ALPHA, seedFromString, threshold, type Interval } from '@pairrun/stats';
 
 import { median } from './median.js';
@@ -61,6 +62,8 @@ export interface MemoryResult {
   /** One-sided p that the PR grows more. */
   readonly pWorse: number;
   readonly verdict: 'warning' | 'pass' | 'inconclusive';
+  /** For a warning: a changed line that ran in the flow (F6, "likely"). */
+  readonly cause?: Cause;
 }
 
 export interface MemoryAnalysis {

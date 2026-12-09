@@ -29,6 +29,15 @@ export {
   type SettleOptions,
   type StepNetwork,
 } from './network-recorder.js';
+export type {
+  ErrorEvidence,
+  LcpElement,
+  LineRanges,
+  RequestEvidence,
+  RunEvidence,
+  SourceFrame,
+  StepEvidence,
+} from './evidence.js';
 export type { QueryCount, QueryMark, RequestWindow, RunQueries, StepQueries } from './queries.js';
 export { normalizeMessage } from './normalize-message.js';
 export { isSessionStatement, normalizeSql, sqlRoute } from './normalize-sql.js';

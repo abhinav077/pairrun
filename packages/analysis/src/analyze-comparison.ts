@@ -16,6 +16,7 @@
  * In quick mode (spec J6) only the counts are compared: no timing verdicts.
  */
 
+import type { Cause, FlowDiagnostics } from './causes.js';
 import type { RunMetrics } from '@pairrun/probes';
 import {
   analyzePairs,
@@ -125,6 +126,8 @@ export interface TimingResult {
   readonly verdict: Verdict;
   readonly pWorse: number;
   readonly pBetter: number;
+  /** For a regression or warning: the changed line it most likely came from (F2, F6). */
+  readonly cause?: Cause;
 }
 
 /**
@@ -185,6 +188,10 @@ export interface ComparisonAnalysis {
   readonly notes: readonly string[];
   /** Set when the PR's app failed before anything was measured (C1). */
   readonly appFailure?: AppFailure;
+  /** What got slower, per flow: the LCP element and each step's screenshots (F9). */
+  readonly diagnostics?: readonly FlowDiagnostics[];
+  /** Changed front-end files that no flow loaded: a note, not a verdict (spec 7). */
+  readonly notCovered?: readonly string[];
 }
 
 /**

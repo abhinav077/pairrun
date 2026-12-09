@@ -110,6 +110,8 @@ runs:
           echo "merge-base=$merge_base"
         } >> "$GITHUB_OUTPUT"
         mkdir -p ~/.cache/pairrun-action/builds
+        # For the download cache's key. (github.action_ref would be actions/cache's own ref there.)
+        echo "pairrun-lock=$(sha256sum "$GITHUB_ACTION_PATH/pnpm-lock.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
     # pairrun needs Node 22.18 or newer; the app's own Node is left alone when it's new enough.
     - name: 'pairrun: check Node'
@@ -136,7 +138,7 @@ runs:
           ~/.npm
           ~/.cache/yarn
           ~/.local/share/pnpm/store
-        key: pairrun-deps-${{ runner.os }}-${{ github.action_ref }}-${{ hashFiles('**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock') }}
+        key: pairrun-deps-${{ runner.os }}-${{ steps.refs.outputs.pairrun-lock }}-${{ hashFiles('**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock') }}
         restore-keys: |
           pairrun-deps-${{ runner.os }}-
     # C1: base's build, reused while the merge base stays the same (plain commands only).

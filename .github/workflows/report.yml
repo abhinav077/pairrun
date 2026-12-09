@@ -1,0 +1,41 @@
+# pairrun's report workflow, to call from a short stub in your repository
+# (spec I1, I10). It runs after the measure workflow, from your default
+# branch, never runs the PR's code, and writes the PR's comment and the
+# `pairrun` commit status, for fork PRs too.
+#
+# Stub (.github/workflows/pairrun-report.yml):
+#
+#   name: pairrun report
+#   on:
+#     workflow_run:
+#       workflows: [pairrun measure]
+#       types: [completed]
+#   permissions:
+#     pull-requests: write
+#     statuses: write
+#     actions: read
+#     contents: read
+#   concurrency:
+#     group: pairrun-report-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+#   jobs:
+#     report:
+#       uses: abhinav077/pairrun/.github/workflows/report.yml@main
+name: pairrun report (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: pairrun.yml's path, from the repository's top folder. Read from the default branch.
+        type: string
+        default: pairrun.yml
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # A reusable workflow can't name its own ref here: this follows pairrun's main branch (v1 from M12).
+      - uses: abhinav077/pairrun/report@main
+        with:
+          config: ${{ inputs.config }}

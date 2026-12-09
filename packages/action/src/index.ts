@@ -16,6 +16,16 @@ export {
   type GithubReport,
 } from './github.js';
 export {
+  REPORT_ARTIFACT,
+  REPORT_FILE,
+  REPORT_SCHEMA,
+  reportDir,
+  writeReportFile,
+  type ErrorReport,
+  type ReportFile,
+  type ResultReport,
+} from './report-file.js';
+export {
   errorSummary,
   jobSummary,
   MAX_SUMMARY_BYTES,

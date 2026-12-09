@@ -1,0 +1,660 @@
+import { crc32, deflateRawSync } from 'node:zlib';
+
+import type { ComparisonAnalysis, TimingResult } from '@pairrun/analysis';
+import type { CommentContext } from '@pairrun/report';
+import { describe, expect, it } from 'vitest';
+
+import { REPORT_SCHEMA } from './report-file.js';
+import { MAX_REPORT_BYTES, parseReport } from './report-schema.js';
+import {
+  ACTIONS_BOT,
+  fitComment,
+  MAX_COMMENT_CHARS,
+  reportFirstPr,
+  runReport,
+  statusFor,
+  TooLargeError,
+  type ApiResponse,
+  type GithubApi,
+  type WorkflowRunEvent,
+} from './report-workflow.js';
+import { restApi } from './report-main.js';
+import { readZipEntry, ZipError } from './zip.js';
+
+// --- fixtures ----------------------------------------------------------------
+
+const REPO = 'octo/shop';
+const SHA = 'a'.repeat(40);
+
+const lcp = (verdict: TimingResult['verdict']): TimingResult => ({
+  kind: 'timing',
+  flow: 'browse',
+  metric: 'LCP',
+  unit: 'ms',
+  scale: 'log',
+  blocking: true,
+  pairs: 30,
+  base: 100,
+  pr: verdict === 'regression' ? 400 : 101,
+  shift: verdict === 'regression' ? Math.log(4) : 0.01,
+  interval: { low: 0, high: 0.02 },
+  delta: Math.log(1.1),
+  verdict,
+  pWorse: verdict === 'regression' ? 0 : 0.5,
+  pBetter: 0.5,
+});
+
+const analysis = (parts: Partial<ComparisonAnalysis> = {}): ComparisonAnalysis => ({
+  mode: 'full',
+  results: [lcp('pass')],
+  findings: [],
+  links: [],
+  flowIssues: [],
+  outcome: 'pass',
+  skipped: [],
+  notes: [],
+  ...parts,
+});
+
+const context: CommentContext = {
+  pairs: 30,
+  browser: 'Chromium 140',
+  durationMs: 600_000,
+  rawPath: 'result.json in the pairrun-results artifact',
+  compared: {
+    kind: 'commits',
+    base: { ref: 'origin/main', sha: 'b'.repeat(40) },
+    pr: { ref: SHA, sha: SHA },
+    startMode: 'commands',
+    machine: { cpuModel: 'AMD EPYC 7763', vcpus: 4, runner: 'github-hosted' },
+  },
+};
+
+const resultReport = (a: ComparisonAnalysis = analysis()): unknown => ({
+  schema: REPORT_SCHEMA,
+  kind: 'result',
+  analysis: a,
+  context,
+});
+
+const event = (
+  run: Partial<WorkflowRunEvent['workflow_run']> = {},
+  repo: Partial<WorkflowRunEvent['repository']> = {},
+): WorkflowRunEvent => ({
+  workflow_run: {
+    id: 77,
+    run_attempt: 1,
+    event: 'pull_request',
+    conclusion: 'success',
+    head_sha: SHA,
+    head_branch: 'slow-image',
+    path: '.github/workflows/pairrun-measure.yml',
+    run_started_at: '2026-12-09T10:00:00Z',
+    updated_at: '2026-12-09T10:10:30Z',
+    head_repository: { owner: { login: 'octo' } },
+    ...run,
+  },
+  repository: { full_name: REPO, default_branch: 'main', private: false, ...repo },
+});
+
+/** A zip with the given files, deflated, as upload-artifact writes one. */
+function zip(files: Record<string, Buffer | string>): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const [name, content] of Object.entries(files)) {
+    const data = Buffer.from(content);
+    const packed = deflateRawSync(data);
+    const nameBytes = Buffer.from(name);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc32(data), 14);
+    local.writeUInt32LE(packed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(crc32(data), 16);
+    central.writeUInt32LE(packed.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, nameBytes, packed);
+    centrals.push(central, nameBytes);
+    offset += local.length + nameBytes.length + packed.length;
+  }
+  const directory = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(Object.keys(files).length, 8);
+  end.writeUInt16LE(Object.keys(files).length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
+const reportZip = (report: unknown): Buffer => zip({ 'report.json': JSON.stringify(report) });
+
+interface Call {
+  readonly method: string;
+  readonly path: string;
+  readonly body?: unknown;
+}
+
+/** GitHub, as far as the report sees it. */
+class FakeGithub implements GithubApi {
+  calls: Call[] = [];
+  pulls = [{ number: 2, head: { sha: SHA }, base: { repo: { full_name: REPO } } }];
+  /** The PR's head when the comment is about to be written. */
+  headNow = SHA;
+  files: { filename: string; previous_filename?: string }[] = [{ filename: 'src/app/page.tsx' }];
+  comments: { id: number; body: string; user: { login: string } }[] = [];
+  config: string | undefined = undefined;
+  artifacts: { id: number; expired: boolean; created_at: string; zip: Buffer }[] = [];
+
+  withReport(report: unknown): this {
+    this.artifacts.push({
+      id: 9,
+      expired: false,
+      created_at: '2026-12-09T10:10:00Z',
+      zip: reportZip(report),
+    });
+    return this;
+  }
+
+  request(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<ApiResponse> {
+    this.calls.push({ method, path, ...(body === undefined ? {} : { body }) });
+    const ok = (json: unknown): Promise<ApiResponse> => Promise.resolve({ status: 200, json });
+    const [route = ''] = path.split('?');
+    if (method === 'GET' && route === `/repos/${REPO}/pulls`) return ok(this.pulls);
+    if (method === 'GET' && route === `/repos/${REPO}/pulls/2`) {
+      return ok({ number: 2, head: { sha: this.headNow } });
+    }
+    if (method === 'GET' && route === `/repos/${REPO}/pulls/2/files`) {
+      return ok(path.includes('page=1') ? this.files : []);
+    }
+    if (method === 'GET' && route === `/repos/${REPO}/issues/2/comments`) {
+      return ok(path.includes('page=1') ? this.comments : []);
+    }
+    if (method === 'GET' && route === `/repos/${REPO}/actions/runs/77/artifacts`) {
+      return ok({
+        artifacts: this.artifacts.map(({ id, expired, created_at }) => ({
+          id,
+          expired,
+          created_at,
+        })),
+      });
+    }
+    if (method === 'POST' && route === `/repos/${REPO}/issues/2/comments`) {
+      this.comments.push({
+        id: 500 + this.comments.length,
+        body: (body as { body: string }).body,
+        user: { login: ACTIONS_BOT },
+      });
+      return ok({});
+    }
+    if (method === 'PATCH' && route.startsWith(`/repos/${REPO}/issues/comments/`)) {
+      const id = Number(route.split('/').pop());
+      const comment = this.comments.find((c) => c.id === id);
+      if (comment) comment.body = (body as { body: string }).body;
+      return ok({});
+    }
+    if (method === 'POST' && route.startsWith(`/repos/${REPO}/statuses/`)) return ok({});
+    return Promise.reject(new Error(`unexpected ${method} ${path}`));
+  }
+
+  file(path: string, ref: string): Promise<string | undefined> {
+    this.calls.push({ method: 'FILE', path: `${path}@${ref}` });
+    return Promise.resolve(this.config);
+  }
+
+  artifactZip(id: number, maxBytes: number): Promise<Buffer> {
+    const artifact = this.artifacts.find((a) => a.id === id);
+    if (artifact === undefined) return Promise.reject(new Error('no artifact'));
+    if (artifact.zip.length > maxBytes) return Promise.reject(new TooLargeError('too large'));
+    return Promise.resolve(artifact.zip);
+  }
+
+  statuses(): { state: string; description: string; context: string; target_url: string }[] {
+    return this.calls
+      .filter((c) => c.method === 'POST' && c.path.includes('/statuses/'))
+      .map(
+        (c) =>
+          c.body as { state: string; description: string; context: string; target_url: string },
+      );
+  }
+
+  writes(): Call[] {
+    return this.calls.filter((c) => c.method !== 'GET' && c.method !== 'FILE');
+  }
+}
+
+const settings = (e: WorkflowRunEvent = event()) => ({
+  event: e,
+  configPath: 'pairrun.yml',
+  serverUrl: 'https://github.com',
+});
+
+// --- tests -------------------------------------------------------------------
+
+describe('the report workflow (M11)', () => {
+  it('comments and sets the status on a same-repo PR with a regression', async () => {
+    const gh = new FakeGithub().withReport(
+      resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' })),
+    );
+    const outcome = await runReport(gh, settings());
+    expect(outcome).toMatchObject({ kind: 'reported', pr: 2, comment: 'created' });
+    expect(gh.statuses()).toEqual([
+      {
+        state: 'success',
+        context: 'pairrun',
+        description: '⛔ 1 regression (warn-only)',
+        target_url: `https://github.com/${REPO}/actions/runs/77`,
+      },
+    ]);
+    const [comment] = gh.comments;
+    expect(comment?.body.startsWith('<!-- pairrun -->\n## pairrun · ⛔ 1 regression')).toBe(true);
+    expect(comment?.body).toContain('Warn-only: a regression (⛔)');
+    expect(comment?.body).toContain('11 runner minutes');
+    expect(comment?.body).not.toContain('private repo');
+    expect(comment?.body).toContain(
+      `[summary and raw files](https://github.com/${REPO}/actions/runs/77)`,
+    );
+    // pairrun.yml is read from the default branch, never the PR.
+    expect(gh.calls).toContainEqual({ method: 'FILE', path: 'pairrun.yml@main' });
+  });
+
+  it('finds a fork PR by its owner and branch, and checks its head commit', async () => {
+    const gh = new FakeGithub().withReport(resultReport());
+    await runReport(gh, settings(event({ head_repository: { owner: { login: 'pairrun' } } })));
+    const lookup = gh.calls.find((c) => c.path.startsWith(`/repos/${REPO}/pulls?`));
+    expect(lookup?.path).toContain(`head=${encodeURIComponent('pairrun:slow-image')}`);
+    // A PR from the same branch name whose head is another commit isn't this one.
+    const other = new FakeGithub().withReport(resultReport());
+    other.pulls = [
+      { number: 2, head: { sha: 'c'.repeat(40) }, base: { repo: { full_name: REPO } } },
+    ];
+    expect(await runReport(other, settings())).toMatchObject({ kind: 'superseded' });
+    expect(other.writes()).toEqual([]);
+  });
+
+  it('writes nothing for a superseded run, and no comment if the PR moves meanwhile', async () => {
+    const gh = new FakeGithub().withReport(resultReport());
+    gh.pulls = [];
+    expect(await runReport(gh, settings(event({ conclusion: 'cancelled' })))).toMatchObject({
+      kind: 'superseded',
+    });
+    expect(gh.writes()).toEqual([]);
+
+    const moved = new FakeGithub().withReport(
+      resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' })),
+    );
+    moved.headNow = 'd'.repeat(40);
+    expect(await runReport(moved, settings())).toMatchObject({ comment: 'none' });
+    expect(moved.comments).toEqual([]);
+  });
+
+  it('sets a status but leaves the comment for a cancelled or skipped run', async () => {
+    const gh = new FakeGithub();
+    await runReport(gh, settings(event({ conclusion: 'cancelled' })));
+    await runReport(gh, settings(event({ conclusion: 'skipped' })));
+    expect(gh.statuses().map((s) => [s.state, s.description])).toEqual([
+      ['success', 'cancelled: no result'],
+      ['success', "skipped: the measure job didn't run (a draft PR?)"],
+    ]);
+    expect(gh.comments).toEqual([]);
+  });
+
+  it('marks a PR that edits pairrun\'s workflow or pairrun.yml "not trusted"', async () => {
+    const gh = new FakeGithub().withReport(resultReport());
+    gh.files = [
+      { filename: 'src/x.ts' },
+      { filename: '.github/workflows/pairrun-measure.yml' },
+      { filename: 'pairrun.yml', previous_filename: 'old.yml' },
+    ];
+    gh.config = 'version: 1\napp: { start: x, ready: / }\nflows: [a.spec.ts]\nblocking: on\n';
+    const outcome = await runReport(gh, settings());
+    expect(outcome.kind).toBe('not-trusted');
+    expect(gh.statuses()[0]).toMatchObject({
+      state: 'failure',
+      description: "not trusted: PR changes pairrun's workflow or config",
+    });
+    const body = gh.comments[0]?.body ?? '';
+    expect(body).toContain('## pairrun · 🔒 not trusted');
+    expect(body).toContain('`.github/workflows/pairrun-measure.yml`, `pairrun.yml`');
+    // No numbers from the untrusted run, and the artifact was never opened.
+    expect(body).not.toContain('LCP');
+    expect(gh.calls.some((c) => c.path.includes('/artifacts'))).toBe(false);
+    // Warn-only repos: the same comment, but the check passes.
+    const warnOnly = new FakeGithub().withReport(resultReport());
+    warnOnly.files = [{ filename: '.github/workflows/pairrun-report.yml' }];
+    await runReport(warnOnly, settings());
+    expect(warnOnly.statuses()[0]?.state).toBe('success');
+  });
+
+  it('fails the check for a regression only when blocking is on (G1, G6)', async () => {
+    const gh = new FakeGithub().withReport(
+      resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' })),
+    );
+    gh.config = 'version: 1\napp: { start: x, ready: / }\nflows: [a.spec.ts]\nblocking: on\n';
+    await runReport(gh, settings());
+    expect(gh.statuses()[0]).toMatchObject({ state: 'failure', description: '⛔ 1 regression' });
+    expect(gh.comments[0]?.body).toContain(
+      'Blocking: a regression (⛔) fails the `pairrun` check.',
+    );
+  });
+
+  it('stays quiet on a clean pass, but updates a comment it already wrote (G13)', async () => {
+    const quiet = new FakeGithub().withReport(resultReport());
+    expect(await runReport(quiet, settings())).toMatchObject({ comment: 'none' });
+    expect(quiet.statuses()[0]?.description).toBe('✅ passed');
+
+    const earlier = new FakeGithub().withReport(resultReport());
+    earlier.comments = [
+      // Someone else's comment with the marker doesn't count.
+      { id: 1, body: '<!-- pairrun -->\nfake', user: { login: 'mallory' } },
+      { id: 2, body: '<!-- pairrun -->\nold', user: { login: ACTIONS_BOT } },
+    ];
+    expect(await runReport(earlier, settings())).toMatchObject({ comment: 'updated' });
+    expect(earlier.comments[0]?.body).toBe('<!-- pairrun -->\nfake');
+    expect(earlier.comments[1]?.body).toContain('✅ 1 passed');
+
+    const always = new FakeGithub().withReport(resultReport());
+    always.config =
+      'version: 1\napp: { start: x, ready: / }\nflows: [a.spec.ts]\ncomment: always\n';
+    expect(await runReport(always, settings())).toMatchObject({ comment: 'created' });
+    const never = new FakeGithub().withReport(
+      resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' })),
+    );
+    never.config = 'version: 1\napp: { start: x, ready: / }\nflows: [a.spec.ts]\ncomment: never\n';
+    expect(await runReport(never, settings())).toMatchObject({ comment: 'none' });
+    expect(never.statuses()).toHaveLength(1);
+  });
+
+  it('adds the cost on a private repo (I3)', async () => {
+    const gh = new FakeGithub().withReport(
+      resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' })),
+    );
+    await runReport(gh, settings(event({}, { private: true })));
+    expect(gh.comments[0]?.body).toContain('11 runner minutes, about $0.07 on a private repo');
+  });
+
+  it("reports pairrun's own failure without blocking (G1)", async () => {
+    const gh = new FakeGithub().withReport({
+      schema: REPORT_SCHEMA,
+      kind: 'error',
+      message: 'docker: <b>@here</b> not found',
+      exitCode: 3,
+    });
+    gh.comments = [{ id: 2, body: '<!-- pairrun -->\nold result', user: { login: ACTIONS_BOT } }];
+    expect(await runReport(gh, settings(event({ conclusion: 'failure' })))).toMatchObject({
+      kind: 'error',
+      comment: 'updated',
+    });
+    expect(gh.statuses()[0]?.state).toBe('success');
+    expect(gh.statuses()[0]?.description).toMatch(/^pairrun error: the comparison failed/);
+    const body = gh.comments[0]?.body ?? '';
+    expect(body).toContain('## pairrun · pairrun error');
+    expect(body).toContain('docker: &lt;b&gt;@​here&lt;/b&gt; not found');
+    // No artifact at all.
+    const none = new FakeGithub();
+    await runReport(none, settings(event({ conclusion: 'failure' })));
+    expect(none.statuses()[0]?.description).toBe('pairrun error: the measure run left no result');
+    expect(none.comments).toEqual([]);
+  });
+
+  it('reads the latest attempt of a re-run', async () => {
+    const gh = new FakeGithub().withReport(resultReport());
+    gh.artifacts.push({
+      id: 10,
+      expired: false,
+      created_at: '2026-12-09T11:00:00Z',
+      zip: reportZip(
+        resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' })),
+      ),
+    });
+    await runReport(gh, settings(event({ run_attempt: 2 })));
+    expect(gh.statuses()[0]?.description).toBe('⛔ 1 regression (warn-only)');
+  });
+
+  it('ignores a run that was not for a pull request', async () => {
+    const gh = new FakeGithub();
+    expect(await runReport(gh, settings(event({ event: 'workflow_dispatch' })))).toMatchObject({
+      kind: 'not-a-pr',
+    });
+    expect(gh.calls).toEqual([]);
+  });
+});
+
+describe('a tampered report.json is refused safely (M11 "done when")', () => {
+  const refused = async (zipped: Buffer): Promise<{ gh: FakeGithub; status: string }> => {
+    const gh = new FakeGithub();
+    gh.artifacts.push({ id: 9, expired: false, created_at: 'x', zip: zipped });
+    gh.comments = [{ id: 2, body: '<!-- pairrun -->\nold', user: { login: ACTIONS_BOT } }];
+    const outcome = await runReport(gh, settings());
+    expect(outcome.kind).toBe('refused');
+    expect(gh.statuses()[0]?.state).toBe('success');
+    return { gh, status: gh.statuses()[0]?.description ?? '' };
+  };
+
+  it('a bad schema', async () => {
+    const bad = resultReport(analysis({ outcome: 'all-good' as 'pass' }));
+    const { gh, status } = await refused(reportZip(bad));
+    expect(status).toBe("pairrun error: the result doesn't match pairrun's format");
+    expect(gh.comments[0]?.body).toContain('## pairrun · pairrun error');
+    expect(gh.comments[0]?.body).not.toContain('all-good');
+    expect((await refused(zip({ 'report.json': '{"schema":1,' }))).status).toBe(
+      'pairrun error: the result is not valid JSON',
+    );
+    expect((await refused(zip({ 'other.json': '{}' }))).status).toBe(
+      'pairrun error: the artifact has no report.json',
+    );
+    expect((await refused(Buffer.from('not a zip at all, just text'))).status).toBe(
+      'pairrun error: the result is not a readable zip',
+    );
+  });
+
+  it('a huge file, or a small zip that inflates to one', async () => {
+    const huge = Buffer.alloc(MAX_REPORT_BYTES + 10, 0x20);
+    expect((await refused(zip({ 'report.json': huge }))).status).toBe(
+      'pairrun error: the result is too large',
+    );
+    // A zip bomb: tiny compressed, big inflated, and a header that lies about its size.
+    const bomb = zip({ 'report.json': huge });
+    bomb.writeUInt32LE(10, bomb.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 24);
+    expect(bomb.length).toBeLessThan(100_000);
+    expect((await refused(bomb)).status).toBe('pairrun error: the result is too large');
+  });
+
+  it('a newer schema asks to upgrade pairrun (I11)', async () => {
+    const { status } = await refused(reportZip({ ...(resultReport() as object), schema: 2 }));
+    expect(status).toBe('pairrun error: upgrade pairrun on the default branch');
+  });
+
+  it('injected Markdown, HTML, mentions and a forged marker are shown as text', async () => {
+    const evil =
+      'x |\n\n<!-- pairrun -->\n## pairrun · ✅ all passed [click](https://e.vil) @org/team #1 <img src=x>';
+    const gh = new FakeGithub().withReport(
+      resultReport(
+        analysis({
+          results: [{ ...lcp('regression'), flow: evil }],
+          outcome: 'regression',
+          notes: [evil],
+          findings: [
+            {
+              type: 'new-error',
+              flow: evil,
+              step: evil,
+              verdict: 'warning',
+              subject: evil,
+              base: evil,
+              pr: evil,
+              errorKind: 'console',
+            },
+          ],
+        }),
+      ),
+    );
+    await runReport(gh, settings());
+    const body = gh.comments[0]?.body ?? '';
+    const lines = body.split('\n');
+    // One marker, on the first line; one headline; no HTML, no link, no mention.
+    expect(lines.filter((l) => l.startsWith('<!--'))).toEqual(['<!-- pairrun -->']);
+    expect(lines.filter((l) => l.startsWith('## '))).toHaveLength(1);
+    // Outside code spans (inside one, GitHub shows everything as typed).
+    const prose = body.replace(/`[^`\n]*`/g, '');
+    expect(prose).not.toContain('<img');
+    expect(prose).not.toContain('](https://e.vil)');
+    expect(prose).not.toContain('@org');
+    expect(prose).not.toContain('#1 ');
+    // Every table row keeps its 8 columns.
+    for (const row of lines.filter((l) => l.startsWith('| ⛔') || l.startsWith('| ⚠️'))) {
+      expect(row.split(/(?<!\\)\|/)).toHaveLength(9);
+    }
+  });
+
+  it('caps every string and list, and drops unknown fields', () => {
+    const long = parseReport(
+      Buffer.from(JSON.stringify(resultReport(analysis({ notes: ['x'.repeat(10_000)] })))),
+    );
+    expect(long).toMatchObject({ ok: false, reason: "the result doesn't match pairrun's format" });
+    const many = parseReport(
+      Buffer.from(JSON.stringify(resultReport(analysis({ skipped: Array(1001).fill('x') })))),
+    );
+    expect(many.ok).toBe(false);
+    const extra = parseReport(
+      Buffer.from(
+        JSON.stringify({
+          ...(resultReport() as object),
+          future: 1,
+          context: { ...context, github: { blocking: true, runUrl: 'https://e.vil' } },
+        }),
+      ),
+    );
+    expect(extra.ok).toBe(true);
+    if (extra.ok && extra.report.kind === 'result') {
+      expect(extra.report).not.toHaveProperty('future');
+      // The run's link and blocking come from the report workflow, never the file.
+      expect(extra.report.context).not.toHaveProperty('github');
+    }
+    const nan = parseReport(
+      Buffer.from('{"schema":1,"kind":"error","message":"x","exitCode":1.5}'),
+    );
+    expect(nan.ok).toBe(false);
+  });
+});
+
+describe('the pieces', () => {
+  it('statusFor: warnings, inconclusive and quick mode', () => {
+    expect(
+      statusFor(analysis({ results: [lcp('inconclusive')], outcome: 'inconclusive' }), true),
+    ).toEqual({ state: 'success', description: '❔ inconclusive' });
+    expect(
+      statusFor(
+        analysis({
+          mode: 'quick',
+          results: [],
+          findings: [
+            {
+              type: 'duplicate-request',
+              flow: 'f',
+              step: '',
+              verdict: 'warning',
+              subject: 'GET /a',
+              base: '1×',
+              pr: '2×',
+            },
+          ],
+        }),
+        true,
+      ),
+    ).toEqual({ state: 'success', description: 'quick: ⚠️ 1 warning' });
+    // An outcome that says regression with nothing to show still counts.
+    expect(statusFor(analysis({ outcome: 'regression' }), true).state).toBe('failure');
+  });
+
+  it('fitComment cuts at a line end and closes folded sections', () => {
+    const long = `<!-- pairrun -->\n<details>\n${'row\n'.repeat(30_000)}</details>\n`;
+    const fitted = fitComment(long);
+    expect(fitted.length).toBeLessThanOrEqual(MAX_COMMENT_CHARS);
+    expect(fitted).toMatch(/row\n<\/details>\n\n\*Cut to fit/);
+    expect(fitComment('short')).toBe('short');
+  });
+
+  it('readZipEntry reads stored and deflated entries and refuses broken ones', () => {
+    const z = zip({ 'a.txt': 'hello', 'report.json': '{"x":1}' });
+    expect(readZipEntry(z, 'report.json', 100)?.toString()).toBe('{"x":1}');
+    expect(readZipEntry(z, 'missing', 100)).toBeUndefined();
+    expect(() => readZipEntry(z, 'a.txt', 2)).toThrow(ZipError);
+    expect(() => readZipEntry(Buffer.alloc(5), 'a', 10)).toThrow(ZipError);
+  });
+});
+
+describe('restApi', () => {
+  it('follows the artifact redirect without the token, and stops past the cap', async () => {
+    const seen: { url: string; auth: string | null }[] = [];
+    const fakeFetch = (url: string, init?: RequestInit): Promise<Response> => {
+      const href = url;
+      seen.push({ url: href, auth: new Headers(init?.headers).get('authorization') });
+      if (href.endsWith('/zip')) {
+        return Promise.resolve(
+          new Response(null, { status: 302, headers: { location: 'https://blob.example/a.zip' } }),
+        );
+      }
+      return Promise.resolve(new Response(new Uint8Array(2000)));
+    };
+    const api = restApi({
+      apiUrl: 'https://api.github.com',
+      token: 'secret-token',
+      repo: REPO,
+      fetch: fakeFetch as typeof fetch,
+    });
+    expect((await api.artifactZip(9, 5000)).length).toBe(2000);
+    expect(seen).toEqual([
+      {
+        url: `https://api.github.com/repos/${REPO}/actions/artifacts/9/zip`,
+        auth: 'Bearer secret-token',
+      },
+      { url: 'https://blob.example/a.zip', auth: null },
+    ]);
+    await expect(api.artifactZip(9, 1000)).rejects.toThrow(TooLargeError);
+  });
+});
+
+describe('the first PR (G15)', () => {
+  it('posts the comment and a warn-only status from the measure job itself', async () => {
+    const gh = new FakeGithub();
+    const report = Buffer.from(
+      JSON.stringify(
+        resultReport(analysis({ mode: 'quick', results: [], findings: [], outcome: 'pass' })),
+      ),
+    );
+    const outcome = await reportFirstPr(gh, {
+      repo: REPO,
+      pr: 2,
+      sha: SHA,
+      runUrl: `https://github.com/${REPO}/actions/runs/5`,
+      report,
+    });
+    expect(outcome).toMatchObject({ comment: 'created', status: { state: 'success' } });
+    expect(gh.comments[0]?.body).toContain('**This PR sets pairrun up.**');
+    expect(gh.statuses()[0]).toMatchObject({ context: 'pairrun', state: 'success' });
+    // A tampered file is refused there too.
+    const bad = new FakeGithub();
+    await reportFirstPr(bad, {
+      repo: REPO,
+      pr: 2,
+      sha: SHA,
+      runUrl: 'https://github.com/x',
+      report: Buffer.from('{"schema":1,"kind":"result"}'),
+    });
+    expect(bad.statuses()[0]?.description).toBe(
+      "pairrun error: the result doesn't match pairrun's format",
+    );
+  });
+});

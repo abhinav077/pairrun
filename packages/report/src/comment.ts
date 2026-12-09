@@ -39,6 +39,20 @@ export interface CommentContext {
   readonly compared: ComparedUrls | ComparedCommits;
   /** Other sites the pages asked for, answered with an empty 204 on both sides (C12). */
   readonly blockedHosts?: readonly string[];
+  /** Added by the report workflow (G1, G6, I3): how the result is used on the PR. */
+  readonly github?: GithubContext;
+}
+
+export interface GithubContext {
+  /** pairrun.yml's `blocking` on the default branch (G6). */
+  readonly blocking: boolean;
+  /** The measure run's page: its summary and raw files. */
+  readonly runUrl?: string;
+  /** The measure run's runner minutes, and on a private repo their approximate cost (I3). */
+  readonly minutes?: number;
+  readonly costUsd?: number;
+  /** The PR that adds pairrun (G15): measured with its own pairrun.yml, in quick mode. */
+  readonly firstPr?: boolean;
 }
 
 export interface ComparedUrls {
@@ -90,6 +104,12 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   visible.sort((a, b) => a.order - b.order);
 
   const lines: string[] = [COMMENT_MARKER, `## ${headline(analysis)}`, ''];
+  if (context.github?.firstPr === true) {
+    lines.push(
+      "**This PR sets pairrun up.** pairrun's workflows aren't on the default branch yet, so this run used the PR's own `pairrun.yml`, in quick mode, and posted this comment itself. From the next PR on, pairrun measures as usual.",
+      '',
+    );
+  }
   if (analysis.mode === 'quick' && analysis.appFailure === undefined) {
     const counted = hasQueries(analysis)
       ? 'Requests, errors and database queries'
@@ -681,9 +701,25 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
       "Database queries are counted per flow step from Postgres's statement log; a query's shape is its text with the values stripped. The time after a count (`24× · 14 ms`) is how long those queries kept the page waiting: each query's own time plus the wait until the next one, up to 10 ms.",
     );
   }
-  lines.push(
-    `Took ${formatDuration(context.durationMs)}${context.rawPath === undefined ? '' : ` · raw samples: \`${escapeCode(context.rawPath)}\``}`,
-  );
+  const github = context.github;
+  if (github !== undefined) {
+    lines.push(
+      github.blocking
+        ? 'Blocking: a regression (⛔) fails the `pairrun` check.'
+        : "Warn-only: a regression (⛔) is reported but doesn't fail the `pairrun` check. Run-to-run noise on this repo isn't calibrated yet; pairrun's README says how.",
+    );
+  }
+  const took = [`Took ${formatDuration(context.durationMs)}`];
+  if (github?.minutes !== undefined) {
+    const cost =
+      github.costUsd === undefined ? '' : `, about $${github.costUsd.toFixed(2)} on a private repo`;
+    took.push(`${plural(github.minutes, 'runner minute')}${cost}`);
+  }
+  if (context.rawPath !== undefined) took.push(`raw samples: \`${escapeCode(context.rawPath)}\``);
+  if (github?.runUrl !== undefined) {
+    took.push(`[summary and raw files](${github.runUrl})`, 'Re-run from the Actions tab');
+  }
+  lines.push(took.join(' · '));
   return lines;
 }
 
@@ -763,20 +799,38 @@ function formatDuration(ms: number): string {
  * query like `total >= ?`.
  */
 function escapeCode(text: string): string {
-  return text
+  return withoutInvisibles(text)
     .replaceAll('|', '\\|')
     .replaceAll('`', "'")
-    .replace(/[\r\n]+/g, ' ');
+    .replace(LINE_BREAKS, ' ');
+}
+
+/** Line breaks, including the Unicode line and paragraph separators. */
+const LINE_BREAKS = /[\r\n\u2028\u2029]+/g;
+/**
+ * Control characters (but tab and the line breaks above), and the bidirectional
+ * controls that can make text read differently than it is (`Trojan Source`).
+ */
+const INVISIBLES =
+  // eslint-disable-next-line no-control-regex -- matching control characters is the point
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+/** A zero-width space: breaks a mention, an issue link or an autolink without showing. */
+const ZWSP = '\u200b';
+
+function withoutInvisibles(text: string): string {
+  return text.replace(INVISIBLES, '');
 }
 
 /**
  * Keep table cells and HTML intact: escape Markdown table pipes and HTML, and
  * the characters that would turn a name into emphasis, a link or a strike
- * (`*`, `_`, `[`, `]`, `~`). For text outside backticks; inside them, use escapeCode.
+ * (`*`, `_`, `[`, `]`, `~`), and what would ping someone or link somewhere. For text
+ * outside backticks; inside them, use escapeCode. Control and bidirectional
+ * characters are removed from both.
  */
 export function escape(text: string): string {
   return (
-    text
+    withoutInvisibles(text)
       // First, so the backslashes added below stay as they are.
       .replaceAll('\\', '\\\\')
       .replace(/[*_[\]~]/g, '\\$&')
@@ -786,6 +840,14 @@ export function escape(text: string): string {
       .replaceAll('|', '\\|')
       .replaceAll('`', "'")
       // A lone carriage return ends a line on GitHub too.
-      .replace(/[\r\n]+/g, ' ')
+      .replace(LINE_BREAKS, ' ')
+      // Nobody gets pinged (`@name`, `@org/team`), no issue gets a link back (`#12`,
+      // `GH-12`), and no address becomes a link (`https://…`). Inside backticks
+      // GitHub does none of this, so escapeCode leaves them.
+      .replace(/@(?=[\w-])/g, `@${ZWSP}`)
+      .replace(/#(?=\d)/g, `#${ZWSP}`)
+      .replace(/\b(GH)-(?=\d)/gi, `$1-${ZWSP}`)
+      .replace(/:\/\//g, `:${ZWSP}//`)
+      .replace(/\bwww\./gi, (m) => `${m.slice(0, 3)}${ZWSP}.`)
   );
 }

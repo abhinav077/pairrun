@@ -1,0 +1,576 @@
+/**
+ * The report workflow (spec I1, G1–G6, G13, G14, I3, I6, I11). It runs on
+ * `workflow_run` after the measure workflow, from the default branch, with a
+ * write token, and never runs the PR's code. It:
+ *
+ * 1. finds the PR from the measured commit: `pulls?head=<owner>:<branch>`,
+ *    then checks that the PR's head is still that commit (a newer push
+ *    supersedes it: nothing is written);
+ * 2. says "not trusted" if the PR changes pairrun's workflows or pairrun.yml;
+ * 3. downloads report.json from the run's `pairrun-report` artifact, in
+ *    memory, refusing anything over 5 MB, and checks it (report-schema.ts);
+ * 4. builds the comment itself from the checked data, writes or updates the
+ *    one comment (quiet when nothing changed, G13), and sets the `pairrun`
+ *    status on the commit, every time, skipped runs and errors included.
+ *
+ * Everything it reads from GitHub's API goes through `GithubApi`, so tests can
+ * stand in for GitHub.
+ */
+
+import type { ComparisonAnalysis } from '@pairrun/analysis';
+import { parseConfig } from '@pairrun/config';
+import {
+  COMMENT_MARKER,
+  escape,
+  formatComment,
+  problems,
+  type CommentContext,
+} from '@pairrun/report';
+
+import { REPORT_ARTIFACT, REPORT_FILE } from './report-file.js';
+import { MAX_REPORT_BYTES, parseReport } from './report-schema.js';
+import { readZipEntry, ZipError } from './zip.js';
+
+/** GitHub refuses a comment over 65,536 characters; this leaves room. */
+export const MAX_COMMENT_CHARS = 60_000;
+/** GitHub cuts a status description at 140 characters. */
+const MAX_STATUS_CHARS = 140;
+/** GitHub's price for a 2-core Linux runner minute on a private repo (I3). */
+export const USD_PER_MINUTE = 0.006;
+/** The user GitHub's own token comments as. */
+export const ACTIONS_BOT = 'github-actions[bot]';
+/** At most this many pages of a PR's files (100 each): GitHub lists at most 3,000. */
+const MAX_FILE_PAGES = 30;
+
+// --- what the report reads ---------------------------------------------------
+
+/** The parts of the `workflow_run` event the report uses. */
+export interface WorkflowRunEvent {
+  readonly workflow_run: {
+    readonly id: number;
+    readonly run_attempt?: number;
+    readonly event: string;
+    readonly conclusion: string | null;
+    readonly head_sha: string;
+    readonly head_branch: string | null;
+    readonly path: string;
+    readonly run_started_at?: string;
+    readonly updated_at?: string;
+    readonly head_repository: { readonly owner: { readonly login: string } } | null;
+  };
+  readonly repository: {
+    readonly full_name: string;
+    readonly default_branch: string;
+    readonly private: boolean;
+  };
+}
+
+export interface ReportSettings {
+  readonly event: WorkflowRunEvent;
+  /** pairrun.yml's path, from the repository's top folder. */
+  readonly configPath: string;
+  /** e.g. `https://github.com`, for the run's link. */
+  readonly serverUrl: string;
+  /** The login whose comment is pairrun's: the token's own user. */
+  readonly botLogin?: string;
+}
+
+export interface ApiResponse {
+  readonly status: number;
+  readonly json: unknown;
+}
+
+/** GitHub's REST API, as the report uses it. Paths start with `/repos/…`. */
+export interface GithubApi {
+  request(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<ApiResponse>;
+  /** The file at `path` on `ref`, or undefined if there's none. */
+  file(path: string, ref: string): Promise<string | undefined>;
+  /** An artifact's zip, refused above `maxBytes`. */
+  artifactZip(id: number, maxBytes: number): Promise<Buffer>;
+}
+
+/** What the report did, for its log and summary page. */
+export interface ReportOutcome {
+  /** `superseded` and `not-a-pr` write nothing. */
+  readonly kind:
+    | 'reported'
+    | 'not-trusted'
+    | 'refused'
+    | 'error'
+    | 'cancelled'
+    | 'skipped'
+    | 'superseded'
+    | 'not-a-pr';
+  readonly pr?: number;
+  readonly status?: CommitStatus;
+  readonly comment?: 'created' | 'updated' | 'none' | undefined;
+  /** Plain lines for the log. */
+  readonly log: readonly string[];
+}
+
+export interface CommitStatus {
+  readonly state: 'success' | 'failure';
+  readonly description: string;
+}
+
+interface PullRequest {
+  readonly number: number;
+  readonly head: { readonly sha: string };
+  readonly base: { readonly repo: { readonly full_name: string } };
+}
+
+// --- the report --------------------------------------------------------------
+
+export async function runReport(api: GithubApi, settings: ReportSettings): Promise<ReportOutcome> {
+  const { event } = settings;
+  const run = event.workflow_run;
+  const repo = event.repository.full_name;
+  const log: string[] = [];
+  if (run.event !== 'pull_request') {
+    return { kind: 'not-a-pr', log: [`The measure run was for "${run.event}", not a PR.`] };
+  }
+
+  const pr = await findPullRequest(api, event);
+  if (pr === undefined) {
+    return {
+      kind: 'superseded',
+      log: [`No open PR has ${run.head_sha} as its head: superseded or closed, nothing written.`],
+    };
+  }
+  log.push(`PR #${String(pr.number)} at ${run.head_sha}.`);
+  const sha = run.head_sha;
+  const runUrl = `${settings.serverUrl}/${repo}/actions/runs/${String(run.id)}`;
+  const setStatus = async (status: CommitStatus): Promise<CommitStatus> => {
+    await api.request('POST', `/repos/${repo}/statuses/${sha}`, {
+      state: status.state,
+      context: 'pairrun',
+      description: cut(status.description, MAX_STATUS_CHARS),
+      target_url: runUrl,
+    });
+    return status;
+  };
+  const config = await readConfig(api, settings, log);
+  const comments = new Comments(api, repo, pr.number, settings.botLogin ?? ACTIONS_BOT);
+  const done = (
+    kind: ReportOutcome['kind'],
+    status: CommitStatus,
+    comment: ReportOutcome['comment'],
+  ): ReportOutcome => ({ kind, pr: pr.number, status, comment, log });
+
+  if (run.conclusion === 'cancelled') {
+    // Only a cancel without a newer push gets here: a newer push moves the PR's head.
+    const status = await setStatus({ state: 'success', description: 'cancelled: no result' });
+    return done('cancelled', status, 'none');
+  }
+  if (run.conclusion === 'skipped') {
+    const status = await setStatus({
+      state: 'success',
+      description: "skipped: the measure job didn't run (a draft PR?)",
+    });
+    return done('skipped', status, 'none');
+  }
+
+  // G14: a PR that changes pairrun's workflow or settings measured itself with them.
+  const touched = await pairrunFilesChanged(api, repo, pr.number, run.path, settings.configPath);
+  if (touched.length > 0) {
+    log.push(`Not trusted: the PR changes ${touched.join(', ')}.`);
+    const comment =
+      config.comment === 'never'
+        ? 'none'
+        : await comments.write(notTrustedComment(touched, runUrl), sha);
+    const status = await setStatus({
+      state: config.blocking ? 'failure' : 'success',
+      description: "not trusted: PR changes pairrun's workflow or config",
+    });
+    return done('not-trusted', status, comment);
+  }
+
+  const loaded = await loadReport(api, repo, run.id, log);
+  if (!loaded.ok) {
+    const comment =
+      config.comment === 'always' || (config.comment === 'changes' && (await comments.exists()))
+        ? await comments.write(errorComment(loaded.reason, runUrl), sha)
+        : 'none';
+    const status = await setStatus({
+      state: 'success',
+      description: `pairrun error: ${loaded.reason}`,
+    });
+    return done(loaded.kind, status, comment);
+  }
+
+  const { analysis } = loaded;
+  const context: CommentContext = {
+    ...loaded.context,
+    github: {
+      blocking: config.blocking,
+      runUrl,
+      ...runnerMinutes(event),
+    },
+  };
+  const body = fitComment(formatComment(analysis, context));
+  const worth = problems(analysis).length > 0 || analysis.outcome === 'regression';
+  const comment =
+    config.comment === 'always' || (config.comment === 'changes' && worth)
+      ? await comments.write(body, sha)
+      : config.comment === 'changes' && (await comments.exists())
+        ? await comments.write(body, sha)
+        : 'none';
+  const status = await setStatus(statusFor(analysis, config.blocking));
+  return done('reported', status, comment);
+}
+
+// --- the first PR (G15) -------------------------------------------------------
+
+export interface FirstPrSettings {
+  readonly repo: string;
+  readonly pr: number;
+  readonly sha: string;
+  /** The measure run's page. */
+  readonly runUrl: string;
+  /** report.json as the measure job wrote it. */
+  readonly report: Uint8Array;
+  readonly botLogin?: string;
+}
+
+/**
+ * On the PR that adds pairrun, the report workflow can't run yet (`workflow_run`
+ * workflows only run from the default branch), so the measure job posts the
+ * comment and status itself, with its own token (same-repo PRs only). Always
+ * warn-only, and report.json is checked the same way.
+ */
+export async function reportFirstPr(
+  api: GithubApi,
+  settings: FirstPrSettings,
+): Promise<ReportOutcome> {
+  const { repo, pr, sha, runUrl } = settings;
+  const comments = new Comments(api, repo, pr, settings.botLogin ?? ACTIONS_BOT);
+  const parsed = parseReport(settings.report);
+  let status: CommitStatus;
+  let comment: ReportOutcome['comment'];
+  const log: string[] = [];
+  if (!parsed.ok || parsed.report.kind === 'error') {
+    const reason = !parsed.ok
+      ? parsed.reason
+      : `the comparison failed: ${parsed.report.kind === 'error' ? parsed.report.message : ''}`;
+    if (!parsed.ok) log.push(`Refused report.json: ${parsed.detail}`);
+    comment = await comments.write(errorComment(reason, runUrl), sha);
+    status = { state: 'success', description: `pairrun error: ${reason}` };
+  } else {
+    const { analysis, context } = parsed.report;
+    const body = fitComment(
+      formatComment(analysis, { ...context, github: { blocking: false, runUrl, firstPr: true } }),
+    );
+    comment = await comments.write(body, sha);
+    status = statusFor(analysis, false);
+  }
+  await api.request('POST', `/repos/${repo}/statuses/${sha}`, {
+    state: status.state,
+    context: 'pairrun',
+    description: cut(status.description, MAX_STATUS_CHARS),
+    target_url: runUrl,
+  });
+  return { kind: 'reported', pr, status, comment, log };
+}
+
+// --- finding the PR (G14 step 1; M10 spike) ----------------------------------
+
+/**
+ * The open PR whose head is the measured commit. `workflow_run.pull_requests`
+ * is empty for fork PRs, and `commits/{sha}/pulls` finds nothing for them, so
+ * the PR is looked up by its head branch, then its head commit is compared.
+ */
+async function findPullRequest(
+  api: GithubApi,
+  event: WorkflowRunEvent,
+): Promise<PullRequest | undefined> {
+  const run = event.workflow_run;
+  const owner = run.head_repository?.owner.login;
+  if (owner === undefined || run.head_branch === null || run.head_branch === '') return undefined;
+  const repo = event.repository.full_name;
+  const head = encodeURIComponent(`${owner}:${run.head_branch}`);
+  const { json } = await api.request(
+    'GET',
+    `/repos/${repo}/pulls?state=open&head=${head}&per_page=100`,
+  );
+  const pulls = Array.isArray(json) ? (json as PullRequest[]) : [];
+  return pulls.find((pr) => pr.head.sha === run.head_sha && pr.base.repo.full_name === repo);
+}
+
+/** Whether the PR is still at `sha`: checked again right before the comment is written. */
+async function stillAt(api: GithubApi, repo: string, pr: number, sha: string): Promise<boolean> {
+  const { json } = await api.request('GET', `/repos/${repo}/pulls/${String(pr)}`);
+  return (json as Partial<PullRequest> | null)?.head?.sha === sha;
+}
+
+// --- the trust check (G14) ---------------------------------------------------
+
+/** pairrun's files the PR changes: its workflows, the measure workflow, and pairrun.yml. */
+async function pairrunFilesChanged(
+  api: GithubApi,
+  repo: string,
+  pr: number,
+  measureWorkflow: string,
+  configPath: string,
+): Promise<string[]> {
+  const watched = (path: string): boolean =>
+    /^\.github\/workflows\/pairrun[^/]*$/i.test(path) ||
+    path === measureWorkflow ||
+    path === configPath;
+  const found = new Set<string>();
+  for (let page = 1; page <= MAX_FILE_PAGES; page++) {
+    const { json } = await api.request(
+      'GET',
+      `/repos/${repo}/pulls/${String(pr)}/files?per_page=100&page=${String(page)}`,
+    );
+    const files = Array.isArray(json)
+      ? (json as { filename?: unknown; previous_filename?: unknown }[])
+      : [];
+    for (const file of files) {
+      for (const path of [file.filename, file.previous_filename]) {
+        if (typeof path === 'string' && watched(path)) found.add(path);
+      }
+    }
+    if (files.length < 100) break;
+  }
+  return [...found].sort();
+}
+
+// --- pairrun.yml on the default branch -----------------------------------------
+
+interface ReportConfig {
+  readonly blocking: boolean;
+  readonly comment: 'changes' | 'always' | 'never';
+}
+
+/**
+ * `blocking` and `comment` come from the default branch's pairrun.yml, never
+ * the PR's: a PR can't turn its own check off. Defaults when there's none.
+ */
+async function readConfig(
+  api: GithubApi,
+  settings: ReportSettings,
+  log: string[],
+): Promise<ReportConfig> {
+  const defaults: ReportConfig = { blocking: false, comment: 'changes' };
+  const { configPath } = settings;
+  const text = await api.file(configPath, settings.event.repository.default_branch);
+  if (text === undefined) {
+    log.push(`No ${configPath} on the default branch: warn-only, comment on changes.`);
+    return defaults;
+  }
+  try {
+    const config = parseConfig(text, configPath);
+    return { blocking: config.blocking, comment: config.comment };
+  } catch (error) {
+    log.push(
+      `${configPath} on the default branch doesn't parse (${String(error)}): warn-only, comment on changes.`,
+    );
+    return defaults;
+  }
+}
+
+// --- report.json (I6, I11) -----------------------------------------------------
+
+type LoadedReport =
+  | { readonly ok: true; readonly analysis: ComparisonAnalysis; readonly context: CommentContext }
+  | { readonly ok: false; readonly kind: 'refused' | 'error'; readonly reason: string };
+
+async function loadReport(
+  api: GithubApi,
+  repo: string,
+  runId: number,
+  log: string[],
+): Promise<LoadedReport> {
+  const { json } = await api.request(
+    'GET',
+    `/repos/${repo}/actions/runs/${String(runId)}/artifacts?name=${REPORT_ARTIFACT}&per_page=100`,
+  );
+  const artifacts = (
+    (json as { artifacts?: { id: number; expired: boolean; created_at?: string }[] } | null)
+      ?.artifacts ?? []
+  ).filter((a) => !a.expired);
+  // A re-run uploads again under the same name: the newest is the latest attempt's.
+  const artifact = artifacts.sort((a, b) =>
+    (b.created_at ?? '').localeCompare(a.created_at ?? ''),
+  )[0];
+  if (artifact === undefined) {
+    log.push(`The run has no ${REPORT_ARTIFACT} artifact.`);
+    return { ok: false, kind: 'error', reason: 'the measure run left no result' };
+  }
+  let bytes: Buffer | undefined;
+  try {
+    // The zip is a little bigger than what's in it, at most.
+    const zip = await api.artifactZip(artifact.id, MAX_REPORT_BYTES + 64 * 1024);
+    bytes = readZipEntry(zip, REPORT_FILE, MAX_REPORT_BYTES + 1);
+  } catch (error) {
+    log.push(`Refused the artifact: ${String(error)}`);
+    const tooLarge = error instanceof TooLargeError || String(error).includes('too large');
+    if (!(error instanceof ZipError) && !tooLarge) throw error;
+    return {
+      ok: false,
+      kind: 'refused',
+      reason: tooLarge ? 'the result is too large' : 'the result is not a readable zip',
+    };
+  }
+  if (bytes === undefined) {
+    return { ok: false, kind: 'refused', reason: `the artifact has no ${REPORT_FILE}` };
+  }
+  const parsed = parseReport(bytes);
+  if (!parsed.ok) {
+    log.push(`Refused ${REPORT_FILE}: ${parsed.detail}`);
+    return { ok: false, kind: 'refused', reason: parsed.reason };
+  }
+  if (parsed.report.kind === 'error') {
+    log.push(`pairrun failed in the measure run (exit code ${String(parsed.report.exitCode)}).`);
+    return {
+      ok: false,
+      kind: 'error',
+      reason: `the comparison failed: ${parsed.report.message}`,
+    };
+  }
+  return { ok: true, analysis: parsed.report.analysis, context: parsed.report.context };
+}
+
+/** An artifact bigger than the report reads. */
+export class TooLargeError extends Error {
+  override name = 'TooLargeError';
+}
+
+// --- the comment (G2–G5, G13) --------------------------------------------------
+
+/** pairrun's one comment on the PR: the newest that starts with the marker and is its own. */
+class Comments {
+  #existing: { id: number } | null | undefined;
+
+  constructor(
+    private readonly api: GithubApi,
+    private readonly repo: string,
+    private readonly pr: number,
+    private readonly bot: string,
+  ) {}
+
+  async exists(): Promise<boolean> {
+    return (await this.#find()) !== null;
+  }
+
+  /** Writes the comment, unless the PR moved on meanwhile. */
+  async write(body: string, sha: string): Promise<'created' | 'updated' | 'none'> {
+    if (!(await stillAt(this.api, this.repo, this.pr, sha))) return 'none';
+    const existing = await this.#find();
+    if (existing === null) {
+      await this.api.request('POST', `/repos/${this.repo}/issues/${String(this.pr)}/comments`, {
+        body,
+      });
+      return 'created';
+    }
+    await this.api.request('PATCH', `/repos/${this.repo}/issues/comments/${String(existing.id)}`, {
+      body,
+    });
+    return 'updated';
+  }
+
+  async #find(): Promise<{ id: number } | null> {
+    if (this.#existing !== undefined) return this.#existing;
+    let found: { id: number } | null = null;
+    for (let page = 1; page <= 30; page++) {
+      const { json } = await this.api.request(
+        'GET',
+        `/repos/${this.repo}/issues/${String(this.pr)}/comments?per_page=100&page=${String(page)}`,
+      );
+      const list = Array.isArray(json)
+        ? (json as { id: number; body?: string; user?: { login?: string } | null }[])
+        : [];
+      for (const c of list) {
+        // Anyone can write the marker; only pairrun's own comment counts.
+        if (c.user?.login === this.bot && (c.body ?? '').startsWith(COMMENT_MARKER)) {
+          found ??= { id: c.id };
+        }
+      }
+      if (list.length < 100) break;
+    }
+    this.#existing = found;
+    return found;
+  }
+}
+
+function notTrustedComment(files: readonly string[], runUrl: string): string {
+  const shown = files.slice(0, 10).map((f) => `\`${f.replace(/[`|\r\n]/g, '_')}\``);
+  return [
+    COMMENT_MARKER,
+    '## pairrun · 🔒 not trusted',
+    '',
+    "This PR changes pairrun's own workflow or settings, so the measure run used the PR's version of them and its result can't be trusted. Nothing from it is shown here.",
+    '',
+    `Changed: ${shown.join(', ')}${files.length > 10 ? `, and ${String(files.length - 10)} more` : ''}`,
+    '',
+    `A maintainer can review the change. Once it's merged, the next PRs are measured as usual. [The run's summary page](${runUrl}) shows what the PR's version measured.`,
+    '',
+  ].join('\n');
+}
+
+function errorComment(reason: string, runUrl: string): string {
+  return [
+    COMMENT_MARKER,
+    '## pairrun · pairrun error',
+    '',
+    `pairrun has no result for this commit: ${escape(cut(reason, 500))}.`,
+    '',
+    `This is pairrun's problem, not the PR's, and it never blocks a merge. [The run](${runUrl}) has the details.`,
+    '',
+  ].join('\n');
+}
+
+/** The comment, cut to fit GitHub's limit at a line end, with open folded sections closed. */
+export function fitComment(comment: string): string {
+  if (comment.length <= MAX_COMMENT_CHARS) return comment;
+  const note =
+    "\n\n*Cut to fit GitHub's comment limit; the whole comment is on the run's summary page.*\n";
+  let cutAt = comment.lastIndexOf('\n', MAX_COMMENT_CHARS - note.length - 1000);
+  if (cutAt <= 0) cutAt = MAX_COMMENT_CHARS - note.length - 1000;
+  const kept = comment.slice(0, cutAt);
+  const open = kept.split('<details>').length - kept.split('</details>').length;
+  return `${kept}${'\n</details>'.repeat(Math.max(0, open))}${note}`;
+}
+
+// --- the status (G1) ---------------------------------------------------------
+
+/** The `pairrun` status for a result: fails only for a blocking regression with `blocking: on`. */
+export function statusFor(analysis: ComparisonAnalysis, blocking: boolean): CommitStatus {
+  const found = problems(analysis);
+  const regressions = Math.max(
+    found.filter((p) => p.verdict === 'regression').length,
+    analysis.outcome === 'regression' ? 1 : 0,
+  );
+  const warnings = found.filter((p) => p.verdict === 'warning').length;
+  const prefix = analysis.mode === 'quick' ? 'quick: ' : '';
+  const parts: string[] = [];
+  if (regressions > 0) parts.push(`⛔ ${plural(regressions, 'regression')}`);
+  if (warnings > 0) parts.push(`⚠️ ${plural(warnings, 'warning')}`);
+  if (analysis.outcome === 'inconclusive') parts.push('❔ inconclusive');
+  if (parts.length === 0) parts.push('✅ passed');
+  if (regressions > 0 && !blocking) parts.push('(warn-only)');
+  return {
+    state: regressions > 0 && blocking ? 'failure' : 'success',
+    description: `${prefix}${parts.join(', ').replace(', (warn-only)', ' (warn-only)')}`,
+  };
+}
+
+/** The measure run's runner minutes, and on a private repo their approximate cost (I3). */
+function runnerMinutes(event: WorkflowRunEvent): { minutes?: number; costUsd?: number } {
+  const { run_started_at: started, updated_at: ended } = event.workflow_run;
+  if (started === undefined || ended === undefined) return {};
+  const ms = Date.parse(ended) - Date.parse(started);
+  if (!Number.isFinite(ms) || ms < 0) return {};
+  const minutes = Math.max(1, Math.ceil(ms / 60_000));
+  return event.repository.private
+    ? { minutes, costUsd: Math.round(minutes * USD_PER_MINUTE * 100) / 100 }
+    : { minutes };
+}
+
+function plural(n: number, word: string): string {
+  return `${String(n)} ${n === 1 ? word : `${word}s`}`;
+}
+
+function cut(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}

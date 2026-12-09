@@ -18,6 +18,7 @@
   "dependencies": {
     "@pairrun/analysis": "workspace:*",
     "@pairrun/config": "workspace:*",
-    "@pairrun/report": "workspace:*"
+    "@pairrun/report": "workspace:*",
+    "zod": "^4.6.7"
   }
 }

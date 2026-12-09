@@ -24,6 +24,7 @@ export {
   type TestFunction,
 } from './flow-api.js';
 export { prDiff } from './git.js';
+export { SECRETS_VARIABLE, takeSecrets, withSecrets } from './secrets.js';
 export { shippedSources } from './shipped-sources.js';
 export { loadFlows, loadFlowSources, urlFlow, type FlowSource } from './load-flows.js';
 export { flagOffSpeed, machineInfo, type MachineInfo } from './machine.js';

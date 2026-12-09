@@ -77,6 +77,7 @@ import {
   type Side,
   type StrayErrors,
 } from './run-loop.js';
+import { withSecrets } from './secrets.js';
 
 /**
  * Something about how pairrun was asked to run is wrong: an unknown ref, no
@@ -124,6 +125,8 @@ export interface CompareRefsOptions {
    * Docker's build cache in GitHub Actions' cache for Compose builds (C1; the Action sets it).
    */
   readonly env?: NodeJS.ProcessEnv;
+  /** Secret values by name (I5): both sides get the ones pairrun.yml's `app.secrets` names. */
+  readonly secrets?: Readonly<Record<string, string>>;
   /** The noise study's switches (study.ts). Default: DEFAULT_STUDY, what every comparison does. */
   readonly study?: StudySettings;
   /**
@@ -233,6 +236,12 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         `the app starts with ${config.app.mode === 'compose' ? 'Docker Compose' : 'plain commands'}`,
     );
     for (const note of config.notes) log(`pairrun: note: ${note}`);
+    const secrets = withSecrets(env, config.app.secrets, options.secrets ?? {});
+    for (const name of secrets.missing) {
+      log(
+        `pairrun: note: app.secrets names ${name}, but it isn't set; the app runs without it (fork PRs get no secrets)`,
+      );
+    }
     const mode: RunMode = options.mode ?? config.run.mode;
     const pairs = options.pairs ?? (mode === 'quick' ? QUICK_RUNS : options.defaultPairs);
     if (mode === 'quick' && pairs > QUICK_RUNS) {
@@ -298,7 +307,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         appDir: join(worktree, appPath),
         project,
         workDir,
-        env,
+        env: secrets.env,
         cleanup,
         ...(signal === undefined ? {} : { signal }),
         ...(env['PAIRRUN_DOCKER_CACHE'] === 'gha' ? { dockerCache: 'gha' as const } : {}),

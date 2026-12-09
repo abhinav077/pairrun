@@ -129,7 +129,9 @@ jobs:
   # regression, and a commit with the slow image planted must be. Quick mode
   # (M6) must find nothing in the same commit, and must catch a planted
   # duplicate request, console error and uncaught error, and a planted N+1
-  # in the database (M7). Once with plain commands, once with Docker Compose.
+  # in the database (M7). Each is planted as a real code change
+  # (scripts/plant.ts), and each finding must name the changed line it came
+  # from (M9). Once with plain commands, once with Docker Compose.
   compare:
     name: compare two commits (${{ matrix.mode }})
     runs-on: ubuntu-latest
@@ -163,32 +165,32 @@ jobs:
         run: |
           here=$(git rev-parse HEAD)
           git switch --create slow-image
-          sed -i "s/^const PLANTED_IN_CODE: readonly Regression\[\] = \[\];/const PLANTED_IN_CODE: readonly Regression[] = ['slow-image'];/" examples/shop/src/lib/planted.ts
-          if git diff --quiet; then echo "planted.ts didn't change"; exit 1; fi
+          (cd examples/shop && node scripts/plant.ts slow-image)
+          if git diff --quiet; then echo "nothing was planted"; exit 1; fi
           git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant the slow image'
           git switch --detach "$here"
       - name: Plant a duplicate request and two errors on a branch
         run: |
           here=$(git rev-parse HEAD)
           git switch --create network-plants
-          sed -i "s/^const PLANTED_IN_CODE: readonly Regression\[\] = \[\];/const PLANTED_IN_CODE: readonly Regression[] = ['duplicate-request', 'console-error', 'uncaught-error'];/" examples/shop/src/lib/planted.ts
-          if git diff --quiet; then echo "planted.ts didn't change"; exit 1; fi
+          (cd examples/shop && node scripts/plant.ts duplicate-request console-error uncaught-error)
+          if git diff --quiet; then echo "nothing was planted"; exit 1; fi
           git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant a duplicate request and two errors'
           git switch --detach "$here"
       - name: Plant the N+1 on a branch
         run: |
           here=$(git rev-parse HEAD)
           git switch --create n-plus-one
-          sed -i "s/^const PLANTED_IN_CODE: readonly Regression\[\] = \[\];/const PLANTED_IN_CODE: readonly Regression[] = ['n-plus-one'];/" examples/shop/src/lib/planted.ts
-          if git diff --quiet; then echo "planted.ts didn't change"; exit 1; fi
+          (cd examples/shop && node scripts/plant.ts n-plus-one)
+          if git diff --quiet; then echo "nothing was planted"; exit 1; fi
           git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant the N+1'
           git switch --detach "$here"
       - name: Plant the memory leak on a branch
         run: |
           here=$(git rev-parse HEAD)
           git switch --create memory-leak
-          sed -i "s/^const PLANTED_IN_CODE: readonly Regression\[\] = \[\];/const PLANTED_IN_CODE: readonly Regression[] = ['memory-leak'];/" examples/shop/src/lib/planted.ts
-          if git diff --quiet; then echo "planted.ts didn't change"; exit 1; fi
+          (cd examples/shop && node scripts/plant.ts memory-leak)
+          if git diff --quiet; then echo "nothing was planted"; exit 1; fi
           git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant the memory leak'
           git switch --detach "$here"
       # Each check reads the --json result, not only the exit code: exit 1 also
@@ -225,10 +227,12 @@ jobs:
           jq '{outcome, appFailure, flowIssues, results: [.results[] | {flow, metric, verdict}]}' slow.json
           [ "$code" -eq 1 ]
           # The PR's app ran, and the regression found is the slow image: LCP on the browse flow.
+          jq '[.results[] | select(.cause) | {flow, metric, cause}]' slow.json
           jq --exit-status '
             .appFailure == null
             and any(.results[]; .kind == "timing" and .flow == "browse"
-              and .metric == "LCP" and .verdict == "regression")
+              and .metric == "LCP" and .verdict == "regression"
+              and .cause.file == "examples/shop/src/app/page.tsx" and .cause.label == "likely")
           ' slow.json
       - name: The planted memory leak is a memory warning (M8)
         run: |
@@ -245,6 +249,7 @@ jobs:
             .appFailure == null
             and .memory.flow == "browse" and .memory.verdict == "warning"
             and .memory.pr > 0.5 and .memory.pairs == 5
+            and .memory.cause.file == "examples/shop/src/components/ProductGallery.tsx"
           ' leak.json
       - name: 'Quick mode: the same commit has no findings (A/A)'
         run: |
@@ -273,7 +278,7 @@ jobs:
           code=$?
           set -e
           echo "pairrun exited with $code"
-          jq '{runMode, outcome, appFailure, flowIssues, findings: [.findings[] | {type, errorKind, flow, step, verdict, subject, base, pr}]}' quick-plants.json
+          jq '{runMode, outcome, appFailure, flowIssues, findings: [.findings[] | {type, errorKind, flow, step, verdict, subject, base, pr, cause}]}' quick-plants.json
           # The uncaught error blocks.
           [ "$code" -eq 1 ]
           jq --exit-status '
@@ -286,6 +291,15 @@ jobs:
               and .flow == "browse" and .step == "open product" and .verdict == "regression")
             and all(.findings[]; .type == "duplicate-request" or .type == "new-error")
           ' quick-plants.json
+          # Each names its changed line (M9): the errors are on the lines that throw or
+          # are next to them; the duplicate request is sent from an unchanged line of
+          # CartLink.tsx, so its changed line there is only likely.
+          jq --exit-status '
+            all(.findings[] | select(.type == "new-error"); .cause.file == "examples/shop/src/components/ViewTracker.tsx"
+              and .cause.label == "in-diff")
+            and all(.findings[] | select(.type == "duplicate-request"); .cause.file == "examples/shop/src/components/CartLink.tsx"
+              and .cause.label == "likely")
+          ' quick-plants.json
       - name: 'Quick mode catches the planted N+1 (M7)'
         run: |
           set +e
@@ -293,7 +307,7 @@ jobs:
           code=$?
           set -e
           echo "pairrun exited with $code"
-          jq '{runMode, outcome, appFailure, flowIssues, notes, findings: [.findings[] | {type, flow, step, verdict, subject, base, pr, route}]}' quick-n-plus-one.json
+          jq '{runMode, outcome, appFailure, flowIssues, notes, findings: [.findings[] | {type, flow, step, verdict, subject, base, pr, route, cause}]}' quick-n-plus-one.json
           # The N+1 blocks.
           [ "$code" -eq 1 ]
           # 24 ratings queries on the home page, one per product, where base runs none
@@ -304,6 +318,8 @@ jobs:
               and .step == "open shop" and .verdict == "regression"
               and (.subject | test("from \"reviews\"")) and (.pr | startswith("24×")))
             and all(.findings[]; .type == "query-n-plus-one" or .type == "more-queries")
+            and all(.findings[] | select(.type == "query-n-plus-one");
+              .cause.file == "examples/shop/src/lib/catalog.ts" and .cause.label == "likely")
           ' quick-n-plus-one.json
       - name: Nothing is left behind
         if: always()

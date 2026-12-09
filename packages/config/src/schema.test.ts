@@ -13,8 +13,13 @@ import { parse } from 'yaml';
 import { CONFIG_KEYS, parseConfig } from './config.js';
 
 const ROOT = join(import.meta.dirname, '../../..');
+interface SchemaNode {
+  readonly properties?: Record<string, SchemaNode>;
+  readonly items?: { readonly anyOf: readonly SchemaNode[] };
+}
+type Section = 'app' | 'flows' | 'auth' | 'network' | 'thresholds' | 'run' | 'artifacts';
 const schema = JSON.parse(readFileSync(join(ROOT, 'schema/pairrun.schema.json'), 'utf8')) as {
-  properties: Record<string, { properties?: Record<string, unknown> } & Record<string, unknown>>;
+  readonly properties: Record<Section, SchemaNode>;
 };
 const validate = new Ajv({ allErrors: true, strict: false }).compile(schema);
 
@@ -31,19 +36,19 @@ function readerAccepts(text: string): boolean {
   }
 }
 
-const keys = (object: { properties?: Record<string, unknown> } | undefined): string[] =>
+const keys = (object: SchemaNode | undefined): string[] =>
   Object.keys(object?.properties ?? {}).toSorted();
 
 describe('pairrun.schema.json', () => {
   it('lists the same keys as the config reader', () => {
     const p = schema.properties;
-    const app = p.app as { properties: Record<string, { properties?: Record<string, unknown> }> };
-    const flowObjects = (
-      p.flows as { items: { anyOf: { properties?: Record<string, unknown> }[] } }
-    ).items.anyOf.flatMap((item) => Object.keys(item.properties ?? {}));
-    expect(keys(schema)).toEqual(CONFIG_KEYS.top.toSorted());
+    const app = p.app;
+    const flowObjects = (p.flows.items?.anyOf ?? []).flatMap((item) =>
+      Object.keys(item.properties ?? {}),
+    );
+    expect(keys(schema as SchemaNode)).toEqual(CONFIG_KEYS.top.toSorted());
     expect(keys(app)).toEqual(CONFIG_KEYS.app.toSorted());
-    expect(keys(app.properties.database)).toEqual(CONFIG_KEYS.database.toSorted());
+    expect(keys(app.properties?.['database'])).toEqual(CONFIG_KEYS.database.toSorted());
     expect([...new Set(flowObjects)].toSorted()).toEqual(CONFIG_KEYS.flow.toSorted());
     expect(keys(p.auth)).toEqual(CONFIG_KEYS.auth.toSorted());
     expect(keys(p.network)).toEqual(CONFIG_KEYS.network.toSorted());

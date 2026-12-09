@@ -60,7 +60,15 @@ The server prints which ones are on when it starts, and refuses to start if a na
 
 Each one is marked in the code with a `Planted regression (name)` comment.
 
-To plant one on a git branch instead, so that two commits can be compared, add its name to `PLANTED_IN_CODE` in `src/lib/planted.ts` and commit. On that branch `check:planted` stops with a message, because the app with `PLANT` empty isn't clean any more.
+To plant one on a git branch instead, so that two commits can be compared, use `npm run plant`. It edits the real lines, the way a developer causing the bug would (flips a value, drops a guard, misspells a key), so the branch's diff shows the line pairrun should name:
+
+```bash
+git switch -c plant-n-plus-one
+npm run plant -- n-plus-one        # several names work too
+git commit -am "Plant the N+1"
+```
+
+`scripts/plant-edits.ts` lists each edit and the line pairrun should point at. `slow-click` can't be planted this way yet (pairrun doesn't measure INP). The older way still works: add the name to `PLANTED_IN_CODE` in `src/lib/planted.ts` and commit; the diff then only shows `planted.ts`. On either branch `check:planted` stops with a message, because the app with `PLANT` empty isn't clean any more.
 
 ### See them by hand
 

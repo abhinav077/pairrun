@@ -155,6 +155,8 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     lines.push(
       '<details><summary>Screenshots of the slower flows</summary>',
       '',
+      'In the results folder, next to result.json:',
+      '',
       ...shots,
       '</details>',
       '',
@@ -271,8 +273,9 @@ function screenshotLines(analysis: ComparisonAnalysis): string[] {
     if (!slower.has(flow.flow)) return [];
     return flow.screenshots.map((shot) => {
       const where = shot.step === '' ? flow.flow : `${flow.flow} · ${shot.step}`;
+      // Saved in the results folder's diagnostics/, next to result.json.
       const file = (path: string | undefined): string =>
-        path === undefined ? '—' : `\`${escapeCode(path)}\``;
+        path === undefined ? '—' : `\`${escapeCode(path.split(/[\\/]/).slice(-2).join('/'))}\``;
       return `- ${escape(where)}: base ${file(shot.base)}, PR ${file(shot.pr)}`;
     });
   });

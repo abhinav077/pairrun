@@ -77,6 +77,7 @@ interface PackageJson {
   readonly dependencies?: Record<string, string>;
   readonly devDependencies?: Record<string, string>;
   readonly packageManager?: string;
+  readonly engines?: Record<string, string>;
 }
 
 /** Looks at the app in `dir` (the folder pairrun.yml goes in). */
@@ -229,6 +230,12 @@ function installCommand(pm: PackageManager, pkg: PackageJson, lock?: string): st
 function pinned(pm: 'pnpm' | 'bun', pkg: PackageJson, lockVersion?: string): string {
   const version = new RegExp(`^${pm}@([\\w.-]+)`).exec(pkg.packageManager ?? '')?.[1];
   if (version !== undefined) return `${pm}@${version}`;
+  // engines.pnpm: an exact version (umami pins one, and pnpm refuses any other), or ^/~ a major.
+  const engine = pkg.engines?.[pm]?.trim() ?? '';
+  const exact = /^v?(\d+\.\d+\.\d+)$/.exec(engine)?.[1];
+  if (exact !== undefined) return `${pm}@${exact}`;
+  const major = /^[\^~]?(\d+)(\.[\dx*]+){0,2}$/.exec(engine)?.[1];
+  if (major !== undefined) return `${pm}@${major}`;
   // No pin: the pnpm major that writes this lockfile format, so --frozen-lockfile can read it.
   if (pm === 'pnpm' && lockVersion !== undefined) {
     const major = PNPM_FOR_LOCKFILE[lockVersion.split('.')[0] ?? ''];

@@ -234,6 +234,17 @@ describe('pairrun init', () => {
     });
   });
 
+  it("uses package.json's engines.pnpm", () => {
+    const dir = repo({
+      'package.json': JSON.stringify({
+        engines: { pnpm: '12.3.4' },
+        scripts: { start: 'node s.js' },
+      }),
+      'pnpm-lock.yaml': "lockfileVersion: '9.0'\n",
+    });
+    expect(detectProject(dir).start).toBe('npx --yes pnpm@12.3.4 start');
+  });
+
   it('recognises dev servers', () => {
     for (const command of [
       'next dev',

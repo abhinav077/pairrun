@@ -268,6 +268,12 @@ const STAGE_CODES: Record<Stage, CodeName> = {
   run: 'PR034',
 };
 
+/** The app's last log lines, so a start failure shows its own error (the PR side's are logged above already). */
+function tailText(tail: readonly string[]): string {
+  const lines = tail.slice(-15).map((line) => `  │ ${hideCredentials(line)}`);
+  return lines.length === 0 ? '' : `\n  The app's last lines:\n${lines.join('\n')}`;
+}
+
 async function trialRun(
   cwd: string,
   configFile: string,
@@ -296,7 +302,8 @@ async function trialRun(
   } catch (error) {
     if (signal?.aborted === true) throw error;
     if (error instanceof AppStageError) {
-      return { problems: [{ code: STAGE_CODES[error.stage], detail: error.message }], passed: [] };
+      const detail = error.message + tailText(error.tail);
+      return { problems: [{ code: STAGE_CODES[error.stage], detail }], passed: [] };
     }
     if (
       error instanceof Error &&

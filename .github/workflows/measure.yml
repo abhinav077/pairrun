@@ -1,0 +1,100 @@
+# pairrun's measure workflow, to call from a short stub in your repository
+# (spec I1, I10). It runs your app's flows on the PR's merge base and on the
+# PR, alternating on one machine, writes the result to the run's summary page,
+# puts notes on the changed lines, and uploads the raw files and report.json.
+# It runs the PR's code, so it gets a read-only token on fork PRs; the report
+# workflow writes the comment and status.
+#
+# Stub (.github/workflows/pairrun-measure.yml):
+#
+#   name: pairrun measure
+#   on:
+#     pull_request:
+#       types: [opened, synchronize, reopened, ready_for_review]
+#     workflow_dispatch:
+#       inputs:
+#         mode:
+#           description: 'aa: compare this commit with itself, to measure noise (calibration)'
+#           type: choice
+#           options: [aa]
+#   permissions:
+#     contents: read
+#     # Only for the PR that adds pairrun, which posts its own comment (G15).
+#     pull-requests: write
+#     statuses: write
+#   concurrency:
+#     group: pairrun-${{ github.event.pull_request.number || github.run_id }}
+#     cancel-in-progress: true
+#   jobs:
+#     measure:
+#       uses: abhinav077/pairrun/.github/workflows/measure.yml@main
+#       with:
+#         mode: ${{ inputs.mode }}
+#       secrets: inherit
+name: pairrun measure (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: pairrun.yml's path, from the repository's top folder.
+        type: string
+        default: pairrun.yml
+      mode:
+        description: "quick, full, or aa (this commit against itself, a full run, to measure noise). Default: pairrun.yml's run.mode."
+        type: string
+        default: ''
+      pairs:
+        description: 'Base/PR pairs (in quick mode: runs per side). Default: pairrun chooses.'
+        type: string
+        default: ''
+      memory:
+        description: Run the memory check after a full run.
+        type: boolean
+        default: true
+      fail-on-regression:
+        description: Fail the measure job too on a blocking regression (the pairrun status already does with blocking on).
+        type: boolean
+        default: false
+      retention-days:
+        description: 'Days to keep the raw files. Default: 30 on public repositories, 7 on private ones.'
+        type: string
+        default: ''
+      cache:
+        description: Keep downloads, the browser and builds between runs.
+        type: boolean
+        default: true
+      runs-on:
+        description: The runner label.
+        type: string
+        default: ubuntu-latest
+      timeout-minutes:
+        type: number
+        default: 45
+
+jobs:
+  measure:
+    # Drafts aren't measured; marking one ready is (G1 then says "skipped" until then).
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # pairrun looks for the merge base.
+          fetch-depth: 0
+          persist-credentials: false
+      # A reusable workflow can't name its own ref here: this follows pairrun's main branch (v1 from M12).
+      - uses: abhinav077/pairrun@m11-report
+        with:
+          config: ${{ inputs.config }}
+          mode: ${{ inputs.mode == 'aa' && 'full' || inputs.mode }}
+          base: ${{ inputs.mode == 'aa' && github.sha || '' }}
+          pr: ${{ inputs.mode == 'aa' && github.sha || '' }}
+          pairs: ${{ inputs.pairs }}
+          memory: ${{ inputs.memory }}
+          fail-on-regression: ${{ inputs.fail-on-regression }}
+          retention-days: ${{ inputs.retention-days }}
+          cache: ${{ inputs.cache }}
+          # I5: pairrun passes on only the names pairrun.yml's app.secrets lists.
+          secrets: ${{ toJSON(secrets) }}

@@ -1,0 +1,97 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { snapshotCommit, staticChecks } from './doctor-command.js';
+import { CODES } from './doctor/codes.js';
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function repo(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), 'pairrun-doctor-'));
+  dirs.push(dir);
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  }
+  return dir;
+}
+
+const io = { stdout: () => undefined, stderr: () => undefined, dockerRunning: () => true };
+const codes = (dir: string): string[] => staticChecks(dir, 'pairrun.yml', io).map((p) => p.code);
+
+describe('pairrun doctor: quick checks', () => {
+  it('finds a dev server behind npm start, a missing flow and missing workflows', () => {
+    const dir = repo({
+      'package.json': JSON.stringify({ scripts: { start: 'next dev' } }),
+      'pairrun.yml': 'version: 1\napp:\n  start: npm start\nflows:\n  - perf/home.spec.ts\n',
+    });
+    expect(codes(dir)).toEqual(['PR010', 'PR011', 'PR021']);
+  });
+
+  it('checks the Compose file: service names, the Postgres version, stateful services', () => {
+    const dir = repo({
+      '.github/workflows/pairrun-measure.yml': 'x',
+      '.github/workflows/pairrun-report.yml': 'x',
+      'perf/a.spec.ts': '',
+      'db.yml': 'services:\n  postgres:\n    image: postgres:14\n  cache:\n    image: redis:7\n',
+      'pairrun.yml':
+        'version: 1\napp:\n  start: node server.js\n  services: db.yml\n  database: { service: db }\nflows: [perf/a.spec.ts]\n',
+    });
+    expect(codes(dir)).toEqual(['PR014', 'PR016']);
+    writeFileSync(
+      join(dir, 'pairrun.yml'),
+      'version: 1\napp:\n  start: node server.js\n  services: db.yml\n  database: { service: postgres }\nflows: [perf/a.spec.ts]\n',
+    );
+    expect(codes(dir)).toEqual(['PR015', 'PR016']);
+  });
+
+  it('reports a config that does not parse, and stops there', () => {
+    const dir = repo({ 'pairrun.yml': 'version: 2\n' });
+    const problems = staticChecks(dir, 'pairrun.yml', io);
+    expect(problems.map((p) => p.code)).toEqual(['PR001']);
+    expect(problems[0]?.detail).toContain('pairrun.yml:1:10: version must be 1');
+  });
+
+  it('needs Docker for Compose files', () => {
+    const dir = repo({
+      'db.yml': 'services:\n  db:\n    image: postgres:17\n',
+      'pairrun.yml':
+        'version: 1\napp:\n  start: node s.js\n  services: db.yml\nflows: [{ url: / }]\n',
+    });
+    const problems = staticChecks(dir, 'pairrun.yml', { ...io, dockerRunning: () => false });
+    expect(problems.map((p) => p.code)).toContain('PR020');
+  });
+
+  it('every code has a section in guide/errors.md', async () => {
+    const { readFileSync } = await import('node:fs');
+    const guide = readFileSync(join(import.meta.dirname, '../../../guide/errors.md'), 'utf8');
+    for (const code of Object.keys(CODES)) expect(guide).toContain(`## ${code}`);
+  });
+});
+
+describe('snapshotCommit', () => {
+  it('commits the working tree without touching the index or branches', () => {
+    const dir = repo({ 'a.txt': 'one\n', '.gitignore': 'secret.txt\n' });
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    git('add', 'a.txt');
+    writeFileSync(join(dir, 'b.txt'), 'untracked\n');
+    writeFileSync(join(dir, 'secret.txt'), 'ignored\n');
+    const sha = snapshotCommit(dir);
+    expect(git('ls-tree', '--name-only', sha).split('\n')).toEqual([
+      '.gitignore',
+      'a.txt',
+      'b.txt',
+    ]);
+    expect(git('diff', '--cached', '--name-only')).toBe('a.txt');
+    expect(git('status', '--porcelain')).toContain('?? b.txt');
+  });
+});

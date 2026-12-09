@@ -1,0 +1,419 @@
+/**
+ * `pairrun doctor` (spec A6): checks a pairrun setup and says how to fix each
+ * problem, with a stable code (doctor/codes.ts). First the quick checks (the
+ * config, the files it names, Docker, the dev-server trap), then a trial run:
+ * the working tree as it is, compared with itself in quick mode, one run per
+ * side. That builds, starts and seeds the app the way a real run does, runs
+ * every flow once, and shows whether two copies of the same code agree.
+ */
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+
+import { ConfigFileError, parseConfig, type PairrunConfig } from '@pairrun/config';
+import { AppStageError, compareRefs, type CompareRefsResult, type Stage } from '@pairrun/runner';
+
+import { analyzeRuns, ConfigError, EXIT, hideCredentials } from './compare-command.js';
+import { codeUrl, CODES, type CodeName } from './doctor/codes.js';
+import { composeServices, isDevServer } from './init/detect.js';
+import { MEASURE_STUB_PATH, REPORT_STUB_PATH } from './init/templates.js';
+
+export const DOCTOR_USAGE = `Usage: pairrun doctor [options]
+
+Checks pairrun.yml and the files it names, then tries a run: the working tree
+as it is (uncommitted changes included) against itself, one quick run per
+side. That builds and starts your app twice, like a real run, and runs each
+flow once. Each problem gets a code and a fix; guide/errors.md explains them.
+
+Options:
+  --config <file>   pairrun.yml's path (default: pairrun.yml)
+  --no-run          only the quick checks: don't build or start anything
+  -h, --help        show this help`;
+
+export interface DoctorArgs {
+  readonly configFile: string;
+  readonly run: boolean;
+}
+
+export function parseDoctorArgs(argv: readonly string[]): DoctorArgs | 'help' {
+  const { values: v } = parseArgs({
+    args: [...argv],
+    options: {
+      config: { type: 'string' },
+      'no-run': { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+    strict: true,
+  });
+  if (v.help === true) return 'help';
+  return { configFile: v.config ?? 'pairrun.yml', run: v['no-run'] !== true };
+}
+
+export interface DoctorIo {
+  readonly stdout: (text: string) => void;
+  readonly stderr: (text: string) => void;
+  readonly cwd?: string;
+  /** Whether Docker answers. Default: runs `docker version`. */
+  readonly dockerRunning?: () => boolean;
+}
+
+export interface Problem {
+  readonly code: CodeName;
+  /** What exactly is wrong, in this repository. */
+  readonly detail: string;
+}
+
+/** Runs the checks and prints them. Exit 0 when nothing is an error, 4 otherwise. */
+export async function runDoctor(
+  args: DoctorArgs,
+  io: DoctorIo,
+  signal?: AbortSignal,
+): Promise<number> {
+  const cwd = resolve(io.cwd ?? process.cwd());
+  io.stdout('pairrun doctor\n\n');
+  const problems = staticChecks(cwd, args.configFile, io);
+  report(io, problems);
+  const fatal = problems.some((problem) => CODES[problem.code].severity === 'error');
+  if (fatal || !args.run) return finish(io, problems, args.run && fatal);
+
+  io.stdout(
+    '\nTrying a run: building and starting the app twice (the working tree against itself)\n' +
+      'and running each flow once. This takes about as long as two builds.\n\n',
+  );
+  const live = await trialRun(cwd, args.configFile, io, signal);
+  io.stdout('\n');
+  report(io, live.problems);
+  for (const line of live.passed) io.stdout(`✓ ${line}\n`);
+  return finish(io, [...problems, ...live.problems], false);
+}
+
+function finish(io: DoctorIo, problems: readonly Problem[], skippedRun: boolean): number {
+  const errors = problems.filter((p) => CODES[p.code].severity === 'error').length;
+  const warnings = problems.filter((p) => CODES[p.code].severity === 'warning').length;
+  if (skippedRun) io.stdout('\nFix the errors above first; the trial run was skipped.\n');
+  const count = (n: number, word: string): string => `${String(n)} ${word}${n === 1 ? '' : 's'}`;
+  io.stdout(
+    errors + warnings === 0
+      ? '\nAll good.\n'
+      : `\n${count(errors, 'error')}, ${count(warnings, 'warning')}.\n`,
+  );
+  return errors > 0 ? EXIT.config : EXIT.pass;
+}
+
+function report(io: DoctorIo, problems: readonly Problem[]): void {
+  const marks = { error: '✗', warning: '⚠', info: 'ℹ' } as const;
+  for (const { code, detail } of problems) {
+    const info = CODES[code];
+    io.stdout(
+      `${marks[info.severity]} ${code} ${info.title}\n` +
+        `  ${detail}\n` +
+        `  Fix: ${info.fix}\n` +
+        `  ${codeUrl(code)}\n`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Quick checks: nothing is built or started
+// ---------------------------------------------------------------------------
+
+export function staticChecks(cwd: string, configFile: string, io: DoctorIo): Problem[] {
+  const root = gitRoot(cwd);
+  if (root === undefined) {
+    return [{ code: 'PR002', detail: `${cwd} isn't inside a git repository.` }];
+  }
+  const configPath = resolve(cwd, configFile);
+  let config: PairrunConfig;
+  try {
+    config = parseConfig(readFileSync(configPath, 'utf8'), configFile);
+  } catch (error) {
+    const detail =
+      error instanceof ConfigFileError
+        ? error.message.split('\n').join('\n  ')
+        : `${configFile} doesn't exist here.`;
+    return [{ code: 'PR001', detail }];
+  }
+  const problems: Problem[] = [];
+  io.stdout(`✓ ${configFile} is valid\n`);
+  const appDir = dirname(configPath);
+  const app = config.app;
+
+  if (app.mode === 'commands') {
+    const command = expandScript(app.start, appDir);
+    if (isDevServer(command)) {
+      problems.push({
+        code: 'PR010',
+        detail: `app.start is "${app.start}"${command === app.start ? '' : ` (${command})`}.`,
+      });
+    }
+  }
+  for (const flow of config.flows) {
+    if (flow.kind === 'file' && !existsSync(join(appDir, flow.file))) {
+      problems.push({ code: 'PR011', detail: `flows lists ${flow.file}, which doesn't exist.` });
+    }
+  }
+  if (config.auth !== undefined && !existsSync(join(appDir, config.auth.setup))) {
+    problems.push({
+      code: 'PR012',
+      detail: `auth.setup is ${config.auth.setup}, which doesn't exist.`,
+    });
+  }
+  problems.push(...composeChecks(config, appDir));
+
+  const needsDocker = app.mode === 'compose' || app.services !== undefined;
+  if (needsDocker && !(io.dockerRunning ?? dockerRunning)()) {
+    problems.push({ code: 'PR020', detail: '`docker version` found no running Docker server.' });
+  }
+  const stubs = [MEASURE_STUB_PATH, REPORT_STUB_PATH].filter(
+    (path) => !existsSync(join(root, path)),
+  );
+  if (stubs.length > 0) problems.push({ code: 'PR021', detail: `Missing: ${stubs.join(', ')}.` });
+  return problems;
+}
+
+/** The Compose files and services pairrun.yml names, and what they run. */
+function composeChecks(config: PairrunConfig, appDir: string): Problem[] {
+  const app = config.app;
+  const file = app.mode === 'compose' ? app.compose : app.services;
+  if (file === undefined) return [];
+  const services = composeServices(join(appDir, file));
+  if (services === undefined) {
+    return [{ code: 'PR013', detail: `${file} doesn't exist or isn't a Compose file.` }];
+  }
+  const problems: Problem[] = [];
+  const key = app.mode === 'compose' ? 'app.compose' : 'app.services';
+  const named = [
+    ...(app.mode === 'compose' ? [['app.service', app.service] as const] : []),
+    ...(app.database === undefined
+      ? []
+      : [['app.database.service', app.database.service] as const]),
+  ];
+  for (const [setting, name] of named) {
+    if (!services.has(name)) {
+      problems.push({
+        code: 'PR014',
+        detail: `${setting} is ${name}, but ${file} (${key}) has ${[...services.keys()].join(', ') || 'no services'}.`,
+      });
+    }
+  }
+  const database = app.database === undefined ? undefined : services.get(app.database.service);
+  const image = typeof database?.image === 'string' ? database.image : undefined;
+  const major = Number(/postgres(?:ql)?:(\d+)/.exec(image ?? '')?.[1]);
+  if (Number.isInteger(major) && major < 15) {
+    problems.push({ code: 'PR015', detail: `The database service uses ${image ?? ''}.` });
+  }
+  for (const [name, service] of services) {
+    const text = typeof service.image === 'string' ? service.image : '';
+    if (
+      /\b(redis|valkey|memcached|rabbitmq|kafka|mongo|elasticsearch|opensearch|minio)\b/.test(text)
+    ) {
+      problems.push({ code: 'PR016', detail: `${file} runs ${name} (${text}).` });
+    }
+  }
+  return problems;
+}
+
+/** `npm start` → the start script's text, so `next dev` behind it is seen. */
+function expandScript(command: string, appDir: string): string {
+  const script = /^(?:npm|yarn|pnpm|bun)(?:\s+run)?\s+([\w:.-]+)\s*$/.exec(
+    command.replace(/^npx --yes \S+\s+/, 'pnpm '),
+  )?.[1];
+  if (script === undefined) return command;
+  try {
+    const pkg = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    return pkg.scripts?.[script] ?? command;
+  } catch {
+    return command;
+  }
+}
+
+function dockerRunning(): boolean {
+  try {
+    execFileSync('docker', ['version', '--format', '{{.Server.Version}}'], {
+      stdio: 'ignore',
+      timeout: 15_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function gitRoot(cwd: string): string | undefined {
+  try {
+    return execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The trial run
+// ---------------------------------------------------------------------------
+
+const STAGE_CODES: Record<Stage, CodeName> = {
+  build: 'PR030',
+  start: 'PR031',
+  seed: 'PR032',
+  login: 'PR033',
+  run: 'PR034',
+};
+
+async function trialRun(
+  cwd: string,
+  configFile: string,
+  io: DoctorIo,
+  signal: AbortSignal | undefined,
+): Promise<{ problems: Problem[]; passed: string[] }> {
+  const sha = snapshotCommit(cwd);
+  const outDir = mkdtempSync(join(tmpdir(), 'pairrun-doctor-'));
+  let result: CompareRefsResult;
+  try {
+    result = await compareRefs({
+      cwd,
+      base: sha,
+      pr: sha,
+      configFile,
+      mode: 'quick',
+      pairs: 1,
+      defaultPairs: 1,
+      memory: false,
+      outDir,
+      log: (line) => {
+        io.stderr(`${line}\n`);
+      },
+      ...(signal === undefined ? {} : { signal }),
+    });
+  } catch (error) {
+    if (signal?.aborted === true) throw error;
+    if (error instanceof AppStageError) {
+      return { problems: [{ code: STAGE_CODES[error.stage], detail: error.message }], passed: [] };
+    }
+    if (
+      error instanceof Error &&
+      (error.name === 'UsageError' || error.name === 'ConfigFileError')
+    ) {
+      throw new ConfigError(error.message);
+    }
+    const message = hideCredentials(error instanceof Error ? error.message : String(error));
+    return { problems: [{ code: 'PR034', detail: message }], passed: [] };
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+  if (result.kind === 'pr-failed') {
+    return { problems: [{ code: STAGE_CODES[result.stage], detail: result.message }], passed: [] };
+  }
+
+  const problems: Problem[] = [];
+  const passed = ['the app builds, starts and seeds'];
+  for (const flow of result.comparison.flows) {
+    const failure = flow.firstFailure.base ?? flow.firstFailure.pr;
+    if (flow.status === 'measured') {
+      passed.push(`flow "${flow.name}" passes`);
+    } else if (
+      flow.status === 'flaky' ||
+      flow.status === 'failed-in-pr' ||
+      flow.status === 'new-ui'
+    ) {
+      problems.push({
+        code: 'PR041',
+        detail: `"${flow.name}" passed on one copy and failed on the other${failure === undefined ? '.' : `: ${failure.message}`}`,
+      });
+    } else {
+      const shot = failure?.screenshot === undefined ? '' : ` (screenshot: ${failure.screenshot})`;
+      problems.push({
+        code: 'PR040',
+        detail: `"${flow.name}" fails: ${failure?.message ?? 'no error message'}${shot}`,
+      });
+    }
+  }
+  const probe = result.databaseProbe;
+  if (probe !== undefined && !probe.on) {
+    problems.push({ code: 'PR050', detail: probe.reason ?? 'The query log could not be read.' });
+  } else if (probe?.on === true) {
+    passed.push('database queries are counted');
+  }
+  if (result.config.app.mode === 'commands') {
+    if (result.frontEndFiles?.length === 0) {
+      problems.push({
+        code: 'PR051',
+        detail: 'The build left no source maps (.map files) pairrun could read.',
+      });
+    }
+  }
+  const { analysis } = analyzeRuns(result.comparison, `${sha} ${sha}`, 'quick');
+  if (analysis.findings.length > 0) {
+    const listed = analysis.findings
+      .slice(0, 5)
+      .map(
+        (f) =>
+          `${f.flow}${f.step === '' ? '' : ` › ${f.step}`}: ${f.type} ${f.subject} (${f.base} vs ${f.pr})`,
+      );
+    problems.push({ code: 'PR052', detail: listed.join('\n  ') });
+  } else {
+    passed.push('two copies of the same code gave the same counts');
+  }
+  const blocked = [...new Set(result.comparison.runs.flatMap((run) => run.blockedHosts))].sort();
+  if (blocked.length > 0)
+    problems.push({ code: 'PR053', detail: `Blocked: ${blocked.join(', ')}.` });
+  return { problems, passed };
+}
+
+/**
+ * A commit of the working tree as it is, untracked files included (not ignored
+ * ones), so doctor checks what's on disk, not what was last committed. It's
+ * made with a throwaway index and points at no branch: the repository's index,
+ * branches and files are left alone.
+ */
+export function snapshotCommit(cwd: string): string {
+  const git = (args: string[], env?: NodeJS.ProcessEnv): string =>
+    execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  const dir = mkdtempSync(join(tmpdir(), 'pairrun-index-'));
+  try {
+    const index = { GIT_INDEX_FILE: join(dir, 'index') };
+    const top = git(['rev-parse', '--show-toplevel']);
+    git(['-C', top, 'add', '--all', '.'], index);
+    const tree = git(['write-tree'], index);
+    const head = gitOrUndefined(() => git(['rev-parse', '--verify', '--quiet', 'HEAD']));
+    const identity = {
+      GIT_AUTHOR_NAME: 'pairrun doctor',
+      GIT_AUTHOR_EMAIL: 'doctor@pairrun.invalid',
+      GIT_COMMITTER_NAME: 'pairrun doctor',
+      GIT_COMMITTER_EMAIL: 'doctor@pairrun.invalid',
+    };
+    return git(
+      [
+        'commit-tree',
+        tree,
+        ...(head === undefined ? [] : ['-p', head]),
+        '-m',
+        'pairrun doctor: working tree',
+      ],
+      identity,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function gitOrUndefined(run: () => string): string | undefined {
+  try {
+    return run();
+  } catch {
+    return undefined;
+  }
+}

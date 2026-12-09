@@ -12,6 +12,8 @@ import {
   runCompare,
   type CompareIo,
 } from './compare-command.js';
+import { DOCTOR_USAGE, parseDoctorArgs, runDoctor } from './doctor-command.js';
+import { parseUninstallArgs, runUninstall, UNINSTALL_USAGE } from './uninstall-command.js';
 import { INIT_USAGE, parseInitArgs, runInit, type InitIo } from './init-command.js';
 
 /** What the commands need from the outside world. `ask` is missing when nobody can answer. */
@@ -22,6 +24,9 @@ export const USAGE = `Usage: pairrun <command> [options]
 Commands:
   init               set pairrun up in this repository: pairrun.yml, the
                      workflows and a starter flow
+  doctor             check the setup: pairrun.yml, the files it names, and a
+                     trial run of the app and every flow
+  uninstall          remove pairrun's files and its required status check
   compare            compare two commits (--base) or two running copies of an app
                      (--base-url, --pr-url)
   calibrate-report   how noisy each metric is, from A/A comparisons' result.json
@@ -58,7 +63,26 @@ export async function main(
         io.stdout(`${INIT_USAGE}\n`);
         return EXIT.pass;
       }
-      return await runInit(args, io);
+      return await runInit(args, {
+        ...io,
+        runDoctor: () => runDoctor({ configFile: 'pairrun.yml', run: true }, io, signal),
+      });
+    }
+    if (command === 'uninstall') {
+      const args = parseUninstallArgs(rest);
+      if (args === 'help') {
+        io.stdout(`${UNINSTALL_USAGE}\n`);
+        return EXIT.pass;
+      }
+      return await runUninstall(args, io);
+    }
+    if (command === 'doctor') {
+      const args = parseDoctorArgs(rest);
+      if (args === 'help') {
+        io.stdout(`${DOCTOR_USAGE}\n`);
+        return EXIT.pass;
+      }
+      return await runDoctor(args, io, signal);
     }
     if (command !== 'compare') throw new ConfigError(`Unknown command "${command}"`);
     const args = parseCompareArgs(rest);
@@ -110,5 +134,7 @@ function usageFor(command: string | undefined): string {
   if (command === 'compare') return COMPARE_USAGE;
   if (command === 'calibrate-report') return CALIBRATE_USAGE;
   if (command === 'init') return INIT_USAGE;
+  if (command === 'doctor') return DOCTOR_USAGE;
+  if (command === 'uninstall') return UNINSTALL_USAGE;
   return USAGE;
 }

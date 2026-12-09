@@ -506,7 +506,7 @@ export function withProbeNote(
  * Leaves out the pairs whose CPU speed check was off (C13), then analyses the
  * timing runs that have numbers. Warm-ups and diagnostic runs never count (C4, C11).
  */
-function analyzeRuns(
+export function analyzeRuns(
   result: ComparisonResult,
   seed: string,
   runMode: RunMode,

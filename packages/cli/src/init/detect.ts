@@ -247,7 +247,7 @@ function findCompose(dir: string): ComposeInfo[] {
     .filter((info): info is ComposeInfo => info !== undefined);
 }
 
-interface ComposeService {
+export interface ComposeService {
   readonly build?: unknown;
   readonly image?: unknown;
   readonly ports?: unknown;
@@ -255,7 +255,7 @@ interface ComposeService {
 }
 
 function readCompose(dir: string, file: string): ComposeInfo | undefined {
-  const services = composeServices(join(dir, file), 0);
+  const services = composeServices(join(dir, file));
   if (services === undefined) return undefined;
   const appServices: { name: string; port?: number }[] = [];
   const postgres: string[] = [];
@@ -271,7 +271,7 @@ function readCompose(dir: string, file: string): ComposeInfo | undefined {
 }
 
 /** A Compose file's services, with those of the files it `include`s. */
-function composeServices(path: string, depth: number): Map<string, ComposeService> | undefined {
+export function composeServices(path: string, depth = 0): Map<string, ComposeService> | undefined {
   let doc: unknown;
   try {
     doc = parse(readFileSync(path, 'utf8'));

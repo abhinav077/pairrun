@@ -311,6 +311,9 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         cleanup,
         ...(signal === undefined ? {} : { signal }),
         ...(env['PAIRRUN_DOCKER_CACHE'] === 'gha' ? { dockerCache: 'gha' as const } : {}),
+        ...(side === 'base' && configFrom === 'pr'
+          ? { servicesFallbackDir: join(workDir, 'pr', appPath) }
+          : {}),
         study: {
           pause: settings.pause,
           ...(split === undefined ? {} : { cpus: split.apps }),

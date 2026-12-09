@@ -56,7 +56,12 @@ const projects: string[] = [];
 function makeSide(
   app: AppConfig,
   files: Readonly<Record<string, string>>,
-  options: { readonly side?: Side; readonly env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
+  options: {
+    readonly side?: Side;
+    readonly env?: NodeJS.ProcessEnv;
+    signal?: AbortSignal;
+    readonly servicesFallbackDir?: string;
+  } = {},
 ): { side: AppSide; cleanup: Cleanup; log: string[]; appDir: string; workDir: string } {
   const root = mkdtempSync(join(tmpdir(), 'pairrun-app-side-'));
   folders.push(root);
@@ -79,6 +84,9 @@ function makeSide(
     env: options.env ?? process.env,
     cleanup,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.servicesFallbackDir === undefined
+      ? {}
+      : { servicesFallbackDir: options.servicesFallbackDir }),
   });
   return { side, cleanup, log, appDir, workDir };
 }
@@ -155,6 +163,20 @@ describe('AppSide without Docker', () => {
     expect(error).toMatchObject({ side: 'base', stage: 'start' });
     expect(String(error)).toMatch(/docker-compose\.db\.yml isn't in the base commit/);
     expect(String(error)).toMatch(/merge docker-compose\.db\.yml first/);
+  });
+
+  it("on the first PR, base reads the PR's services file when it has none (init wrote it)", async () => {
+    const prDir = mkdtempSync(join(tmpdir(), 'pairrun-app-side-pr-'));
+    folders.push(prDir);
+    writeFileSync(join(prDir, 'docker-compose.db.yml'), 'services: [\n');
+    const { side } = makeSide(
+      commandsApp({ services: 'docker-compose.db.yml' }),
+      {},
+      { side: 'base', servicesFallbackDir: prDir },
+    );
+    const error = await rejection(side.prepare());
+    // It got as far as reading the PR's (broken) copy.
+    expect(String(error)).toMatch(/docker-compose\.db\.yml can't be read/);
   });
 
   it('stops waiting for the app at once on Ctrl-C (the signal)', async () => {

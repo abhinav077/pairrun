@@ -102,6 +102,12 @@ export interface AppSideOptions {
   readonly study?: SideStudy;
   /** `gha`: Docker builds read and write GitHub Actions' cache (C1; the Action sets it up). */
   readonly dockerCache?: 'gha';
+  /**
+   * G15, the PR that adds pairrun: the PR's app folder, where `app.services` is read from when
+   * this side's commit doesn't have it yet (init writes a database file along with pairrun.yml).
+   * Backing services only, never the app's own Compose file.
+   */
+  readonly servicesFallbackDir?: string;
 }
 
 /** What the noise study changes about a side (study.ts). */
@@ -206,8 +212,8 @@ export class AppSide {
       return;
     }
     // The Compose file comes from this side's commit, so a PR can break it: that's the PR's failure.
-    const path = resolve(appDir, file);
-    if (!existsSync(path)) throw this.#missingFile(file);
+    const path = this.#servicesPath(file);
+    if (path === undefined) throw this.#missingFile(file);
     let model: ComposeModel;
     try {
       model = await loadComposeModel([path], { cwd: appDir, env });
@@ -656,6 +662,16 @@ export class AppSide {
   /** The Compose project's last log lines (all services), or none if Docker can't give them. */
   async #serviceLogs(): Promise<readonly string[]> {
     return this.#project === undefined ? [] : this.#project.logs(50).catch(() => []);
+  }
+
+  /** The Compose file's path: this side's copy, or the PR's backing-services file (G15). */
+  #servicesPath(file: string): string | undefined {
+    const { app, appDir, servicesFallbackDir } = this.#options;
+    const own = resolve(appDir, file);
+    if (existsSync(own)) return own;
+    if (app.mode !== 'commands' || servicesFallbackDir === undefined) return undefined;
+    const fallback = resolve(servicesFallbackDir, file);
+    return existsSync(fallback) ? fallback : undefined;
   }
 
   /** The error for a Compose file that isn't in this side's commit (G15: the first PR). */

@@ -183,6 +183,14 @@ jobs:
           if git diff --quiet; then echo "planted.ts didn't change"; exit 1; fi
           git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant the N+1'
           git switch --detach "$here"
+      - name: Plant the memory leak on a branch
+        run: |
+          here=$(git rev-parse HEAD)
+          git switch --create memory-leak
+          sed -i "s/^const PLANTED_IN_CODE: readonly Regression\[\] = \[\];/const PLANTED_IN_CODE: readonly Regression[] = ['memory-leak'];/" examples/shop/src/lib/planted.ts
+          if git diff --quiet; then echo "planted.ts didn't change"; exit 1; fi
+          git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant the memory leak'
+          git switch --detach "$here"
       # Each check reads the --json result, not only the exit code: exit 1 also
       # means "the PR's app didn't build or start", and exit 2 also means
       # "nothing could be compared".
@@ -197,18 +205,20 @@ jobs:
           # 0 is a pass; 2 (inconclusive) is fine with so few pairs; 1 would be a false alarm.
           [ "$code" -eq 0 ] || [ "$code" -eq 2 ]
           # Something was measured: both apps ran, no flow broke, and LCP was compared.
-          # And the same commit has no network or error findings (M6).
-          jq '.findings' aa.json
+          # And the same commit has no network or error findings (M6), and its memory
+          # check (M8) ran on browse without a warning.
+          jq '{findings, memory, memoryNotes: [.notes[] | select(test("[Mm]emory"))]}' aa.json
           jq --exit-status '
             .appFailure == null
             and all(.flowIssues[]; .kind != "broken")
             and any(.results[]; .kind == "timing" and .metric == "LCP")
             and .findings == []
+            and .memory.flow == "browse" and .memory.pairs == 5 and .memory.verdict != "warning"
           ' aa.json
       - name: The planted slow image is a regression
         run: |
           set +e
-          pnpm --silent pairrun compare --base HEAD --pr slow-image --config "$CONFIG" --pairs 8 --json > slow.json
+          pnpm --silent pairrun compare --base HEAD --pr slow-image --config "$CONFIG" --pairs 8 --no-memory --json > slow.json
           code=$?
           set -e
           echo "pairrun exited with $code"
@@ -220,6 +230,22 @@ jobs:
             and any(.results[]; .kind == "timing" and .flow == "browse"
               and .metric == "LCP" and .verdict == "regression")
           ' slow.json
+      - name: The planted memory leak is a memory warning (M8)
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr memory-leak --config "$CONFIG" --pairs 2 --json > leak.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          jq '{outcome, appFailure, flowIssues, memory, notes}' leak.json
+          # Memory only warns, so 2 pairs end in a pass or inconclusive, never a regression.
+          [ "$code" -eq 0 ] || [ "$code" -eq 2 ]
+          # About 1 MB more per visit to a product, in all 5 pairs of memory runs.
+          jq --exit-status '
+            .appFailure == null
+            and .memory.flow == "browse" and .memory.verdict == "warning"
+            and .memory.pr > 0.5 and .memory.pairs == 5
+          ' leak.json
       - name: 'Quick mode: the same commit has no findings (A/A)'
         run: |
           set +e

@@ -66,6 +66,30 @@ After a full run, pairrun checks whether the PR keeps more JavaScript memory tha
 
 It only warns (⚠️), and only when the PR grows more than base in every pair, by at least 0.5 MB per loop. A PR growing less than 0.1 MB per loop always passes. If the flow can't stay in one page (no link back to where it starts, or a reload), the check is skipped with a note. `--no-memory` turns it off; quick mode skips it.
 
+## On GitHub: the Action (early)
+
+`action.yml` at this repository's top folder is a GitHub Action. In a pull request workflow it compares the PR's head commit with its merge base on the same GitHub machine, writes the full result to the run's summary page, puts a note on each changed line that caused a problem, and uploads the raw files (samples, traces, network files, screenshots) as the `pairrun-results` artifact. It needs the whole git history and your `pairrun.yml`:
+
+```yaml
+on: pull_request
+permissions:
+  contents: read
+concurrency:
+  group: pairrun-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: abhinav077/pairrun@main
+```
+
+It only warns for now: the job fails on a regression only with `fail-on-regression: true`, and never because pairrun itself failed. Its other inputs are `config`, `mode` (`quick` or `full`), `pairs`, `memory`, `retention-days` and `cache`. With `cache` on (the default) it keeps package downloads, Playwright's browser and base's build between runs, so a new push to the same PR doesn't build base again; Compose apps use Docker's build cache in GitHub's cache. Results on the PR itself (a comment and a status) come next. [pairrun-playground](https://github.com/abhinav077/pairrun-playground) runs it on real pull requests.
+
 ## Example app
 
 [`examples/shop`](examples/shop) is a small Next.js and Postgres shop with nine performance bugs planted in it, each switched on with an environment variable: a slow image, a layout shift, a slow click, a duplicate request, N+1 queries, a console error, an uncaught error, a memory leak and a third-party script. pairrun's tests and demos run against it; [its README](examples/shop/README.md) explains how to run it and how to see each bug in DevTools.

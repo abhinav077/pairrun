@@ -179,7 +179,8 @@ runs:
         CACHE: ${{ inputs.cache }}
         APP_MODE: ${{ steps.install.outputs.mode }}
       run: |
-        set -uo pipefail
+        # GitHub runs bash with -e; pairrun's exit code is decided by the verdict step below.
+        set +e -u
         args=(compare --base "$BASE" --pr "$PR" --config "$CONFIG" --github --out "$RUNNER_TEMP/pairrun-results")
         if [ -n "$MODE" ]; then args+=("--$MODE"); fi
         if [ -n "$PAIRS" ]; then args+=(--pairs "$PAIRS"); fi

@@ -358,7 +358,7 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...analysisJson(analysis),
     ...comparisonJson(result, dropPairs),
   };
-  const rawPath = saveResult(dir, json);
+  const rawPath = shownPath(args, saveResult(dir, json));
   const context: CommentContext = {
     pairs: result.pairs,
     browser: result.browser,
@@ -426,7 +426,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   if (result.kind === 'pr-failed') {
     const analysis = appFailureAnalysis({ stage: result.stage, message: result.message });
     const json = { ...setup, pairs: result.pairs, durationMs, ...analysisJson(analysis) };
-    const rawPath = saveResult(dir, json);
+    const rawPath = shownPath(args, saveResult(dir, json));
     const context: CommentContext = {
       pairs: result.pairs,
       browser: '',
@@ -466,7 +466,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...(diff === undefined ? {} : { changedFiles: changedFilesJson(diff) }),
     ...comparisonJson(comparison, dropPairs),
   };
-  const rawPath = saveResult(dir, json);
+  const rawPath = shownPath(args, saveResult(dir, json));
   const context: CommentContext = {
     pairs: comparison.pairs,
     browser: result.browser,
@@ -719,6 +719,14 @@ export function hideCredentials(text: string): string {
 
 /** `scheme://` and the user name and password after it, up to the `@`. */
 const URL_CREDENTIALS = /\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#@"'`]+@/gi;
+
+/**
+ * Where the comment says the raw samples are: the saved file, or with `--github`, the
+ * uploaded artifact's name (I4), since the runner's own folder means nothing on the PR.
+ */
+function shownPath(args: CompareArgs, saved: string): string {
+  return args.github ? 'result.json in the pairrun-results artifact' : saved;
+}
 
 /** Saves every sample and the analysis, so every printed number can be traced (working rule 4). */
 function saveResult(dir: string, json: unknown): string {

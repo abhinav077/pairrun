@@ -175,6 +175,8 @@ describe('pairrun compare --github (G12)', () => {
     const summary = readFileSync(gh.summary, 'utf8');
     expect(summary).toContain('<!-- pairrun -->');
     expect(summary).toContain('https://github.com/octo/shop/actions/runs/42#artifacts');
+    // The runner's own folder means nothing on the PR: the comment names the artifact.
+    expect(summary).toContain('`result.json in the pairrun-results artifact`');
     const [dir] = readdirSync(out);
     expect(readFileSync(join(out, dir ?? '', 'comment.md'), 'utf8')).toBe(c.out[0]);
     const output = readFileSync(gh.output, 'utf8');

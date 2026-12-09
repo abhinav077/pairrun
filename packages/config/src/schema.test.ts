@@ -1,0 +1,126 @@
+/**
+ * The JSON Schema for editors (schema/pairrun.schema.json) must agree with the
+ * config reader: the same keys, and the same answer on good and bad files.
+ */
+
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { Ajv } from 'ajv';
+import { describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
+
+import { CONFIG_KEYS, parseConfig } from './config.js';
+
+const ROOT = join(import.meta.dirname, '../../..');
+const schema = JSON.parse(readFileSync(join(ROOT, 'schema/pairrun.schema.json'), 'utf8')) as {
+  properties: Record<string, { properties?: Record<string, unknown> } & Record<string, unknown>>;
+};
+const validate = new Ajv({ allErrors: true, strict: false }).compile(schema);
+
+function schemaAccepts(text: string): boolean {
+  return validate(parse(text));
+}
+
+function readerAccepts(text: string): boolean {
+  try {
+    parseConfig(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const keys = (object: { properties?: Record<string, unknown> } | undefined): string[] =>
+  Object.keys(object?.properties ?? {}).toSorted();
+
+describe('pairrun.schema.json', () => {
+  it('lists the same keys as the config reader', () => {
+    const p = schema.properties;
+    const app = p.app as { properties: Record<string, { properties?: Record<string, unknown> }> };
+    const flowObjects = (
+      p.flows as { items: { anyOf: { properties?: Record<string, unknown> }[] } }
+    ).items.anyOf.flatMap((item) => Object.keys(item.properties ?? {}));
+    expect(keys(schema)).toEqual(CONFIG_KEYS.top.toSorted());
+    expect(keys(app)).toEqual(CONFIG_KEYS.app.toSorted());
+    expect(keys(app.properties.database)).toEqual(CONFIG_KEYS.database.toSorted());
+    expect([...new Set(flowObjects)].toSorted()).toEqual(CONFIG_KEYS.flow.toSorted());
+    expect(keys(p.auth)).toEqual(CONFIG_KEYS.auth.toSorted());
+    expect(keys(p.network)).toEqual(CONFIG_KEYS.network.toSorted());
+    expect(keys(p.thresholds)).toEqual(CONFIG_KEYS.thresholds.toSorted());
+    expect(keys(p.run)).toEqual(CONFIG_KEYS.run.toSorted());
+    expect(keys(p.artifacts)).toEqual(CONFIG_KEYS.artifacts.toSorted());
+  });
+
+  it.each(['examples/shop/pairrun.yml', 'examples/shop/pairrun.compose.yml'])(
+    'accepts %s',
+    (path) => {
+      const text = readFileSync(join(ROOT, path), 'utf8');
+      expect(readerAccepts(text)).toBe(true);
+      expect(schemaAccepts(text)).toBe(true);
+    },
+  );
+
+  const FULL = `version: 1
+app:
+  build: npm ci && npm run build
+  start: npm start
+  port: 3000
+  ready: /healthz
+  services: docker-compose.db.yml
+  seed: npm run seed
+  secrets: [STRIPE_TEST_KEY]
+  database: { service: db, url_env: DATABASE_URL, queries: true }
+flows:
+  - perf/checkout.spec.ts
+  - url: /
+  - file: perf/home.spec.ts
+    memory: true
+auth: { setup: perf/login.setup.ts }
+network: { allow: [fonts.googleapis.com, "*.example.com"] }
+run: { mode: quick, drafts: false, profile: none }
+thresholds:
+  lcp: { floor: "5%" }
+  inp: { floor: 7.5 }
+  cls: { floor: 0.02 }
+comment: changes
+blocking: off
+ignore: ["**/*.md", "docs/**"]
+artifacts: { retention_days: 30 }
+`;
+
+  it("accepts every key in the spec's example", () => {
+    expect(readerAccepts(FULL)).toBe(true);
+    expect(schemaAccepts(FULL)).toBe(true);
+  });
+
+  const MINIMAL = 'version: 1\napp:\n  start: npm start\nflows:\n  - perf/home.spec.ts\n';
+  const BAD: [string, string][] = [
+    ['version 2', MINIMAL.replace('version: 1', 'version: 2')],
+    ['no flows', 'version: 1\napp:\n  start: npm start\n'],
+    ['an unknown key', `${MINIMAL}colour: blue\n`],
+    ['start and compose', MINIMAL.replace('  start:', '  compose: c.yml\n  start:')],
+    [
+      'compose without a port',
+      'version: 1\napp:\n  compose: c.yml\n  service: web\nflows: [a.ts]\n',
+    ],
+    ['an absolute flow path', MINIMAL.replace('perf/home', '/perf/home')],
+    ['a full URL as a flow', `${MINIMAL}  - url: https://example.com/\n`],
+    ['a url flow with memory', `${MINIMAL}  - { url: /, memory: true }\n`],
+    ['a bad run mode', `${MINIMAL}run: { mode: fast }\n`],
+    ['a floor of 0', `${MINIMAL}thresholds: { lcp: { floor: 0 } }\n`],
+    ['a percent CLS floor', `${MINIMAL}thresholds: { cls: { floor: "2%" } }\n`],
+    ['retention of 91 days', `${MINIMAL}artifacts: { retention_days: 91 }\n`],
+    [
+      'a database without services',
+      MINIMAL.replace('npm start', 'npm start\n  database: { service: db }'),
+    ],
+    ['a host with https://', `${MINIMAL}network: { allow: ["https://a.com"] }\n`],
+    ['a bad secret name', MINIMAL.replace('npm start', 'npm start\n  secrets: [1KEY]')],
+  ];
+
+  it.each(BAD)('rejects %s, like the reader', (_name, text) => {
+    expect(readerAccepts(text)).toBe(false);
+    expect(schemaAccepts(text)).toBe(false);
+  });
+});

@@ -97,6 +97,7 @@ describe('pairrun init', () => {
     const detection = detectProject(join(ROOT, 'examples/shop'));
     expect(detection.framework).toBe('Next.js');
     expect(detection.seed).toBe('npm run seed');
+    expect(detection.health).toBe('/healthz');
     const dbFile = detection.compose.find((file) => file.file === 'docker-compose.db.yml');
     expect(dbFile?.postgres).toEqual(['db']);
     // docker-compose.yml includes the database file and builds the app.
@@ -174,6 +175,14 @@ describe('pairrun init', () => {
     const label = measureStub('label', 'web/pairrun.yml');
     expect(label).toContain("contains(github.event.pull_request.labels.*.name, 'pairrun')");
     expect(label).toContain('config: web/pairrun.yml');
+  });
+
+  it('finds a health route in server code', () => {
+    const dir = repo({
+      'package.json': JSON.stringify({ scripts: { start: 'node src/server.js' } }),
+      'src/server.js': "app.get('/health', (req, res) => res.send('ok'));\n",
+    });
+    expect(detectProject(dir).health).toBe('/health');
   });
 
   it('recognises dev servers', () => {

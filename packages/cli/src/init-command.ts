@@ -123,7 +123,7 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
 
   const answers: InitAnswers = {
     app,
-    ready: '/',
+    ready: detection.health ?? '/',
     flows,
     schedule,
     configPath,
@@ -157,7 +157,7 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
   }
   for (const note of detection.notes) io.stdout(`\nNote: ${note}.\n`);
   if (lhci?.problem !== undefined) io.stdout(`\nNote: ${lhci.problem}.\n`);
-  io.stdout(nextSteps(app, schedule, written.length > 0));
+  io.stdout(nextSteps(app, schedule, written.length > 0, detection.health));
 
   if (interactive && io.runDoctor !== undefined) {
     const doctor = await prompt.yesNo(
@@ -388,11 +388,23 @@ function describeDetection(detection: Detection, app: InitApp): string {
   }
   if (app.database !== undefined) lines.push(`  database ${app.database} (Postgres)`);
   if (app.seed !== undefined) lines.push(`  seed     ${app.seed}`);
+  if (detection.health !== undefined) lines.push(`  ready    ${detection.health}`);
   return `${lines.join('\n')}\n`;
 }
 
-function nextSteps(app: InitApp, schedule: Schedule, wroteSomething: boolean): string {
+function nextSteps(
+  app: InitApp,
+  schedule: Schedule,
+  wroteSomething: boolean,
+  health: string | undefined,
+): string {
   const lines = [''];
+  if (app.database !== undefined && health === undefined) {
+    lines.push(
+      "app.ready is /. pairrun seeds the database only after the app answers there, so if / reads the database it can't answer yet: add a health route that answers 200 without the database (like /healthz) and set app.ready to it.",
+      '',
+    );
+  }
   if (app.database !== undefined && app.seed === undefined) {
     lines.push(
       'Your app has a database but no seed command was found: add app.seed to pairrun.yml so both sides start with the same data.',

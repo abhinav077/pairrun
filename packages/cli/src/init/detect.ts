@@ -39,6 +39,8 @@ export interface Detection {
   /** Where `start` came from, for the summary. */
   readonly startFrom?: string;
   readonly seed?: string;
+  /** A health route the app has, like `/healthz`: a ready path that needs no data. */
+  readonly health?: string;
   /** Every Compose file found, with what it runs. */
   readonly compose: readonly ComposeInfo[];
   readonly playwright?: { readonly config: string; readonly tests: readonly string[] };
@@ -68,6 +70,7 @@ export function detectProject(dir: string): Detection {
   const compose = findCompose(dir);
   const playwright = findPlaywright(dir);
   const lhci = findLhci(dir);
+  const health = findHealthPath(dir);
   return {
     ...(packageManager === undefined ? {} : { packageManager }),
     ...(framework === undefined ? {} : { framework: framework.name }),
@@ -76,6 +79,7 @@ export function detectProject(dir: string): Detection {
     compose,
     ...(playwright === undefined ? {} : { playwright }),
     ...(lhci === undefined ? {} : { lhci }),
+    ...(health === undefined ? {} : { health }),
     notes,
   };
 }
@@ -313,6 +317,77 @@ function containerPort(service: ComposeService): number | undefined {
     if (Number.isInteger(port) && port > 0 && port < 65_536) return port;
   }
   return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// A health route: the best ready path, since pairrun seeds only after the app answers
+// ---------------------------------------------------------------------------
+
+const HEALTH_PATHS = ['/healthz', '/health', '/api/health', '/api/healthz', '/livez', '/readyz'];
+
+function findHealthPath(dir: string): string | undefined {
+  // Next.js, file-based routes: app/healthz/route.ts, pages/api/health.ts and so on.
+  for (const path of HEALTH_PATHS) {
+    const name = path.slice(1);
+    const candidates = ['app', 'src/app'].flatMap((base) =>
+      ['ts', 'js', 'mjs'].map((ext) => join(dir, base, name, `route.${ext}`)),
+    );
+    if (name.startsWith('api/')) {
+      candidates.push(
+        ...['pages', 'src/pages'].flatMap((base) =>
+          ['ts', 'js'].map((ext) => join(dir, base, `${name}.${ext}`)),
+        ),
+      );
+    }
+    if (candidates.some((file) => existsSync(file))) return path;
+  }
+  // Rails 7.1+ apps get GET /up from the generator.
+  if (/["']up["']\s*(=>|to:)/.test(readText(join(dir, 'config/routes.rb')))) return '/up';
+  // Anything else: a quoted route in the server code, like app.get('/healthz', …).
+  const quoted = new RegExp(`['"\`](${HEALTH_PATHS.join('|')})['"\`]`);
+  for (const file of sourceFiles(dir)) {
+    const found = quoted.exec(readText(file))?.[1];
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/** The app's own source files to search, a few folders deep, skipping dependencies and builds. */
+function sourceFiles(dir: string, depth = 0): string[] {
+  if (depth > 3) return [];
+  const skip = new Set([
+    'node_modules',
+    'dist',
+    'build',
+    '.next',
+    'coverage',
+    'vendor',
+    'public',
+    'test',
+    'tests',
+  ]);
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries.flatMap((entry) => {
+    if (entry.name.startsWith('.') || skip.has(entry.name)) return [];
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return sourceFiles(path, depth + 1);
+    return /\.(m?[jt]sx?|py|rb|go)$/.test(entry.name) && !/\.(test|spec)\./.test(entry.name)
+      ? [path]
+      : [];
+  });
+}
+
+function readText(path: string): string {
+  try {
+    return statSync(path).size > 200_000 ? '' : readFileSync(path, 'utf8');
+  } catch {
+    return '';
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -88,6 +88,7 @@ Run `app.build` yourself in a fresh clone to see why. Secrets the build needs go
 - the app listens on a fixed port instead of `$PORT` (pairrun picks a free port for each side);
 - it needs a database address in a variable other than `DATABASE_URL` (set `app.database.url_env`);
 - `app.ready` points at a page that needs a login or redirects.
+- `app.ready` points at a page that reads the database. pairrun seeds the database only after the app answers, so such a page fails until then (often with a 500). Use a health route that answers 200 without the database, like `/healthz`; `init` picks one when it finds it.
 
 The last lines of the app's log are printed above (secrets removed). They never go into PR comments.
 

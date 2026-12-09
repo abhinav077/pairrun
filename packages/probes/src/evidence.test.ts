@@ -114,6 +114,9 @@ describe('source maps', () => {
     );
     expect(sourcePath('http://localhost:3001/_next/../src/a.ts')).toBe('src/a.ts');
     expect(sourcePath('../../src/a.ts')).toBe('src/a.ts');
+    expect(sourcePath('turbopack:///[project]/src/app/login/data:750774 <text/javascript>')).toBe(
+      '',
+    );
     expect(isDependency('examples/shop/node_modules/react/index.js')).toBe(true);
     expect(isDependency('webpack/runtime/x')).toBe(true);
     expect(isDependency('src/a.ts')).toBe(false);

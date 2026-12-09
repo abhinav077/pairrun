@@ -218,7 +218,9 @@ export function sourcePath(source: string): string {
     if (parts.length === 0 && /^\[.*\]$/.test(part)) continue;
     parts.push(part);
   }
-  return parts.join('/');
+  const path = parts.join('/');
+  // An inline script the bundler named after its data: address is no file.
+  return /(^|\/)data:/.test(path) ? '' : path;
 }
 
 /** A dependency's file, or the bundler's own code. */

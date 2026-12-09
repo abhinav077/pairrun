@@ -17,6 +17,7 @@
   ],
   "dependencies": {
     "@pairrun/analysis": "workspace:*",
-    "@pairrun/stats": "workspace:*"
+    "@pairrun/stats": "workspace:*",
+    "marked": "^18.4.1"
   }
 }

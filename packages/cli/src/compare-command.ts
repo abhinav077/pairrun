@@ -41,6 +41,7 @@ import {
   parseStudy,
   QUICK_RUNS,
   studyLabel,
+  takeSecrets,
   type ComparisonResult,
   type MemoryRunRecord,
   type RunMode,
@@ -378,8 +379,11 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     mode: args.runMode ?? 'full',
     pairs: args.pairs ?? DEFAULT_PAIRS,
   };
+  // I5: the repository's secrets, taken out of pairrun's own environment first.
+  const secrets = takeSecrets(process.env);
   const result = await compareRefs({
     cwd: process.cwd(),
+    secrets,
     base: args.base,
     pr: args.pr,
     configFile: args.configFile,

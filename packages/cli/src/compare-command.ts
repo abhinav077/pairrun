@@ -32,10 +32,13 @@ import {
   compareRefs,
   compareUrls,
   flagOffSpeed,
+  MEMORY_LOOPS,
+  MEMORY_RUNS,
   parseStudy,
   QUICK_RUNS,
   studyLabel,
   type ComparisonResult,
+  type MemoryRunRecord,
   type RunMode,
   type RunRecord,
   type StudySettings,
@@ -67,6 +70,8 @@ interface CommonArgs {
   readonly runMode?: RunMode;
   readonly json: boolean;
   readonly outDir: string;
+  /** `--no-memory`: skip the memory check (D4.1). */
+  readonly memory: boolean;
 }
 
 /** Two running copies of the app (J4). */
@@ -123,6 +128,9 @@ Options:
   --full             a full run, even if pairrun.yml says run.mode: quick
   --pairs <n>        number of base/PR pairs (default ${String(DEFAULT_PAIRS)}; with --quick, runs
                      per side, 1 to ${String(QUICK_RUNS)}, default ${String(QUICK_RUNS)})
+  --no-memory        skip the memory check: after a full run, pairrun loops one
+                     flow ${String(MEMORY_LOOPS)} times in one page, ${String(MEMORY_RUNS)} runs per side, to catch
+                     memory that keeps growing (warns only)
   --out <dir>        where results are saved (default .pairrun)
   --json             print the result as JSON instead of the comment
   -h, --help         show this help
@@ -150,6 +158,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         full: { type: 'boolean' },
         out: { type: 'string' },
         json: { type: 'boolean' },
+        'no-memory': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
       strict: true,
@@ -190,6 +199,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
     ...(runMode === undefined ? {} : { runMode }),
     json: v.json === true,
     outDir: v.out ?? '.pairrun',
+    memory: v['no-memory'] !== true,
   };
 
   const urlFlags = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] !== undefined);
@@ -306,6 +316,8 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     allow: args.allow,
     outDir: dir,
     onRun: progress(io, () => ({ mode: runMode, pairs })),
+    memory: args.memory,
+    onMemoryRun: memoryProgress(io),
     ...(signal === undefined ? {} : { signal }),
   });
   const { analysis, dropPairs } = analyzeRuns(result, `${args.baseUrl} ${args.prUrl}`, runMode);
@@ -361,6 +373,8 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
       io.stderr(`${line}\n`);
     },
     onRun: progress(io, () => plan),
+    memory: args.memory,
+    onMemoryRun: memoryProgress(io),
     ...(signal === undefined ? {} : { signal }),
   });
   const durationMs = Date.now() - started;
@@ -489,6 +503,7 @@ function analyzeRuns(
     flows: result.flows,
     dropPairs,
     mode: runMode,
+    ...(result.memory === undefined ? {} : { memory: result.memory }),
     ...(floors === undefined ? {} : { floors }),
   });
   return { analysis, dropPairs };
@@ -518,6 +533,7 @@ export function analysisJson(analysis: ComparisonAnalysis): Record<string, unkno
     findings: analysis.findings,
     links: analysis.links,
     flowIssues: analysis.flowIssues,
+    ...(analysis.memory === undefined ? {} : { memory: analysis.memory }),
     skipped: analysis.skipped,
     notes: analysis.notes,
   };
@@ -533,6 +549,8 @@ function comparisonJson(
     speedChecks: result.speedChecks,
     droppedPairs: dropPairs,
     runs: result.runs,
+    // Every memory run's heap readings (D4.1), so the growth per loop can be traced.
+    ...(result.memory === undefined ? {} : { memoryRuns: result.memory }),
   };
 }
 
@@ -581,6 +599,22 @@ function progress(
   };
 }
 
+/** A progress line per memory run (D4.1): the heap after each loop, in MB. */
+function memoryProgress(io: CompareIo): (run: MemoryRunRecord) => void {
+  return (run) => {
+    const heap = run.heapMb.map((mb) => mb.toFixed(1)).join(' ');
+    const outcome =
+      run.notLooped !== undefined
+        ? `stopped: ${shorten(run.notLooped, 120)}`
+        : run.failure !== undefined
+          ? `failed: ${shorten(hideCredentials(run.failure.message), 100)}`
+          : `heap ${heap} MB`;
+    io.stderr(
+      `  [${String(run.sequence + 1).padStart(3)}] ${run.flow} · memory ${String(run.pair + 1)}/${String(MEMORY_RUNS)} · ${run.side.padEnd(4)} ${outcome}\n`,
+    );
+  };
+}
+
 /** `, 12 queries` for the progress line, when the run recorded its database queries (D3). */
 function queriesWords(queries: Parameters<typeof totalQueries>[0] | undefined): string {
   if (queries === undefined) return '';
@@ -621,7 +655,7 @@ export function summaryLine(analysis: ComparisonAnalysis): string {
   const found = (verdict: Finding['verdict']): string[] =>
     analysis.findings.filter((f) => f.verdict === verdict).map(findingLine);
   const regressions = [...worse(true), ...found('regression')];
-  const warnings = [...worse(false), ...found('warning'), ...failedInPr];
+  const warnings = [...worse(false), ...found('warning'), ...failedInPr, ...memoryLine(analysis)];
   if (regressions.length > 0) return [...regressions, ...warnings].join('\n');
   if (analysis.mode === 'quick' && analysis.outcome === 'pass') {
     return [
@@ -646,6 +680,22 @@ export function summaryLine(analysis: ComparisonAnalysis): string {
     ...warnings,
     `✅ Pass. Smallest change this run could catch: ${catches.join(', ') || 'see the table above'}.`,
   ].join('\n');
+}
+
+/** `⚠️ Memory growth in "browse": +1.0 MB per loop (base ±0.0 MB)`, when memory warns (D4.1). */
+function memoryLine(analysis: ComparisonAnalysis): string[] {
+  const memory = analysis.memory;
+  if (memory?.verdict !== 'warning') return [];
+  return [
+    `⚠️ Memory growth in "${memory.flow}": ${signedMb(memory.pr)} per loop (base ${signedMb(memory.base)})`,
+  ];
+}
+
+/** `+1.0 MB`, `−0.2 MB`, `±0.0 MB`, as the comment writes them. */
+function signedMb(mb: number): string {
+  const rounded = Math.round(mb * 10) / 10;
+  const sign = rounded === 0 ? '±' : rounded < 0 ? '−' : '+';
+  return `${sign}${Math.abs(rounded).toFixed(1)} MB`;
 }
 
 /** `⛔ N+1 API calls in "browse · open shop": GET /api/ratings/:id (1× → 24×)`. */

@@ -18,10 +18,15 @@ describe('parseCompareArgs', () => {
       allow: [],
       json: false,
       outDir: '.pairrun',
+      memory: true,
     });
     expect(
       parseCompareArgs([...required, '--flow', 'f.ts', '--pairs', '30', '--json', '--out', 'x']),
     ).toMatchObject({ pairs: 30, json: true, outDir: 'x' });
+    expect(parseCompareArgs([...required, '--flow', 'f.ts', '--no-memory'])).toMatchObject({
+      memory: false,
+    });
+    expect(parseCompareArgs(['--base', 'main', '--no-memory'])).toMatchObject({ memory: false });
   });
 
   it('reads --quick and --full, and checks --pairs against the mode (J6)', () => {
@@ -98,6 +103,7 @@ describe('parseCompareArgs', () => {
       study: DEFAULT_STUDY,
       json: false,
       outDir: '.pairrun',
+      memory: true,
     });
     expect(
       parseCompareArgs([
@@ -203,6 +209,31 @@ describe('outcome and summary', () => {
   it('names the regression and its size in ms', () => {
     const analysis = analysisWith({ outcome: 'regression', results: [lcp] });
     expect(summaryLine(analysis)).toBe('⛔ LCP regression in "home page": +300 ms (+1,200%)');
+  });
+
+  it('names a memory warning, which never changes the outcome (D4.1)', () => {
+    const memory = {
+      flow: 'browse',
+      pairs: 5,
+      base: 0.02,
+      pr: 1.04,
+      shift: 1.01,
+      interval: { low: 0.95, high: 1.08 },
+      delta: 0.5,
+      pWorse: 1 / 32,
+      verdict: 'warning',
+    } as const;
+    expect(summaryLine(analysisWith({ results: [{ ...lcp, verdict: 'pass' }], memory }))).toBe(
+      '⚠️ Memory growth in "browse": +1.0 MB per loop (base ±0.0 MB)\n✅ Pass. Smallest change this run could catch: LCP 5.0% in "home page".',
+    );
+    expect(
+      summaryLine(
+        analysisWith({
+          results: [{ ...lcp, verdict: 'pass' }],
+          memory: { ...memory, verdict: 'pass' },
+        }),
+      ),
+    ).toBe('✅ Pass. Smallest change this run could catch: LCP 5.0% in "home page".');
   });
 
   it('says what a pass could have caught', () => {

@@ -44,6 +44,13 @@ import {
 import { cpuDeltaMs, rendererSnapshot, type CpuSnapshot } from './cpu-time.js';
 import { withStepRecorder, type Flow, type StepTiming, type StorageState } from './flow-api.js';
 import { createSpeedCheck, readStealMs } from './machine.js';
+import {
+  MEMORY_LOOPS,
+  MEMORY_RUNS,
+  runMemoryOnce,
+  type MemoryReport,
+  type MemoryRunRecord,
+} from './memory-loop.js';
 import type { QueryRecorder } from './query-log.js';
 import type { BlockMode } from './study.js';
 
@@ -173,6 +180,17 @@ export interface ComparisonOptions {
   readonly outDir?: string;
   /** Called after every run, warm-ups and diagnostic runs included. */
   readonly onRun?: (run: RunRecord) => void;
+  /**
+   * The memory check (D4.1): which flow (one of `flows`), and optionally fewer runs or loops
+   * (tests). Full mode only; left out, there's no memory check.
+   */
+  readonly memory?: {
+    readonly flow: Flow;
+    readonly runs?: number;
+    readonly loops?: number;
+  };
+  /** Called after every memory run. */
+  readonly onMemoryRun?: (run: MemoryRunRecord) => void;
   /** How long one run may take, in ms. Default RUN_TIMEOUT_MS. */
   readonly runTimeoutMs?: number;
   /**
@@ -188,6 +206,8 @@ export interface ComparisonResult {
   /** Every run in order: warm-ups, timing runs and diagnostic runs. */
   readonly runs: readonly RunRecord[];
   readonly speedChecks: readonly SpeedCheckRecord[];
+  /** The memory check (D4.1), when it was asked for. */
+  readonly memory?: MemoryReport;
   /** The date every page started at (C8), in ms since 1970. */
   readonly startTime: number;
 }
@@ -249,6 +269,7 @@ export async function runComparison(options: ComparisonOptions): Promise<Compari
 
 async function compare(options: ComparisonOptions, strays: StrayErrors): Promise<ComparisonResult> {
   const startTime = Date.now();
+  let memorySequence = 0;
   const runs: RunRecord[] = [];
   const speedChecks: SpeedCheckRecord[] = [];
   const speedCheck = createSpeedCheck();
@@ -354,6 +375,17 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
   }
   strays.throwIfFatal();
 
+  const memory =
+    options.memory === undefined || options.mode === 'quick'
+      ? undefined
+      : await memoryCheck(options, options.memory, stateOf(options.memory.flow).status, {
+          startTime,
+          strays,
+          // Memory runs continue the sequence of runs.
+          nextSequence: () => runs.length + memorySequence++,
+        });
+  strays.throwIfFatal();
+
   return {
     flows: options.flows.map((flow) => {
       const state = stateOf(flow);
@@ -369,8 +401,61 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
     pairs: options.pairs,
     runs,
     speedChecks,
+    ...(memory === undefined ? {} : { memory }),
     startTime,
   };
+}
+
+/**
+ * The memory runs (D4.1), after the diagnostic runs: MEMORY_RUNS per side, in the
+ * same alternating order as the pairs. A run that can't stay in one document stops
+ * the check, with its reason.
+ */
+async function memoryCheck(
+  options: ComparisonOptions,
+  memory: NonNullable<ComparisonOptions['memory']>,
+  status: FlowStatus,
+  shared: { startTime: number; strays: StrayErrors; nextSequence: () => number },
+): Promise<MemoryReport> {
+  const { flow } = memory;
+  if (status !== 'measured') {
+    return { flow: flow.name, runs: [], stopped: "the flow didn't run on both sides" };
+  }
+  const runs: MemoryRunRecord[] = [];
+  const loops = memory.loops ?? MEMORY_LOOPS;
+  for (let pair = 0; pair < (memory.runs ?? MEMORY_RUNS); pair++) {
+    for (const side of pairOrder(pair)) {
+      shared.strays.throwIfFatal();
+      throwIfStopped(options.signal);
+      const record = await runMemoryOnce({
+        browser: options.browser,
+        flow,
+        side,
+        target: options.sides[side],
+        pair,
+        sequence: shared.nextSequence(),
+        controls: browserControlScript({
+          startTime: shared.startTime,
+          seed: runSeed(RANDOM_SEED, { flow: flow.name, kind: 'memory', pair }),
+        }),
+        allow: options.allow ?? [],
+        block: options.block ?? 'route',
+        settle: options.settle ?? {},
+        // Each loop gets as long as a whole timing run.
+        timeoutMs: (options.runTimeoutMs ?? RUN_TIMEOUT_MS) * loops,
+        loops,
+        strays: shared.strays,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      });
+      throwIfStopped(options.signal);
+      runs.push(record);
+      options.onMemoryRun?.(record);
+      if (record.notLooped !== undefined) {
+        return { flow: flow.name, runs, stopped: record.notLooped };
+      }
+    }
+  }
+  return { flow: flow.name, runs };
 }
 
 /** A flow's status from whether its warm-up passed on each side (spec B's table). */

@@ -27,6 +27,22 @@ export {
   NOISE_MULTIPLIER,
   PRIVATE_REPO,
 } from './defaults.js';
+export {
+  attachCauses,
+  CAUSE_LABELS,
+  changeNear,
+  HUNK_LINES,
+  MIN_SHARED_WORDS,
+  resolveFile,
+  urlLiterals,
+  words,
+  type Cause,
+  type CauseInput,
+  type CauseLabel,
+  type FlowDiagnostics,
+  type FlowEvidence,
+} from './causes.js';
+export { parseDiff, type ChangedFile, type ChangedLine, type Hunk, type PrDiff } from './diff.js';
 export { describeDrift, findDrift, type Drift } from './drift.js';
 export {
   ERROR_SHARE,

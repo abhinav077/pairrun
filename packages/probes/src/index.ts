@@ -29,6 +29,32 @@ export {
   type SettleOptions,
   type StepNetwork,
 } from './network-recorder.js';
+export {
+  EvidenceRecorder,
+  LCP_BINDING,
+  LCP_SCRIPT,
+  parseStackText,
+  type CdpSessionLike,
+} from './evidence-recorder.js';
+export {
+  isDependency,
+  ranLines,
+  sourcePath,
+  SourceMaps,
+  toRanges,
+  type CoverageRange,
+  type FetchText,
+  type LoadedScript,
+} from './source-maps.js';
+export type {
+  ErrorEvidence,
+  LcpElement,
+  LineRanges,
+  RequestEvidence,
+  RunEvidence,
+  SourceFrame,
+  StepEvidence,
+} from './evidence.js';
 export type { QueryCount, QueryMark, RequestWindow, RunQueries, StepQueries } from './queries.js';
 export { normalizeMessage } from './normalize-message.js';
 export { isSessionStatement, normalizeSql, sqlRoute } from './normalize-sql.js';

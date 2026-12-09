@@ -23,6 +23,8 @@ export {
   type StorageState,
   type TestFunction,
 } from './flow-api.js';
+export { prDiff } from './git.js';
+export { shippedSources } from './shipped-sources.js';
 export { loadFlows, loadFlowSources, urlFlow, type FlowSource } from './load-flows.js';
 export { flagOffSpeed, machineInfo, type MachineInfo } from './machine.js';
 export {
@@ -50,6 +52,7 @@ export {
   pairOrder,
   QUICK_RUNS,
   RANDOM_SEED,
+  appFetcher,
   runComparison,
   type ComparisonOptions,
   type ComparisonResult,

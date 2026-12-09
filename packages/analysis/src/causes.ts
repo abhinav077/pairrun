@@ -1,0 +1,503 @@
+/**
+ * Finding the cause (spec F2, F6, F9): ties each finding to a line the PR
+ * changed, using what the PR's diagnostic runs recorded (stacks, the code that
+ * ran in each step, the LCP element), and labels how sure that is:
+ *
+ * - **in your diff**: the stack's own line (the one that sent the request,
+ *   threw, or logged) is in a changed hunk, or the request's address is written
+ *   in a changed line;
+ * - **called from your diff**: a frame further down the stack is;
+ * - **likely**: nothing on the way passes through a changed line, but a changed
+ *   line is in a file on the stack, ran in the step, or (database queries, the
+ *   LCP picture) uses the same words.
+ *
+ * "In a changed hunk" means within HUNK_LINES of a line the PR added or changed,
+ * git's own context: the line that throws is often just after the one edited.
+ * One cause per finding, the most certain one.
+ */
+
+import type {
+  ErrorKind,
+  LcpElement,
+  LineRanges,
+  RunEvidence,
+  SourceFrame,
+  StepEvidence,
+} from '@pairrun/probes';
+
+import type { ComparisonAnalysis, TimingResult } from './analyze-comparison.js';
+import type { ChangedFile, PrDiff } from './diff.js';
+import type { MemoryResult } from './memory.js';
+import type { Finding } from './network-findings.js';
+
+export type CauseLabel = 'in-diff' | 'called-from-diff' | 'likely';
+
+export const CAUSE_LABELS: Readonly<Record<CauseLabel, string>> = {
+  'in-diff': 'in your diff',
+  'called-from-diff': 'called from your diff',
+  likely: 'likely',
+};
+
+/** A frame within this many lines of a changed line is "in your diff" (git's context). */
+export const HUNK_LINES = 3;
+/** A hunk must share this many distinct words with a finding to be "likely" by words alone. */
+export const MIN_SHARED_WORDS = 2;
+
+export interface Cause {
+  /** The changed file, from the repository's top folder. */
+  readonly file: string;
+  /** The changed line (1-based, in the PR's version). */
+  readonly line: number;
+  readonly label: CauseLabel;
+  /** How it was found. */
+  readonly how: 'stack' | 'url' | 'ran' | 'words';
+  /** Where the browser saw it, when that's another line: the frame that sent or threw. */
+  readonly seen?: { readonly file: string; readonly line: number };
+}
+
+/** The PR's and base's diagnostic runs of one flow. */
+export interface FlowEvidence {
+  readonly flow: string;
+  readonly base: readonly RunEvidence[];
+  readonly pr: readonly RunEvidence[];
+}
+
+/** F9 for one flow: what got slower, seen side by side. */
+export interface FlowDiagnostics {
+  readonly flow: string;
+  readonly lcp: { readonly base?: LcpElement; readonly pr?: LcpElement };
+  /** Each step's screenshot from the first diagnostic run of each side. */
+  readonly screenshots: readonly {
+    readonly step: string;
+    readonly base?: string;
+    readonly pr?: string;
+  }[];
+}
+
+export interface CauseInput {
+  /** The PR's diff. Without one (two URLs), only the diagnostics are added. */
+  readonly diff?: PrDiff;
+  /** The app's folder (pairrun.yml's), from the repository's top folder; `''` at the top. */
+  readonly appDir?: string;
+  readonly evidence: readonly FlowEvidence[];
+  /**
+   * Every front-end source file the PR's build ships with a source map (source paths, as
+   * in the evidence). Changed ones that no flow loaded make the "not covered" note.
+   */
+  readonly frontEndFiles?: readonly string[];
+}
+
+/** Adds causes, F9's diagnostics and the "not covered" note to an analysis. */
+export function attachCauses(analysis: ComparisonAnalysis, input: CauseInput): ComparisonAnalysis {
+  const diagnostics = input.evidence.map(flowDiagnostics);
+  const { diff } = input;
+  if (diff === undefined) return { ...analysis, diagnostics };
+  const finder = new CauseFinder(diff, input.appDir ?? '');
+  const byFlow = new Map(input.evidence.map((e) => [e.flow, e]));
+  const evidenceOf = (flow: string): readonly RunEvidence[] => byFlow.get(flow)?.pr ?? [];
+
+  const findings = analysis.findings.map((finding) => {
+    if (finding.verdict === 'info') return finding;
+    const cause = finder.forFinding(finding, evidenceOf(finding.flow));
+    return cause === undefined ? finding : { ...finding, cause };
+  });
+  const results = analysis.results.map((result) => {
+    if (result.kind !== 'timing') return result;
+    if (result.verdict !== 'regression' && result.verdict !== 'warning') return result;
+    const cause = finder.forTiming(result, byFlow.get(result.flow));
+    return cause === undefined ? result : { ...result, cause };
+  });
+  let memory: MemoryResult | undefined = analysis.memory;
+  if (memory?.verdict === 'warning') {
+    const cause = finder.fromRan(evidenceOf(memory.flow), undefined);
+    if (cause !== undefined) memory = { ...memory, cause };
+  }
+  const notCovered = notCoveredFiles(diff, input.appDir ?? '', input.evidence, input.frontEndFiles);
+  return {
+    ...analysis,
+    findings,
+    results,
+    ...(memory === undefined ? {} : { memory }),
+    diagnostics,
+    ...(notCovered.length === 0 ? {} : { notCovered }),
+  };
+}
+
+function flowDiagnostics(evidence: FlowEvidence): FlowDiagnostics {
+  const base = evidence.base[0];
+  const pr = evidence.pr[0];
+  const steps: string[] = [];
+  for (const run of [base, pr]) {
+    for (const step of run?.steps ?? []) if (!steps.includes(step.step)) steps.push(step.step);
+  }
+  const shot = (run: RunEvidence | undefined, step: string): string | undefined =>
+    run?.steps.find((s) => s.step === step)?.screenshot;
+  const baseLcp = evidence.base.find((run) => run.lcp !== undefined)?.lcp;
+  const prLcp = evidence.pr.find((run) => run.lcp !== undefined)?.lcp;
+  return {
+    flow: evidence.flow,
+    lcp: {
+      ...(baseLcp === undefined ? {} : { base: baseLcp }),
+      ...(prLcp === undefined ? {} : { pr: prLcp }),
+    },
+    screenshots: steps.flatMap((step) => {
+      const b = shot(base, step);
+      const p = shot(pr, step);
+      if (b === undefined && p === undefined) return [];
+      return [
+        { step, ...(b === undefined ? {} : { base: b }), ...(p === undefined ? {} : { pr: p }) },
+      ];
+    }),
+  };
+}
+
+/** Changed front-end files the PR's build ships but no flow loaded. Paths from the diff. */
+function notCoveredFiles(
+  diff: PrDiff,
+  appDir: string,
+  evidence: readonly FlowEvidence[],
+  frontEndFiles: readonly string[] | undefined,
+): string[] {
+  if (frontEndFiles === undefined) return [];
+  const loaded = new Set<string>();
+  for (const flow of evidence) {
+    for (const run of flow.pr) for (const file of run.loaded) loaded.add(file);
+  }
+  const shipped = frontEndFiles.map((file) => resolveFile(diff, file, appDir)?.path);
+  const ran = [...loaded].map((file) => resolveFile(diff, file, appDir)?.path);
+  return diff.files
+    .filter((file) => file.status !== 'deleted')
+    .map((file) => file.path)
+    .filter((path) => shipped.includes(path) && !ran.includes(path));
+}
+
+/** Merges the runs' evidence of one step (every step when `step` is undefined). */
+function stepsOf(runs: readonly RunEvidence[], step: string | undefined): StepEvidence[] {
+  return runs.flatMap((run) => run.steps.filter((s) => step === undefined || s.step === step));
+}
+
+class CauseFinder {
+  readonly #diff: PrDiff;
+  readonly #appDir: string;
+  readonly #files: readonly ChangedFile[];
+
+  constructor(diff: PrDiff, appDir: string) {
+    this.#diff = diff;
+    this.#appDir = appDir;
+    this.#files = diff.files.filter((file) => file.status !== 'deleted');
+  }
+
+  forFinding(finding: Finding, runs: readonly RunEvidence[]): Cause | undefined {
+    const steps = stepsOf(runs, finding.step);
+    switch (finding.type) {
+      case 'query-n-plus-one':
+        return this.fromWords(finding.subject);
+      case 'more-queries':
+        return undefined;
+      case 'new-error': {
+        const kind = finding.errorKind ?? 'console';
+        if (kind === 'http' || kind === 'failed-request') {
+          const key = requestKeyIn(finding.subject);
+          return key === undefined
+            ? this.fromRan(runs, finding.step)
+            : this.#request(key, undefined, steps, runs, finding.step);
+        }
+        const stacks = matchingErrors(steps, kind, finding.subject).flatMap((e) => e.stacks);
+        return this.fromStacks(stacks) ?? this.fromRan(runs, finding.step);
+      }
+      case 'new-domain':
+        return this.#request(undefined, finding.subject, steps, runs, finding.step);
+      case 'transfer-size':
+        return this.fromRan(runs, finding.step);
+      default:
+        return this.#request(finding.subject, undefined, steps, runs, finding.step);
+    }
+  }
+
+  forTiming(result: TimingResult, evidence: FlowEvidence | undefined): Cause | undefined {
+    const runs = evidence?.pr ?? [];
+    if (result.metric === 'LCP') {
+      const element = runs.find((run) => run.lcp !== undefined)?.lcp;
+      const url = element?.url;
+      if (url !== undefined) {
+        const path = URL.parse(url)?.pathname ?? url;
+        const cause = this.fromLiteral([path]) ?? this.fromWords(path);
+        if (cause !== undefined) return cause;
+      }
+    }
+    if (result.metric === 'TTFB' || result.metric === 'Server CPU') return undefined;
+    return this.fromRan(runs, undefined);
+  }
+
+  /** A request finding: who sent it, then where its address is written, then what ran. */
+  #request(
+    key: string | undefined,
+    host: string | undefined,
+    steps: readonly StepEvidence[],
+    runs: readonly RunEvidence[],
+    step: string,
+  ): Cause | undefined {
+    const requests = steps.flatMap((s) =>
+      s.requests.filter((r) => (key !== undefined ? r.key === key : r.host === host)),
+    );
+    const stacks = requests.map((r) => r.frames).filter((frames) => frames.length > 0);
+    const literals = host !== undefined ? [host] : key === undefined ? [] : urlLiterals(key);
+    return (
+      this.fromStacks(stacks, { likely: false }) ??
+      this.fromLiteral(literals) ??
+      this.fromStacks(stacks) ??
+      this.fromRan(runs, step)
+    );
+  }
+
+  /**
+   * In your diff: the innermost frame of a stack is in a changed hunk. Called from your
+   * diff: another frame of it is. Likely (unless `likely: false`): a changed line in a file
+   * on a stack, the nearest one to the frame.
+   */
+  fromStacks(
+    stacks: readonly (readonly SourceFrame[])[],
+    options: { readonly likely?: boolean } = {},
+  ): Cause | undefined {
+    let calledFrom: Cause | undefined;
+    for (const frames of stacks) {
+      for (const [index, frame] of frames.entries()) {
+        const file = resolveFile(this.#diff, frame.file, this.#appDir);
+        if (file === undefined) continue;
+        const line = changeNear(file, frame.line, HUNK_LINES);
+        if (line === undefined) continue;
+        const cause: Cause = {
+          file: file.path,
+          line,
+          label: index === 0 ? 'in-diff' : 'called-from-diff',
+          how: 'stack',
+          ...(line === frame.line ? {} : { seen: { file: file.path, line: frame.line } }),
+        };
+        if (index === 0) return cause;
+        calledFrom ??= cause;
+        break;
+      }
+    }
+    if (calledFrom !== undefined || options.likely === false) return calledFrom;
+    for (const frames of stacks) {
+      for (const frame of frames) {
+        const file = resolveFile(this.#diff, frame.file, this.#appDir);
+        if (file === undefined) continue;
+        const line = changeNear(file, frame.line, Infinity);
+        if (line === undefined) continue;
+        return {
+          file: file.path,
+          line,
+          label: 'likely',
+          how: 'stack',
+          seen: { file: file.path, line: frame.line },
+        };
+      }
+    }
+    return undefined;
+  }
+
+  /** In your diff: a changed line has the request's address (or host) written in it. */
+  fromLiteral(literals: readonly string[]): Cause | undefined {
+    const usable = literals.filter((text) => text.length >= 4);
+    if (usable.length === 0) return undefined;
+    for (const file of this.#files) {
+      for (const added of file.added) {
+        if (usable.some((text) => added.text.includes(text))) {
+          return { file: file.path, line: added.line, label: 'in-diff', how: 'url' };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Likely: the hunk sharing the most words with `text` (a query's shape, a picture's
+   * address), at least MIN_SHARED_WORDS; within it, the changed line sharing the most.
+   */
+  fromWords(text: string): Cause | undefined {
+    const wanted = words(text);
+    if (wanted.size === 0) return undefined;
+    let best:
+      | {
+          file: ChangedFile;
+          score: number;
+          own: number;
+          lines: readonly { line: number; text: string }[];
+        }
+      | undefined;
+    for (const file of this.#files) {
+      for (const hunk of file.hunks) {
+        const changed = hunk.lines.filter(
+          (l) => file.added.some((a) => a.line === l.line) || file.deletedAt.includes(l.line),
+        );
+        if (changed.length === 0) continue;
+        const score = shared(wanted, words(hunk.lines.map((l) => l.text).join('\n')));
+        // A tie (comments and imports nearby often share words) goes to the hunk whose
+        // changed lines themselves share the most.
+        const own = shared(wanted, words(changed.map((l) => l.text).join('\n')));
+        if (
+          score >= MIN_SHARED_WORDS &&
+          (best === undefined || score > best.score || (score === best.score && own > best.own))
+        ) {
+          best = { file, score, own, lines: changed };
+        }
+      }
+    }
+    if (best === undefined) return undefined;
+    const { file } = best;
+    // Changed lines first, then where a deletion was; the one sharing the most words wins.
+    const ranked = [...best.lines].sort((a, b) => {
+      const addedA = file.added.some((l) => l.line === a.line) ? 1 : 0;
+      const addedB = file.added.some((l) => l.line === b.line) ? 1 : 0;
+      return (
+        addedB - addedA ||
+        shared(wanted, words(b.text)) - shared(wanted, words(a.text)) ||
+        a.line - b.line
+      );
+    });
+    const line = ranked[0]?.line;
+    return line === undefined
+      ? undefined
+      : { file: file.path, line, label: 'likely', how: 'words' };
+  }
+
+  /** Likely: a changed line that ran in the step (every step when `step` is undefined). */
+  fromRan(runs: readonly RunEvidence[], step: string | undefined): Cause | undefined {
+    const ran = new Map<string, LineRanges[]>();
+    for (const evidence of stepsOf(runs, step)) {
+      for (const [source, ranges] of Object.entries(evidence.ran)) {
+        const file = resolveFile(this.#diff, source, this.#appDir);
+        if (file === undefined) continue;
+        ran.set(file.path, [...(ran.get(file.path) ?? []), ranges]);
+      }
+    }
+    const didRun = (path: string, line: number): boolean =>
+      (ran.get(path) ?? []).some((ranges) => inRanges(ranges, line));
+    for (const file of this.#files) {
+      const added = file.added.find((l) => didRun(file.path, l.line));
+      if (added !== undefined)
+        return { file: file.path, line: added.line, label: 'likely', how: 'ran' };
+    }
+    for (const file of this.#files) {
+      const at = file.deletedAt.find(
+        (line) => didRun(file.path, line) || didRun(file.path, line - 1),
+      );
+      if (at !== undefined) return { file: file.path, line: at, label: 'likely', how: 'ran' };
+    }
+    return undefined;
+  }
+}
+
+/** The changed file a source path names, if the PR changed it. Exact path first, then by its ending. */
+export function resolveFile(diff: PrDiff, source: string, appDir: string): ChangedFile | undefined {
+  const files = diff.files.filter((file) => file.status !== 'deleted');
+  const clean = source.replace(/^\.?\/+/, '');
+  const inApp = appDir === '' ? clean : `${appDir.replace(/\/+$/, '')}/${clean}`;
+  const exact =
+    files.find((file) => file.path === inApp) ?? files.find((file) => file.path === clean);
+  if (exact !== undefined) return exact;
+  const byEnding = files.filter(
+    (file) => file.path.endsWith(`/${clean}`) || clean.endsWith(`/${file.path}`),
+  );
+  // The longest match is the most specific.
+  const longest = byEnding.sort((a, b) => b.path.length - a.path.length)[0];
+  if (longest !== undefined) return longest;
+  // A map whose sources were resolved against its own address (`_next/src/a.ts`): the file
+  // and its folder must match, and only one changed file may.
+  const tail = (path: string): string => path.split('/').slice(-2).join('/');
+  if (!clean.includes('/')) return undefined;
+  const byTail = files.filter((file) => file.path.includes('/') && tail(file.path) === tail(clean));
+  return byTail.length === 1 ? byTail[0] : undefined;
+}
+
+/** The changed line nearest `line`, within `window` lines; a deletion's place if no changed line is. */
+export function changeNear(file: ChangedFile, line: number, window: number): number | undefined {
+  let best: number | undefined;
+  for (const candidates of [file.added.map((l) => l.line), file.deletedAt]) {
+    for (const candidate of candidates) {
+      const distance = Math.abs(candidate - line);
+      if (distance > window) continue;
+      if (best === undefined || distance < Math.abs(best - line)) best = candidate;
+    }
+    if (best !== undefined) return best;
+  }
+  return undefined;
+}
+
+function inRanges(ranges: LineRanges, line: number): boolean {
+  return ranges.some(([first, last]) => line >= first && line <= last);
+}
+
+/** `GET /api/cart` → `/api/cart`; `500 GET /api/cart` → the same. */
+function requestKeyIn(text: string): string | undefined {
+  const match = /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (\S+)/.exec(text);
+  return match === null ? undefined : `${match[1] ?? ''} ${match[2] ?? ''}`;
+}
+
+/**
+ * The parts of a request key's address that could be written in code: the path's pieces
+ * between placeholders (`/api/orders/:id/items` → `/api/orders/`, `/items`), without the query.
+ */
+export function urlLiterals(key: string): string[] {
+  const address = key.slice(key.indexOf(' ') + 1);
+  const path = address.split('?')[0] ?? '';
+  const withoutHost = path.replace(/^[a-z]+:\/\/[^/]+/i, '');
+  return withoutHost
+    .split(/:[a-z]+/i)
+    .map((piece) => piece.replace(/\/+$/, ''))
+    .filter((piece) => piece.length >= 4 && piece !== '/');
+}
+
+/** Errors of this kind in these steps whose message matches; the only one of its kind if none does. */
+function matchingErrors(
+  steps: readonly StepEvidence[],
+  kind: ErrorKind,
+  message: string,
+): readonly StepEvidence['errors'][number][] {
+  const ofKind = steps.flatMap((s) => s.errors.filter((e) => e.kind === kind));
+  const exact = ofKind.filter((e) => e.message === message);
+  if (exact.length > 0) return exact;
+  const start = message.slice(0, 40);
+  const close = ofKind.filter(
+    (e) => e.message.startsWith(start) || message.startsWith(e.message.slice(0, 40)),
+  );
+  if (close.length > 0) return close;
+  const distinct = new Set(ofKind.map((e) => e.message));
+  return distinct.size === 1 ? ofKind : [];
+}
+
+/** Words too common in code, SQL or addresses to say anything. */
+const COMMON = new Set(
+  (
+    'select from where and not null true false count avg sum min max order group limit offset ' +
+    'join left right inner outer on as by asc desc distinct insert into values update set delete ' +
+    'returning return const let var function async await import export default http https www ' +
+    'com png jpg jpeg gif svg webp avif css html json api get post put patch the new this for ' +
+    'if else type interface from with null undefined src lib app index page use static next'
+  ).split(' '),
+);
+
+/** Lowercase words of an identifier, a path or SQL: `heroImageUrl` → hero, image, url. */
+export function words(text: string): Set<string> {
+  const result = new Set<string>();
+  const pieces = text
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/);
+  for (const piece of pieces) {
+    // A plural and its singular are the same word here: images / image.
+    const word =
+      piece.length > 4 && piece.endsWith('s') && !piece.endsWith('ss') ? piece.slice(0, -1) : piece;
+    if (word.length < 3 || /^\d+$/.test(word) || COMMON.has(word)) continue;
+    result.add(word);
+  }
+  return result;
+}
+
+function shared(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  let count = 0;
+  for (const word of a) if (b.has(word)) count++;
+  return count;
+}

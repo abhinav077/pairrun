@@ -17,12 +17,16 @@ import { parseArgs } from 'node:util';
 import {
   analyzeComparison,
   appFailureAnalysis,
+  attachCauses,
   DEFAULT_PAIRS,
   median,
+  parseDiff,
   totalQueries,
   type ComparisonAnalysis,
   type Finding,
+  type FlowEvidence,
   type Outcome,
+  type PrDiff,
   type SampleRun,
   type TimingMetricName,
 } from '@pairrun/analysis';
@@ -320,7 +324,10 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     onMemoryRun: memoryProgress(io),
     ...(signal === undefined ? {} : { signal }),
   });
-  const { analysis, dropPairs } = analyzeRuns(result, `${args.baseUrl} ${args.prUrl}`, runMode);
+  const analyzed = analyzeRuns(result, `${args.baseUrl} ${args.prUrl}`, runMode);
+  const { dropPairs } = analyzed;
+  // Two URLs have no diff: only what got slower (F9) is added, no causes.
+  const analysis = attachCauses(analyzed.analysis, { evidence: evidenceByFlow(result.runs) });
   const durationMs = Date.now() - started;
   const json = {
     schema: RESULT_SCHEMA,
@@ -420,7 +427,13 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     floorsFrom(result.config.thresholds),
   );
   const { dropPairs } = analyzed;
-  const analysis = withProbeNote(analyzed.analysis, result.databaseProbe);
+  const diff = result.diff === undefined ? undefined : parseDiff(result.diff);
+  const analysis = attachCauses(withProbeNote(analyzed.analysis, result.databaseProbe), {
+    ...(diff === undefined ? {} : { diff }),
+    appDir: result.appDir,
+    evidence: evidenceByFlow(comparison.runs),
+    ...(result.frontEndFiles === undefined ? {} : { frontEndFiles: result.frontEndFiles }),
+  });
   const resets = comparison.runs.flatMap((run) =>
     run.kind === 'timing' && run.resetMs !== undefined ? [run.resetMs] : [],
   );
@@ -432,6 +445,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     durationMs,
     ...(medianResetMs === undefined ? {} : { medianResetMs }),
     ...analysisJson(analysis),
+    ...(diff === undefined ? {} : { changedFiles: changedFilesJson(diff) }),
     ...comparisonJson(comparison, dropPairs),
   };
   const rawPath = saveResult(dir, json);
@@ -536,7 +550,36 @@ export function analysisJson(analysis: ComparisonAnalysis): Record<string, unkno
     ...(analysis.memory === undefined ? {} : { memory: analysis.memory }),
     skipped: analysis.skipped,
     notes: analysis.notes,
+    ...(analysis.diagnostics === undefined ? {} : { diagnostics: analysis.diagnostics }),
+    ...(analysis.notCovered === undefined ? {} : { notCovered: analysis.notCovered }),
   };
+}
+
+/** Each flow's evidence for the cause finder (F2): its runs that recorded some, per side. */
+export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
+  const flows = new Map<string, { base: RunRecord['evidence'][]; pr: RunRecord['evidence'][] }>();
+  for (const run of runs) {
+    if (run.evidence === undefined) continue;
+    let entry = flows.get(run.flow);
+    if (entry === undefined) flows.set(run.flow, (entry = { base: [], pr: [] }));
+    entry[run.side].push(run.evidence);
+  }
+  return [...flows].map(([flow, { base, pr }]) => ({
+    flow,
+    base: base.filter((e) => e !== undefined),
+    pr: pr.filter((e) => e !== undefined),
+  }));
+}
+
+/** The PR's changed lines, saved in result.json so every cause can be checked (F6). */
+function changedFilesJson(diff: PrDiff): unknown[] {
+  return diff.files.map((file) => ({
+    path: file.path,
+    ...(file.oldPath === undefined ? {} : { oldPath: file.oldPath }),
+    status: file.status,
+    lines: file.added.map((line) => line.line),
+    ...(file.deletedAt.length === 0 ? {} : { deletedAt: file.deletedAt }),
+  }));
 }
 
 function comparisonJson(

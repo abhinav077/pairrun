@@ -20,6 +20,7 @@
 
 import type { ErrorKind, RequestCount, RunMetrics, StepNetwork } from '@pairrun/probes';
 
+import type { Cause } from './causes.js';
 import { median } from './median.js';
 
 export type FindingType =
@@ -64,6 +65,8 @@ export interface Finding {
   readonly extraQueries?: number;
   /** For the database findings: how much longer they took, in ms (D3's "took"). */
   readonly extraMs?: number;
+  /** The changed line it most likely came from (F2, F6), when the PR's diff is known. */
+  readonly cause?: Cause;
 }
 
 /** N+1 API calls (D2.3): this many requests or more, where base made at most N_PLUS_ONE_BASE. */

@@ -16,6 +16,7 @@
     "!dist/**/*.test.*"
   ],
   "dependencies": {
+    "@jridgewell/trace-mapping": "^0.3.31",
     "web-vitals": "^6.2.3"
   }
 }

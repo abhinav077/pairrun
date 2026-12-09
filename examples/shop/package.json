@@ -16,7 +16,8 @@
     "db:generate": "drizzle-kit generate",
     "lint": "eslint .",
     "typecheck": "next typegen && tsc --noEmit",
-    "test": "node --test \"src/**/*.test.ts\"",
+    "test": "node --test \"src/**/*.test.ts\" \"scripts/**/*.test.ts\"",
+    "plant": "node scripts/plant.ts",
     "test:flows": "playwright test",
     "check:planted": "node --env-file-if-exists=.env scripts/check-planted.ts"
   },

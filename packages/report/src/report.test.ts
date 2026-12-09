@@ -580,3 +580,89 @@ describe('formatting helpers', () => {
     expect(escape('a\r\r## b\nc')).toBe('a ## b c');
   });
 });
+
+describe('causes and diagnostics (M9)', () => {
+  const duplicate: Finding = {
+    type: 'duplicate-request',
+    flow: 'browse',
+    step: 'home',
+    verdict: 'warning',
+    subject: 'GET /api/cart',
+    base: '1×',
+    pr: '2×',
+    cause: {
+      file: 'examples/shop/src/components/CartLink.tsx',
+      line: 12,
+      label: 'likely',
+      how: 'stack',
+      seen: { file: 'examples/shop/src/components/CartLink.tsx', line: 41 },
+    },
+  };
+
+  it('says where each regression and warning came from, regressions first', () => {
+    const analysis = analysisWith({
+      outcome: 'regression',
+      findings: [duplicate],
+      results: [
+        lcp({
+          flow: 'browse',
+          cause: { file: 'examples/shop/src/app/page.tsx', line: 11, label: 'in-diff', how: 'url' },
+        }),
+      ],
+    });
+    const lines = formatComment(analysis, commits)
+      .split('\n')
+      .filter((line) => line.startsWith('📍'));
+    expect(lines).toEqual([
+      '📍 **browse** · LCP +1,000% (+300 ms) (+900% … +1,100%) → `examples/shop/src/app/page.tsx:11` *(in your diff)*',
+      '📍 **browse · home** · Duplicate request `GET /api/cart` → `examples/shop/src/components/CartLink.tsx:12` *(likely)*, seen at line 41',
+    ]);
+  });
+
+  it("shows the slower flow's LCP element, its screenshots and the files no flow loaded", () => {
+    const analysis = analysisWith({
+      outcome: 'regression',
+      results: [lcp({ flow: 'browse' })],
+      diagnostics: [
+        {
+          flow: 'browse',
+          lcp: {
+            base: { selector: 'section.hero > img', url: 'http://localhost:3001/images/hero.png' },
+            pr: {
+              selector: 'section.hero > img',
+              url: 'http://localhost:3002/images/hero-original.png',
+            },
+          },
+          screenshots: [
+            { step: 'home', base: 'd/browse-base-1.step-1.png', pr: 'd/browse-pr-2.step-1.png' },
+          ],
+        },
+        {
+          flow: 'other',
+          lcp: { pr: { selector: 'h1' } },
+          screenshots: [{ step: 'x', pr: 'other-flow.png' }],
+        },
+      ],
+      notCovered: ['src/components/ExportButton.tsx'],
+    });
+    const text = formatComment(analysis, commits);
+    expect(text).toContain(
+      '🖼️ **browse:** LCP element `section.hero > img` · `/images/hero-original.png` (base: `section.hero > img` · `/images/hero.png`)',
+    );
+    expect(text).toContain(
+      '- browse · home: base `d/browse-base-1.step-1.png`, PR `d/browse-pr-2.step-1.png`',
+    );
+    expect(text).not.toContain('other-flow.png');
+    expect(text).toContain('Changed files no flow loaded</summary>');
+    expect(text).toContain('no flow loaded: `src/components/ExportButton.tsx`');
+  });
+
+  it('adds nothing when there are no causes or diagnostics', () => {
+    const withoutCause: Finding = { ...duplicate };
+    delete (withoutCause as { cause?: unknown }).cause;
+    const text = formatComment(analysisWith({ findings: [withoutCause] }), commits);
+    expect(text).not.toContain('📍');
+    expect(text).not.toContain('🖼️');
+    expect(text).not.toContain('Screenshots');
+  });
+});

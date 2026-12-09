@@ -1,9 +1,9 @@
 import type { ComparisonAnalysis, Finding, TimingResult } from '@pairrun/analysis';
 import { formatComment } from '@pairrun/report';
-import { DEFAULT_STUDY } from '@pairrun/runner';
+import { DEFAULT_STUDY, type RunRecord } from '@pairrun/runner';
 import { describe, expect, it } from 'vitest';
 
-import { analysisJson, withProbeNote } from './compare-command.js';
+import { analysisJson, evidenceByFlow, withProbeNote } from './compare-command.js';
 import { ConfigError, EXIT, exitCodeFor, main, parseCompareArgs, summaryLine } from './index.js';
 
 const required = ['--base-url', 'http://localhost:3001', '--pr-url', 'http://localhost:3002'];
@@ -437,5 +437,36 @@ describe('outcome and summary', () => {
     expect(summaryLine(analysisWith({ outcome: 'inconclusive' }))).toBe(
       '❔ Inconclusive: no flow could be compared on both sides.',
     );
+  });
+});
+
+describe('evidenceByFlow', () => {
+  it("groups the runs' evidence by flow and side, leaving out runs without any", () => {
+    const evidence = (step: string) => ({
+      steps: [{ step, requests: [], errors: [], ran: {} }],
+      loaded: [],
+    });
+    const run = (flow: string, side: 'base' | 'pr', step?: string): RunRecord => ({
+      flow,
+      side,
+      kind: 'diagnostic',
+      pair: 0,
+      sequence: 0,
+      steps: [],
+      duration: 1,
+      blockedHosts: [],
+      ...(step === undefined ? {} : { evidence: evidence(step) }),
+    });
+    expect(
+      evidenceByFlow([
+        run('a', 'base', 'one'),
+        run('a', 'pr', 'two'),
+        run('a', 'pr'),
+        run('b', 'pr', 'three'),
+      ]),
+    ).toEqual([
+      { flow: 'a', base: [evidence('one')], pr: [evidence('two')] },
+      { flow: 'b', base: [], pr: [evidence('three')] },
+    ]);
   });
 });

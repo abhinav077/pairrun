@@ -2,6 +2,7 @@ export const PACKAGE_NAME = '@pairrun/config';
 
 export {
   CONFIG_FILE,
+  CONFIG_KEYS,
   ConfigFileError,
   parseConfig,
   type AppConfig,

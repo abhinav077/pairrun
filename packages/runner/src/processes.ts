@@ -590,7 +590,9 @@ function notReadyMessage(url: string, timeoutMs: number, lastStatus: number | un
   const isRedirect = lastStatus >= 300 && lastStatus < 400;
   const hint = isRedirect
     ? "A redirect doesn't count: use a ready path that answers 200 itself."
-    : 'Check that the ready path is right and needs no login.';
+    : lastStatus >= 500
+      ? "Check that the ready path is right, needs no login, and doesn't read the database: pairrun seeds the database only after the app is ready, so a page that needs data fails until then. A health route that answers 200 on its own is best."
+      : 'Check that the ready path is right and needs no login.';
   return `The app at ${url} still answered ${String(lastStatus)} after ${waited}; pairrun waits for 200. ${hint}`;
 }
 

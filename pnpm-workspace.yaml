@@ -1,2 +1,5 @@
 packages:
   - packages/*
+allowBuilds:
+  # Its install script only checks the binary, which works without it.
+  esbuild: false

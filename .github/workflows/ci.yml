@@ -35,6 +35,9 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      # M12: the npm package bundles; packed, it holds only what it should.
+      - run: pnpm build:npm
+      - run: cd .npm-package && npm pack --dry-run
 
   # The example shop (examples/shop): it builds, its flows pass, and every
   # planted regression shows up.
@@ -181,6 +184,33 @@ jobs:
             if (!parsed.ok) { console.error(parsed.detail); process.exit(1); }
             console.log("report.json:", parsed.report.kind, parsed.report.analysis?.outcome);
           '
+          # M12 (J8): the HTML report is saved next to result.json.
+          grep --quiet '<svg' "$DIR/pairrun-report.html"
+      # M12 (J4): two running apps instead of two commits, like two preview deploys.
+      - name: Start two copies of the test page, one with a slow image
+        run: |
+          PORT=3001 node examples/test-page/server.js > /dev/null 2>&1 &
+          PORT=3002 DELAY_MS=300 node examples/test-page/server.js > /dev/null 2>&1 &
+          for port in 3001 3002; do
+            for _ in $(seq 30); do curl --silent --fail "http://localhost:$port/" > /dev/null && break; sleep 1; done
+          done
+      - uses: ./
+        id: urls
+        with:
+          base-url: http://localhost:3001
+          pr-url: http://localhost:3002
+          flow: examples/test-page/flow.ts
+          pairs: '10'
+          memory: 'false'
+          artifact-suffix: '-urls'
+      - name: Two-URL mode found the slow image
+        env:
+          OUTCOME: ${{ steps.urls.outputs.outcome }}
+          DIR: ${{ steps.urls.outputs.result-dir }}
+        run: |
+          echo "outcome=$OUTCOME"
+          [ "$OUTCOME" = regression ]
+          jq --exit-status '.mode == "urls"' "$DIR/result.json"
 
   # pairrun itself (M4): it checks out two commits, builds and starts both,
   # and compares them. The same commit on both sides must not be called a

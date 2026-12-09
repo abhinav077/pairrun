@@ -38,6 +38,18 @@ inputs:
   pr:
     description: "The commit to check. Default: the pull request's head commit (not GitHub's merge commit)."
     default: ''
+  base-url:
+    description: 'Two-URL mode (J4): the base version of an app already running somewhere, like a preview deploy of the target branch. Needs pr-url and flow. pairrun then builds nothing and has no database probe.'
+    default: ''
+  pr-url:
+    description: "Two-URL mode: the PR's version of the app, like the PR's preview deploy."
+    default: ''
+  flow:
+    description: 'Two-URL mode: the flow file to run (a Playwright test file), from the repository top folder.'
+    default: ''
+  allow:
+    description: 'Two-URL mode: third-party hosts not to block, separated by spaces or commas (pairrun.yml network.allow in commit mode).'
+    default: ''
   mode:
     description: "quick (counts only, a few minutes) or full. Default: pairrun.yml's run.mode; quick on the PR that adds pairrun."
     default: ''
@@ -58,6 +70,9 @@ inputs:
     default: 'true'
   secrets:
     description: "The repository's secrets as JSON, from toJSON(secrets). pairrun gives the app only the ones pairrun.yml's app.secrets names (I5). Fork PRs get none."
+    default: ''
+  artifact-suffix:
+    description: 'Added to the names of the two artifacts this step uploads, for a job that runs pairrun more than once. The report workflow reads only the unsuffixed pairrun-report.'
     default: ''
   github-token:
     description: 'Used only on the PR that adds pairrun, to post its comment and status (G15); needs pull-requests: write and statuses: write there.'
@@ -93,16 +108,29 @@ runs:
         CONFIG: ${{ inputs.config }}
         PR_BASE_REF: ${{ github.base_ref }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BASE_URL: ${{ inputs.base-url }}
+        PR_URL: ${{ inputs.pr-url }}
+        FLOW: ${{ inputs.flow }}
       run: |
         set -euo pipefail
-        if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" != false ]; then
-          echo "::error title=pairrun::pairrun needs the whole git history to find the merge base. Set fetch-depth: 0 on actions/checkout."
-          exit 1
-        fi
         case "$INPUT_MODE" in
           ''|quick|full) ;;
           *) echo "::error title=pairrun::The mode input must be quick or full, got \"$INPUT_MODE\"."; exit 1 ;;
         esac
+        # J4: two running apps (preview deploys, say). Nothing to check out or build.
+        if [ -n "$BASE_URL$PR_URL" ]; then
+          if [ -z "$BASE_URL" ] || [ -z "$PR_URL" ] || [ -z "$FLOW" ]; then
+            echo "::error title=pairrun::Two-URL mode needs all three inputs: base-url, pr-url and flow."
+            exit 1
+          fi
+          { echo "urls=true"; echo "mode=$INPUT_MODE"; echo "first-pr=false"; } >> "$GITHUB_OUTPUT"
+          echo "pairrun-lock=$(sha256sum "$GITHUB_ACTION_PATH/pnpm-lock.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" != false ]; then
+          echo "::error title=pairrun::pairrun needs the whole git history to find the merge base. Set fetch-depth: 0 on actions/checkout."
+          exit 1
+        fi
         base="${INPUT_BASE:-$PR_BASE_REF}"
         pr="${INPUT_PR:-$PR_HEAD_SHA}"
         if [ -z "$base" ] || [ -z "$pr" ]; then
@@ -162,7 +190,7 @@ runs:
         restore-keys: |
           pairrun-deps-${{ runner.os }}-
     # C1: base's build, reused while the merge base stays the same (plain commands only).
-    - if: inputs.cache == 'true'
+    - if: inputs.cache == 'true' && steps.refs.outputs.urls != 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/pairrun-action/builds
@@ -200,16 +228,28 @@ runs:
         MEMORY: ${{ inputs.memory }}
         CACHE: ${{ inputs.cache }}
         APP_MODE: ${{ steps.install.outputs.mode }}
+        URLS: ${{ steps.refs.outputs.urls }}
+        BASE_URL: ${{ inputs.base-url }}
+        PR_URL: ${{ inputs.pr-url }}
+        FLOW: ${{ inputs.flow }}
+        ALLOW: ${{ inputs.allow }}
         # I5: pairrun takes this out of its own environment and passes on only app.secrets' names.
         PAIRRUN_SECRETS_JSON: ${{ inputs.secrets }}
       run: |
         # GitHub runs bash with -e; pairrun's exit code is decided by the verdict step below.
         set +e -u
-        args=(compare --base "$BASE" --pr "$PR" --config "$CONFIG" --github --out "$RUNNER_TEMP/pairrun-results")
+        if [ "${URLS:-}" = true ]; then
+          args=(compare --base-url "$BASE_URL" --pr-url "$PR_URL" --flow "$GITHUB_WORKSPACE/$FLOW" --github --out "$RUNNER_TEMP/pairrun-results")
+          # Split on spaces and commas without globbing (*.example.com stays as it is).
+          IFS=', ' read -r -a hosts <<< "$ALLOW"
+          for host in "${hosts[@]}"; do [ -n "$host" ] && args+=(--allow "$host"); done
+        else
+          args=(compare --base "$BASE" --pr "$PR" --config "$CONFIG" --github --out "$RUNNER_TEMP/pairrun-results")
+        fi
         if [ -n "$MODE" ]; then args+=("--$MODE"); fi
         if [ -n "$PAIRS" ]; then args+=(--pairs "$PAIRS"); fi
         if [ "$MEMORY" = false ]; then args+=(--no-memory); fi
-        if [ "$CACHE" = true ]; then
+        if [ "$CACHE" = true ] && [ "${URLS:-}" != true ]; then
           args+=(--build-cache ~/.cache/pairrun-action/builds)
           if [ "$APP_MODE" = compose ]; then export PAIRRUN_DOCKER_CACHE=gha; fi
         fi
@@ -220,7 +260,7 @@ runs:
     - if: ${{ !cancelled() && steps.compare.outputs.result-dir != '' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: pairrun-results
+        name: pairrun-results${{ inputs.artifact-suffix }}
         path: ${{ steps.compare.outputs.result-dir }}
         retention-days: ${{ inputs.retention-days || (github.event.repository.private && '7' || '30') }}
         if-no-files-found: warn
@@ -230,7 +270,7 @@ runs:
     - if: ${{ !cancelled() && steps.compare.outputs.report-file != '' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: pairrun-report
+        name: pairrun-report${{ inputs.artifact-suffix }}
         path: ${{ steps.compare.outputs.report-file }}
         retention-days: 7
         if-no-files-found: warn

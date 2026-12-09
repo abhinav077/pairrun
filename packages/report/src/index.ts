@@ -14,3 +14,10 @@ export {
   type GithubContext,
 } from './comment.js';
 export { problemIcon, problems, summaryLine, type Problem } from './problems.js';
+export {
+  htmlReport,
+  type HtmlMetric,
+  type HtmlReportInput,
+  type HtmlRun,
+  type HtmlScreenshot,
+} from './html.js';

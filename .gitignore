@@ -1,6 +1,7 @@
 # Dependencies and builds
 node_modules/
 dist/
+.npm-package/
 build/
 coverage/
 *.tsbuildinfo

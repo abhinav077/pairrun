@@ -10,7 +10,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -31,7 +31,14 @@ import {
   type TimingMetricName,
 } from '@pairrun/analysis';
 import type { ThresholdFloors } from '@pairrun/config';
-import { formatComment, summaryLine, type CommentContext } from '@pairrun/report';
+import {
+  formatComment,
+  htmlReport,
+  summaryLine,
+  type CommentContext,
+  type HtmlRun,
+  type HtmlScreenshot,
+} from '@pairrun/report';
 import {
   compareRefs,
   compareUrls,
@@ -506,7 +513,7 @@ export function withProbeNote(
  * Leaves out the pairs whose CPU speed check was off (C13), then analyses the
  * timing runs that have numbers. Warm-ups and diagnostic runs never count (C4, C11).
  */
-function analyzeRuns(
+export function analyzeRuns(
   result: ComparisonResult,
   seed: string,
   runMode: RunMode,
@@ -631,6 +638,7 @@ function print(
   const comment = hideCredentials(formatComment(analysis, context));
   // Next to result.json, so the uploaded raw files have the comment too (I4).
   writeFileSync(join(dir, 'comment.md'), comment);
+  writeHtml(dir, comment, analysis, json);
   const exitCode = exitCodeFor(analysis.outcome);
   if (args.json) {
     io.stdout(`${hideCredentials(JSON.stringify(json, null, 2))}\n`);
@@ -652,6 +660,52 @@ function print(
     );
   }
   return exitCode;
+}
+
+/** Pictures in the HTML report: at most this many, each at most this big. */
+const MAX_HTML_SCREENSHOTS = 40;
+const MAX_SCREENSHOT_BYTES = 2_000_000;
+
+/**
+ * `pairrun-report.html` next to result.json (J8): the comment, a chart of every
+ * timing run, and the screenshots, in one file that opens anywhere.
+ */
+function writeHtml(
+  dir: string,
+  comment: string,
+  analysis: ComparisonAnalysis,
+  json: unknown,
+): void {
+  const runs = (json as { runs?: readonly HtmlRun[] }).runs ?? [];
+  const wanted: { label: string; path: string }[] = [];
+  for (const flow of analysis.diagnostics ?? []) {
+    for (const shot of flow.screenshots) {
+      const step = shot.step === '' ? flow.flow : `${flow.flow} › ${shot.step}`;
+      if (shot.base !== undefined) wanted.push({ label: `${step} · base`, path: shot.base });
+      if (shot.pr !== undefined) wanted.push({ label: `${step} · PR`, path: shot.pr });
+    }
+  }
+  for (const issue of analysis.flowIssues) {
+    const path = issue.failure?.screenshot;
+    if (path !== undefined) wanted.push({ label: `${issue.flow} · failed`, path });
+  }
+  const screenshots: HtmlScreenshot[] = [];
+  for (const { label, path } of wanted.slice(0, MAX_HTML_SCREENSHOTS)) {
+    const file = existsSync(path) ? path : join(dir, path);
+    try {
+      if (statSync(file).size > MAX_SCREENSHOT_BYTES) continue;
+      screenshots.push({
+        label,
+        src: `data:image/png;base64,${readFileSync(file).toString('base64')}`,
+      });
+    } catch {
+      // A picture that wasn't saved is left out.
+    }
+  }
+  writeFileSync(
+    join(dir, 'pairrun-report.html'),
+    htmlReport({ title: hideCredentials(summaryLine(analysis)), comment, runs, screenshots }),
+  );
 }
 
 /** A progress line per run, on stderr, so `--json` output stays clean. */

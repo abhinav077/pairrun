@@ -1,0 +1,279 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+import { parseConfig } from '@pairrun/config';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { detectProject, isDevServer } from './init/detect.js';
+import { measureStub, reportStub } from './init/templates.js';
+import { parseInitArgs, runInit, type InitIo } from './init-command.js';
+
+const ROOT = join(import.meta.dirname, '../../..');
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+/** A git repository with these files. */
+function repo(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), 'pairrun-init-'));
+  dirs.push(dir);
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  }
+  return dir;
+}
+
+async function init(
+  dir: string,
+  argv: string[] = ['--yes'],
+  answers?: string[],
+): Promise<{ code: number; out: string }> {
+  let out = '';
+  const queue = [...(answers ?? [])];
+  const io: InitIo = {
+    cwd: dir,
+    stdout: (text) => (out += text),
+    stderr: (text) => (out += text),
+    isPrivateRepo: () => false,
+    ...(answers === undefined
+      ? {}
+      : {
+          ask: (question) => {
+            out += question;
+            return Promise.resolve(queue.shift() ?? '');
+          },
+        }),
+  };
+  const args = parseInitArgs(argv);
+  if (args === 'help') throw new Error('help');
+  return { code: await runInit(args, io), out };
+}
+
+const read = (dir: string, path: string): string => readFileSync(join(dir, path), 'utf8');
+
+const NEXT_APP = {
+  'package.json': JSON.stringify({
+    scripts: { dev: 'next dev', build: 'next build', start: 'next start', seed: 'node seed.js' },
+    dependencies: { next: '16.0.0', pg: '8.0.0' },
+  }),
+  'package-lock.json': '{}',
+  'docker-compose.db.yml': 'services:\n  db:\n    image: postgres:17\n',
+};
+
+describe('pairrun init', () => {
+  it('writes the README stubs word for word', () => {
+    const readme = read(ROOT, 'README.md');
+    expect(readme).toContain(`\`\`\`yaml\n${measureStub()}\`\`\``);
+    expect(readme).toContain(`\`\`\`yaml\n${reportStub()}\`\`\``);
+  });
+
+  it('sets up a Next.js app with a Postgres service file, without asking', async () => {
+    const dir = repo(NEXT_APP);
+    const { code, out } = await init(dir);
+    expect(code).toBe(0);
+    const config = parseConfig(read(dir, 'pairrun.yml'));
+    expect(config.app).toMatchObject({
+      mode: 'commands',
+      build: 'npm ci && npm run build',
+      start: 'npm start',
+      services: 'docker-compose.db.yml',
+      seed: 'npm run seed',
+      database: { service: 'db', urlEnv: 'DATABASE_URL' },
+    });
+    expect(config.flows).toEqual([{ kind: 'file', file: 'perf/home.spec.ts', memory: false }]);
+    expect(config.blocking).toBe(false);
+    expect(read(dir, '.github/workflows/pairrun-measure.yml')).toBe(measureStub());
+    expect(read(dir, '.github/workflows/pairrun-report.yml')).toBe(reportStub());
+    expect(read(dir, 'perf/home.spec.ts')).toContain("test.step('open home'");
+    expect(out).toContain('Next.js');
+  });
+
+  it('reads the example shop', () => {
+    const detection = detectProject(join(ROOT, 'examples/shop'));
+    expect(detection.framework).toBe('Next.js');
+    expect(detection.seed).toBe('npm run seed');
+    expect(detection.health).toBe('/healthz');
+    const dbFile = detection.compose.find((file) => file.file === 'docker-compose.db.yml');
+    expect(dbFile?.postgres).toEqual(['db']);
+    // docker-compose.yml includes the database file and builds the app.
+    const whole = detection.compose.find((file) => file.file === 'docker-compose.yml');
+    expect(whole?.appServices).toEqual([{ name: 'web', port: 3000 }]);
+    expect(whole?.postgres).toEqual(['db']);
+  });
+
+  it('never overwrites with --yes, and asks otherwise', async () => {
+    const dir = repo({ ...NEXT_APP, 'pairrun.yml': 'mine\n' });
+    await init(dir);
+    expect(read(dir, 'pairrun.yml')).toBe('mine\n');
+    // Interactive: the schedule (Enter), then "overwrite pairrun.yml?" → y.
+    const { out } = await init(dir, [], ['', 'y', 'n', 'n', 'n', 'n']);
+    expect(out).toContain('pairrun.yml already exists. Overwrite it?');
+    expect(read(dir, 'pairrun.yml')).toContain('version: 1');
+  });
+
+  it('uses Compose when the only Compose file runs both the app and Postgres', async () => {
+    const dir = repo({
+      'package.json': JSON.stringify({ scripts: { start: 'node server.js' } }),
+      'compose.yaml':
+        'services:\n  web:\n    build: .\n    ports: ["127.0.0.1:8080:80"]\n  db:\n    image: postgres:16-alpine\n',
+    });
+    await init(dir);
+    expect(parseConfig(read(dir, 'pairrun.yml')).app).toMatchObject({
+      mode: 'compose',
+      compose: 'compose.yaml',
+      service: 'web',
+      port: 80,
+      database: { service: 'db' },
+    });
+  });
+
+  it('turns a Lighthouse CI config into url flows (--from-lhci)', async () => {
+    const dir = repo({
+      'lighthouserc.json': JSON.stringify({
+        ci: {
+          collect: {
+            startServerCommand: 'node server.js',
+            url: ['http://localhost:4000/', 'http://localhost:4000/pricing?plan=pro'],
+          },
+        },
+      }),
+    });
+    await init(dir, ['--yes', '--from-lhci']);
+    const config = parseConfig(read(dir, 'pairrun.yml'));
+    expect(config.app).toMatchObject({ mode: 'commands', start: 'node server.js' });
+    expect(config.flows).toEqual([
+      { kind: 'url', url: '/', memory: false },
+      { kind: 'url', url: '/pricing?plan=pro', memory: false },
+    ]);
+  });
+
+  it('fails with --yes when it cannot tell how to start the app', async () => {
+    const dir = repo({ 'index.html': '<h1>hi</h1>' });
+    await expect(init(dir)).rejects.toThrow(/couldn't work out how to start the app/);
+  });
+
+  it('asks for the start command when it cannot tell', async () => {
+    const dir = repo({ 'index.html': '<h1>hi</h1>' });
+    await init(dir, [], ['npx serve -l $PORT', '', 'n']);
+    expect(parseConfig(read(dir, 'pairrun.yml')).app).toMatchObject({
+      start: 'npx serve -l $PORT',
+    });
+  });
+
+  it('writes the schedule into the measure stub and pairrun.yml', async () => {
+    const dir = repo(NEXT_APP);
+    await init(dir, ['--yes', '--schedule', 'quick-then-full']);
+    expect(parseConfig(read(dir, 'pairrun.yml')).run.mode).toBe('quick');
+    expect(read(dir, '.github/workflows/pairrun-measure.yml')).toContain(
+      "mode: ${{ inputs.mode || (github.event.action == 'ready_for_review' && 'full' || '') }}",
+    );
+    const label = measureStub('label', 'web/pairrun.yml');
+    expect(label).toContain("contains(github.event.pull_request.labels.*.name, 'pairrun')");
+    expect(label).toContain('config: web/pairrun.yml');
+  });
+
+  it('finds a health route in server code', () => {
+    const dir = repo({
+      'package.json': JSON.stringify({ scripts: { start: 'node src/server.js' } }),
+      'src/server.js': "app.get('/health', (req, res) => res.send('ok'));\n",
+    });
+    expect(detectProject(dir).health).toBe('/health');
+  });
+
+  it('gives a Postgres app without Compose its own database file, migrations and notes', async () => {
+    const dir = repo({
+      'package.json': JSON.stringify({
+        scripts: {
+          build: 'next build',
+          start: 'next start',
+          'db:migrate': 'drizzle-kit migrate',
+          'db:seed': 'tsx seed.ts',
+        },
+        dependencies: { next: '15.0.0', postgres: '3.4.5' },
+      }),
+      // Big, like a real one: the version is read from its first line.
+      'pnpm-lock.yaml': `lockfileVersion: '9.0'\n${'#\n'.repeat(150_000)}`,
+      'drizzle.config.ts':
+        'export default { dbCredentials: { url: process.env.POSTGRES_URL! } };\n',
+      'lib/db.ts': 'const sql = postgres(process.env.POSTGRES_URL);\n',
+      '.env.example': 'POSTGRES_URL=postgresql://***\nAUTH_SECRET=***\n',
+    });
+    const { out } = await init(dir);
+    expect(parseConfig(read(dir, 'pairrun.yml')).app).toMatchObject({
+      build: 'npx --yes pnpm@10 install --frozen-lockfile && npx --yes pnpm@10 build',
+      services: 'docker-compose.pairrun-db.yml',
+      seed: 'npx --yes pnpm@10 db:migrate && npx --yes pnpm@10 db:seed',
+      database: { service: 'db', urlEnv: 'POSTGRES_URL' },
+    });
+    expect(read(dir, 'docker-compose.pairrun-db.yml')).toContain('image: postgres:17-alpine');
+    expect(out).toContain('lists AUTH_SECRET.');
+  });
+
+  it("doesn't use a Compose file that runs the app's published image as the database file", async () => {
+    const dir = repo({
+      'package.json': JSON.stringify({
+        scripts: { start: 'next start' },
+        dependencies: { '@prisma/client': '6' },
+      }),
+      'prisma/schema.prisma':
+        'datasource db {\n  provider = "postgresql"\n  url = env("DATABASE_URL")\n}\n',
+      'docker-compose.yml':
+        'services:\n  app:\n    image: ghcr.io/me/app:latest\n  db:\n    image: postgres:15-alpine\n',
+      'src/app/api/heartbeat/route.ts': 'export function GET() {}\n',
+    });
+    await init(dir);
+    expect(parseConfig(read(dir, 'pairrun.yml')).app).toMatchObject({
+      services: 'docker-compose.pairrun-db.yml',
+      ready: '/api/heartbeat',
+      database: { service: 'db', urlEnv: 'DATABASE_URL' },
+    });
+  });
+
+  it("uses package.json's engines.pnpm", () => {
+    const dir = repo({
+      'package.json': JSON.stringify({
+        engines: { pnpm: '12.3.4' },
+        scripts: { start: 'node s.js' },
+      }),
+      'pnpm-lock.yaml': "lockfileVersion: '9.0'\n",
+    });
+    expect(detectProject(dir).start).toBe('npx --yes pnpm@12.3.4 start');
+  });
+
+  it('recognises dev servers', () => {
+    for (const command of [
+      'next dev',
+      'vite',
+      'vite --port 3000',
+      'nodemon app.js',
+      'python manage.py runserver',
+    ]) {
+      expect(isDevServer(command), command).toBe(true);
+    }
+    for (const command of [
+      'next start',
+      'vite build && vite preview',
+      'node server.js',
+      'npm start',
+    ]) {
+      expect(isDevServer(command), command).toBe(false);
+    }
+  });
+
+  it('starts a production server when the start script is a dev server', () => {
+    const dir = repo({
+      'package.json': JSON.stringify({
+        scripts: { build: 'vite build', start: 'vite' },
+        devDependencies: { vite: '7.0.0' },
+      }),
+    });
+    const detection = detectProject(dir);
+    expect(detection.start).toBe('npx vite preview --port $PORT --strictPort');
+    expect(detection.notes.join()).toMatch(/dev server/);
+  });
+});

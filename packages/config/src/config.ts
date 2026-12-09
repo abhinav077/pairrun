@@ -218,6 +218,19 @@ const METRICS: readonly (keyof ThresholdFloors)[] = ['lcp', 'cls', 'fcp', 'ttfb'
 const RUN_KEYS = ['mode', 'drafts', 'profile'] as const;
 const ARTIFACTS_KEYS = ['retention_days'] as const;
 
+/** Every key pairrun.yml allows, by section. The JSON Schema's test checks it lists the same ones. */
+export const CONFIG_KEYS = {
+  top: TOP_KEYS,
+  app: APP_KEYS,
+  database: DATABASE_KEYS,
+  flow: FLOW_KEYS,
+  auth: AUTH_KEYS,
+  network: NETWORK_KEYS,
+  thresholds: METRICS,
+  run: RUN_KEYS,
+  artifacts: ARTIFACTS_KEYS,
+} as const;
+
 const RUN_MODES = ['full', 'quick'] as const;
 const RUN_PROFILES = ['none', 'mid-phone'] as const;
 const COMMENT_CHOICES = ['changes', 'always', 'never'] as const;

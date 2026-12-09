@@ -1,0 +1,269 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/abhinav077/pairrun/main/schema/pairrun.schema.json",
+  "title": "pairrun.yml",
+  "description": "Settings for pairrun, which runs your app's user flows on the base commit and the pull request and compares them. https://github.com/abhinav077/pairrun",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "app", "flows"],
+  "properties": {
+    "version": {
+      "description": "The settings format. 1 is the only version so far.",
+      "const": 1
+    },
+    "app": {
+      "description": "How pairrun builds and starts each side's app: plain commands (start) or a Docker Compose service (compose).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "description": "Plain commands: a shell command that builds the app, like npm ci && npm run build.",
+          "type": "string",
+          "minLength": 1
+        },
+        "start": {
+          "description": "Plain commands: a shell command that starts the app. It must listen on the port in $PORT, and should not be a dev server.",
+          "type": "string",
+          "minLength": 1
+        },
+        "compose": {
+          "description": "Docker Compose: the Compose file that runs the app, relative to pairrun.yml.",
+          "$ref": "#/definitions/relativePath"
+        },
+        "service": {
+          "description": "Docker Compose: the app's service in the Compose file.",
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "description": "Docker Compose: the port the app listens on inside its container. With plain commands pairrun picks the ports and sets $PORT, so this is ignored.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "ready": {
+          "description": "A path pairrun polls until it answers 200 (for 120 s). Default /.",
+          "$ref": "#/definitions/appPath"
+        },
+        "services": {
+          "description": "Plain commands: a Compose file with the backing services only (the database), relative to pairrun.yml.",
+          "$ref": "#/definitions/relativePath"
+        },
+        "seed": {
+          "description": "A shell command that fills the database, run once per side.",
+          "type": "string",
+          "minLength": 1
+        },
+        "secrets": {
+          "description": "Names of GitHub Actions secrets the app needs. Both sides get them as environment variables. Fork PRs get none.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          }
+        },
+        "database": {
+          "description": "The Postgres 15+ database, so pairrun can reset it between runs and count its queries.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["service"],
+          "properties": {
+            "service": {
+              "description": "The Postgres service in the Compose file (app.services or app.compose).",
+              "type": "string",
+              "minLength": 1
+            },
+            "url_env": {
+              "description": "The environment variable that holds the database's address. Default DATABASE_URL.",
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "queries": {
+              "description": "Count the database's queries (adds logging flags to the database's command). Default true.",
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "title": "Plain commands",
+          "required": ["start"],
+          "not": { "anyOf": [{ "required": ["compose"] }, { "required": ["service"] }] },
+          "dependencies": { "database": ["services"] }
+        },
+        {
+          "title": "Docker Compose",
+          "required": ["compose", "service", "port"],
+          "not": {
+            "anyOf": [
+              { "required": ["start"] },
+              { "required": ["build"] },
+              { "required": ["services"] }
+            ]
+          }
+        }
+      ]
+    },
+    "flows": {
+      "description": "What to run: Playwright test files, or single pages of the app.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "anyOf": [
+          {
+            "description": "A Playwright test file, relative to pairrun.yml. Each test(...) in it is one flow.",
+            "$ref": "#/definitions/relativePath"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file"],
+            "properties": {
+              "file": {
+                "description": "A Playwright test file, relative to pairrun.yml.",
+                "$ref": "#/definitions/relativePath"
+              },
+              "memory": {
+                "description": "Use this file's first flow for the memory check. At most one flow.",
+                "type": "boolean"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url"],
+            "properties": {
+              "url": {
+                "description": "One page of the app: pairrun opens it, waits for the network to go quiet and scrolls to the bottom.",
+                "$ref": "#/definitions/appPath"
+              },
+              "memory": {
+                "description": "Can't be true on a url flow.",
+                "const": false
+              }
+            }
+          }
+        ]
+      }
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["setup"],
+      "properties": {
+        "setup": {
+          "description": "A Playwright file that logs in once per side; every flow starts from the saved browser state.",
+          "$ref": "#/definitions/relativePath"
+        }
+      }
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "description": "Third-party hosts that are NOT blocked. pairrun blocks every other site by default, so a slow ad can't make one side look slower.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(\\*\\.)?[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*$"
+          }
+        }
+      }
+    },
+    "thresholds": {
+      "description": "The smallest change worth reporting, per metric.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lcp": { "$ref": "#/definitions/percentFloor" },
+        "fcp": { "$ref": "#/definitions/percentFloor" },
+        "ttfb": { "$ref": "#/definitions/percentFloor" },
+        "inp": { "$ref": "#/definitions/percentFloor" },
+        "cls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["floor"],
+          "properties": {
+            "floor": {
+              "description": "An absolute change in the layout shift score, like 0.02.",
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        }
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "description": "full: timing and counts. quick: counts only, about 3 runs per side, a few minutes. Default full.",
+          "enum": ["full", "quick"]
+        },
+        "drafts": {
+          "description": "Measure draft PRs too. Default false.",
+          "type": "boolean"
+        },
+        "profile": {
+          "description": "none, or mid-phone (not built yet). Default none.",
+          "enum": ["none", "mid-phone"]
+        }
+      }
+    },
+    "comment": {
+      "description": "When to post the PR comment: changes (only when something regressed, warned or failed), always, or never. Default changes.",
+      "enum": ["changes", "always", "never"]
+    },
+    "blocking": {
+      "description": "Whether a blocking regression fails the pairrun status. Read from the default branch. Default off.",
+      "enum": ["on", "off", true, false, "true", "false"]
+    },
+    "ignore": {
+      "description": "File patterns whose changes never need a run. Default: Markdown files, docs/ and test files.",
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "retention_days": {
+          "description": "Days to keep the raw files. Default 30 on public repositories, 7 on private ones.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 90
+        }
+      }
+    }
+  },
+  "definitions": {
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "not": { "pattern": "^([/\\\\~]|[A-Za-z]:)" }
+    },
+    "appPath": {
+      "type": "string",
+      "pattern": "^/(?!/)"
+    },
+    "percentFloor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["floor"],
+      "properties": {
+        "floor": {
+          "description": "A percentage, like \"5%\" (or the number 5).",
+          "anyOf": [
+            { "type": "number", "exclusiveMinimum": 0, "maximum": 100 },
+            { "type": "string", "pattern": "^\\d+(\\.\\d+)?%$" }
+          ]
+        }
+      }
+    }
+  }
+}

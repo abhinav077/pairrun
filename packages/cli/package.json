@@ -1,6 +1,6 @@
 {
   "name": "pairrun",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -25,6 +25,7 @@
     "@pairrun/probes": "workspace:*",
     "@pairrun/report": "workspace:*",
     "@pairrun/runner": "workspace:*",
-    "@pairrun/stats": "workspace:*"
+    "@pairrun/stats": "workspace:*",
+    "yaml": "^2.9.1"
   }
 }

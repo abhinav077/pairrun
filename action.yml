@@ -38,6 +38,18 @@ inputs:
   pr:
     description: "The commit to check. Default: the pull request's head commit (not GitHub's merge commit)."
     default: ''
+  base-url:
+    description: 'Two-URL mode (J4): the base version of an app already running somewhere, like a preview deploy of the target branch. Needs pr-url and flow. pairrun then builds nothing and has no database probe.'
+    default: ''
+  pr-url:
+    description: "Two-URL mode: the PR's version of the app, like the PR's preview deploy."
+    default: ''
+  flow:
+    description: 'Two-URL mode: the flow file to run (a Playwright test file), from the repository top folder.'
+    default: ''
+  allow:
+    description: 'Two-URL mode: third-party hosts not to block, separated by spaces or commas (pairrun.yml network.allow in commit mode).'
+    default: ''
   mode:
     description: "quick (counts only, a few minutes) or full. Default: pairrun.yml's run.mode; quick on the PR that adds pairrun."
     default: ''
@@ -93,16 +105,29 @@ runs:
         CONFIG: ${{ inputs.config }}
         PR_BASE_REF: ${{ github.base_ref }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BASE_URL: ${{ inputs.base-url }}
+        PR_URL: ${{ inputs.pr-url }}
+        FLOW: ${{ inputs.flow }}
       run: |
         set -euo pipefail
-        if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" != false ]; then
-          echo "::error title=pairrun::pairrun needs the whole git history to find the merge base. Set fetch-depth: 0 on actions/checkout."
-          exit 1
-        fi
         case "$INPUT_MODE" in
           ''|quick|full) ;;
           *) echo "::error title=pairrun::The mode input must be quick or full, got \"$INPUT_MODE\"."; exit 1 ;;
         esac
+        # J4: two running apps (preview deploys, say). Nothing to check out or build.
+        if [ -n "$BASE_URL$PR_URL" ]; then
+          if [ -z "$BASE_URL" ] || [ -z "$PR_URL" ] || [ -z "$FLOW" ]; then
+            echo "::error title=pairrun::Two-URL mode needs all three inputs: base-url, pr-url and flow."
+            exit 1
+          fi
+          { echo "urls=true"; echo "mode=$INPUT_MODE"; echo "first-pr=false"; } >> "$GITHUB_OUTPUT"
+          echo "pairrun-lock=$(sha256sum "$GITHUB_ACTION_PATH/pnpm-lock.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" != false ]; then
+          echo "::error title=pairrun::pairrun needs the whole git history to find the merge base. Set fetch-depth: 0 on actions/checkout."
+          exit 1
+        fi
         base="${INPUT_BASE:-$PR_BASE_REF}"
         pr="${INPUT_PR:-$PR_HEAD_SHA}"
         if [ -z "$base" ] || [ -z "$pr" ]; then
@@ -162,7 +187,7 @@ runs:
         restore-keys: |
           pairrun-deps-${{ runner.os }}-
     # C1: base's build, reused while the merge base stays the same (plain commands only).
-    - if: inputs.cache == 'true'
+    - if: inputs.cache == 'true' && steps.refs.outputs.urls != 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/pairrun-action/builds
@@ -200,16 +225,28 @@ runs:
         MEMORY: ${{ inputs.memory }}
         CACHE: ${{ inputs.cache }}
         APP_MODE: ${{ steps.install.outputs.mode }}
+        URLS: ${{ steps.refs.outputs.urls }}
+        BASE_URL: ${{ inputs.base-url }}
+        PR_URL: ${{ inputs.pr-url }}
+        FLOW: ${{ inputs.flow }}
+        ALLOW: ${{ inputs.allow }}
         # I5: pairrun takes this out of its own environment and passes on only app.secrets' names.
         PAIRRUN_SECRETS_JSON: ${{ inputs.secrets }}
       run: |
         # GitHub runs bash with -e; pairrun's exit code is decided by the verdict step below.
         set +e -u
-        args=(compare --base "$BASE" --pr "$PR" --config "$CONFIG" --github --out "$RUNNER_TEMP/pairrun-results")
+        if [ "${URLS:-}" = true ]; then
+          args=(compare --base-url "$BASE_URL" --pr-url "$PR_URL" --flow "$GITHUB_WORKSPACE/$FLOW" --github --out "$RUNNER_TEMP/pairrun-results")
+          # Split on spaces and commas without globbing (*.example.com stays as it is).
+          IFS=', ' read -r -a hosts <<< "$ALLOW"
+          for host in "${hosts[@]}"; do [ -n "$host" ] && args+=(--allow "$host"); done
+        else
+          args=(compare --base "$BASE" --pr "$PR" --config "$CONFIG" --github --out "$RUNNER_TEMP/pairrun-results")
+        fi
         if [ -n "$MODE" ]; then args+=("--$MODE"); fi
         if [ -n "$PAIRS" ]; then args+=(--pairs "$PAIRS"); fi
         if [ "$MEMORY" = false ]; then args+=(--no-memory); fi
-        if [ "$CACHE" = true ]; then
+        if [ "$CACHE" = true ] && [ "${URLS:-}" != true ]; then
           args+=(--build-cache ~/.cache/pairrun-action/builds)
           if [ "$APP_MODE" = compose ]; then export PAIRRUN_DOCKER_CACHE=gha; fi
         fi

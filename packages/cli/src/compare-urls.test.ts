@@ -151,20 +151,26 @@ describe('the result folder', () => {
 
 describe('pairrun compare --github (G12)', () => {
   const urls = ['compare', '--base-url', 'http://a', '--pr-url', 'http://b', '--flow', 'f.ts'];
-  const github = (): { env: NodeJS.ProcessEnv; summary: string; output: string } => {
+  const github = (): {
+    env: NodeJS.ProcessEnv;
+    summary: string;
+    output: string;
+    temp: string;
+  } => {
     const dir = mkdtempSync(join(tmpdir(), 'pairrun-gh-'));
     const summary = join(dir, 'summary.md');
     const output = join(dir, 'output');
     writeFileSync(summary, '');
     writeFileSync(output, '');
     const env = {
+      RUNNER_TEMP: dir,
       GITHUB_STEP_SUMMARY: summary,
       GITHUB_OUTPUT: output,
       GITHUB_SERVER_URL: 'https://github.com',
       GITHUB_REPOSITORY: 'octo/shop',
       GITHUB_RUN_ID: '42',
     };
-    return { env, summary, output };
+    return { env, summary, output, temp: dir };
   };
 
   it('writes the comment to the summary page, saves comment.md and sets the outputs', async () => {
@@ -184,6 +190,22 @@ describe('pairrun compare --github (G12)', () => {
     expect(output).toMatch(/^outcome<<(pairrun_[0-9a-f]+)\ninconclusive\n\1$/m);
     expect(output).toContain(join(out, dir ?? ''));
     expect(code).toBe(2);
+    // report.json, for the report workflow (M11): the analysis and the comment's context.
+    const reportFile = join(gh.temp, 'pairrun-report', 'report.json');
+    expect(output).toContain(`report-file<<`);
+    expect(output).toContain(reportFile);
+    const report = JSON.parse(readFileSync(reportFile, 'utf8')) as Record<string, unknown>;
+    expect(report).toMatchObject({
+      schema: 1,
+      kind: 'result',
+      analysis: { outcome: 'inconclusive' },
+      context: {
+        compared: { kind: 'urls' },
+        rawPath: 'result.json in the pairrun-results artifact',
+      },
+    });
+    // No samples: those stay in result.json.
+    expect(report).not.toHaveProperty('runs');
   });
 
   it('says pairrun failed on the summary page when there is no result', async () => {
@@ -197,6 +219,15 @@ describe('pairrun compare --github (G12)', () => {
     expect(summary).toContain('## pairrun · pairrun error');
     expect(summary).toContain('could not reach &lt;b&gt;\\|x\\|&lt;/b&gt;');
     expect(readFileSync(gh.output, 'utf8')).toMatch(/^exit-code<<(pairrun_[0-9a-f]+)\n3\n\1$/m);
+    const report = JSON.parse(
+      readFileSync(join(gh.temp, 'pairrun-report', 'report.json'), 'utf8'),
+    ) as unknown;
+    expect(report).toEqual({
+      schema: 1,
+      kind: 'error',
+      message: 'could not reach <b>|x|</b>',
+      exitCode: 3,
+    });
   });
 
   it('without --github, touches neither file', async () => {

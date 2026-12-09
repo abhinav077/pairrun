@@ -434,7 +434,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
       rawPath,
       compared,
     };
-    return print(args, io, analysis, context, json, dir);
+    return print(args, io, analysis, context, json, dir, result.configFrom);
   }
 
   const { comparison } = result;
@@ -475,7 +475,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     compared: { ...compared, ...(medianResetMs === undefined ? {} : { medianResetMs }) },
     blockedHosts: blockedHosts(comparison.runs),
   };
-  return print(args, io, analysis, context, json, dir);
+  return print(args, io, analysis, context, json, dir, result.configFrom);
 }
 
 /**
@@ -622,6 +622,7 @@ function print(
   context: CommentContext,
   json: unknown,
   dir: string,
+  configFrom?: 'base' | 'pr',
 ): number {
   const comment = hideCredentials(formatComment(analysis, context));
   // Next to result.json, so the uploaded raw files have the comment too (I4).
@@ -635,7 +636,14 @@ function print(
   }
   if (args.github) {
     reportToGithub(
-      { analysis, comment, resultDir: dir, exitCode },
+      {
+        analysis,
+        comment,
+        resultDir: dir,
+        exitCode,
+        context,
+        ...(configFrom === undefined ? {} : { configFrom }),
+      },
       { env: io.env ?? process.env, log: io.stderr },
     );
   }

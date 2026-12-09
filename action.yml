@@ -70,6 +70,9 @@ outputs:
   annotations:
     description: How many notes pairrun put on changed lines.
     value: ${{ steps.compare.outputs.annotations }}
+  report-file:
+    description: report.json, which the report workflow reads (uploaded as the pairrun-report artifact).
+    value: ${{ steps.compare.outputs.report-file }}
 
 runs:
   using: composite
@@ -201,6 +204,16 @@ runs:
         name: pairrun-results
         path: ${{ steps.compare.outputs.result-dir }}
         retention-days: ${{ inputs.retention-days || (github.event.repository.private && '7' || '30') }}
+        if-no-files-found: warn
+
+    # I1: the small file the report workflow reads (no samples), on its own, so the
+    # report downloads kilobytes. Uploaded for errors too, so the report can say so.
+    - if: ${{ !cancelled() && steps.compare.outputs.report-file != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: pairrun-report
+        path: ${{ steps.compare.outputs.report-file }}
+        retention-days: 7
         if-no-files-found: warn
 
     - name: 'pairrun: verdict'

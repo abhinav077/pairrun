@@ -8,8 +8,10 @@ import { randomBytes } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 
 import type { ComparisonAnalysis } from '@pairrun/analysis';
+import type { CommentContext } from '@pairrun/report';
 
 import { annotations, workflowCommand } from './annotations.js';
+import { REPORT_SCHEMA, writeReportFile } from './report-file.js';
 import { errorSummary, jobSummary, runUrl } from './summary.js';
 
 export interface GithubReport {
@@ -19,6 +21,9 @@ export interface GithubReport {
   /** The folder with result.json and the raw files. */
   readonly resultDir: string;
   readonly exitCode: number;
+  /** What the comment was made with, so the report workflow can make it again (I1). */
+  readonly context: CommentContext;
+  readonly configFrom?: 'base' | 'pr';
 }
 
 export interface GithubIo {
@@ -30,7 +35,7 @@ export interface GithubIo {
   readonly log: (text: string) => void;
 }
 
-/** Writes the line notes, the summary page and the outputs. */
+/** Writes the line notes, the summary page, report.json and the outputs. */
 export function reportToGithub(report: GithubReport, io: GithubIo): void {
   const notes = annotations(report.analysis);
   for (const note of notes) io.log(`${workflowCommand(note)}\n`);
@@ -39,8 +44,16 @@ export function reportToGithub(report: GithubReport, io: GithubIo): void {
     io.env['GITHUB_STEP_SUMMARY'],
     jobSummary(report.comment, link === undefined ? {} : { runUrl: link }),
   );
+  const reportFile = writeReportFile(io.env, {
+    schema: REPORT_SCHEMA,
+    kind: 'result',
+    ...(report.configFrom === undefined ? {} : { configFrom: report.configFrom }),
+    analysis: report.analysis,
+    context: report.context,
+  });
   writeOutputs(io.env, {
     'result-dir': report.resultDir,
+    'report-file': reportFile,
     outcome: report.analysis.outcome,
     'exit-code': String(report.exitCode),
     annotations: String(notes.length),
@@ -54,7 +67,17 @@ export function reportErrorToGithub(message: string, exitCode: number, io: Githu
     io.env['GITHUB_STEP_SUMMARY'],
     errorSummary(message, link === undefined ? {} : { runUrl: link }),
   );
-  writeOutputs(io.env, { outcome: 'error', 'exit-code': String(exitCode) });
+  const reportFile = writeReportFile(io.env, {
+    schema: REPORT_SCHEMA,
+    kind: 'error',
+    message,
+    exitCode,
+  });
+  writeOutputs(io.env, {
+    'report-file': reportFile,
+    outcome: 'error',
+    'exit-code': String(exitCode),
+  });
 }
 
 /**

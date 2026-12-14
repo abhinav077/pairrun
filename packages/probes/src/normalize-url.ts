@@ -62,14 +62,33 @@ function hashedName(segment: string, chunk: boolean): string {
 }
 
 /**
- * A build hash: 8 or more letters, digits, `-` and `_`, with at least one digit,
- * and not a readable slug. A slug is words and numbers joined by `-` or `_`, such
- * as `iphone-15-pro` or `wool-camp-blanket`: each piece is all letters or all
- * digits. A hash mixes them inside one piece (`285k5pe9welk1`, `00-djd4mh0jgh`).
+ * A build hash: 8 or more letters, digits, `-` and `_`, and not a readable slug.
+ * A slug is words and numbers joined by `-` or `_`, such as `iphone-15-pro` or
+ * `wool-camp-blanket`: each piece is all letters or all digits. A hash mixes
+ * them inside one piece (`285k5pe9welk1`, `00-djd4mh0jgh`), or is a short
+ * mixed-case hash without a digit (`BIJDcSPN`, see shortMixedCaseHash).
  */
 function looksLikeHash(part: string): boolean {
-  if (!/^[A-Za-z0-9_-]{8,}$/.test(part) || !/\d/.test(part)) return false;
-  return !part.split(/[-_]/).every((piece) => /^[A-Za-z]*$/.test(piece) || /^\d*$/.test(piece));
+  if (!/^[A-Za-z0-9_-]{8,}$/.test(part)) return false;
+  const pieces = part.split(/[-_]/);
+  if (pieces.some(shortMixedCaseHash)) return true;
+  if (!/\d/.test(part)) return false;
+  return !pieces.every((piece) => /^[A-Za-z]*$/.test(piece) || /^\d*$/.test(piece));
+}
+
+/**
+ * Rollup's and Vite's default hash: 8 base64url characters. About a quarter of
+ * them have no digit (`AutomaticSyncSettings.BIJDcSPN.chunk.js`), so the digit
+ * rule above misses them. Exactly 8 letters with both cases, unless it reads as a
+ * word in TitleCase or camelCase (`PageView`, `useState`, `Settings`).
+ */
+function shortMixedCaseHash(piece: string): boolean {
+  return (
+    /^[A-Za-z]{8}$/.test(piece) &&
+    /[a-z]/.test(piece) &&
+    /[A-Z]/.test(piece) &&
+    !/^[A-Z]?[a-z]+(?:[A-Z][a-z]+)*$/.test(piece)
+  );
 }
 
 /** True for Next.js's chunk folder (`/_next/static/chunks/`), where file names are hashes. */

@@ -76,7 +76,7 @@ writeFileSync(
       repository: { type: 'git', url: 'git+https://github.com/abhinav077/pairrun.git' },
       license: 'MIT',
       type: 'module',
-      bin: { pairrun: './dist/bin.js' },
+      bin: { pairrun: 'dist/bin.js' },
       exports: { '.': './dist/index.js', './schema.json': './schema/pairrun.schema.json' },
       files: ['dist', 'schema'],
       engines: { node: '>=22.18.0' },

@@ -1,5 +1,5 @@
-// Builds the `pairrun` npm package into .npm-package/: the CLI and every
-// @pairrun/* workspace package bundled into one file, plus the README, the
+// Builds the `pairrun` npm package into .npm-package/: the CLI, the GitHub
+// Action's two helper scripts, and every @pairrun/* workspace package bundled, plus the README, the
 // licence and the JSON Schema. The workspace packages are private and never
 // published on their own.
 //
@@ -36,7 +36,14 @@ const external = {
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out);
 await build({
-  entryPoints: { bin: 'packages/cli/src/bin.ts', index: 'packages/cli/src/index.ts' },
+  // The two action/ scripts are what pairrun's GitHub Action runs besides the CLI
+  // (it installs this package instead of building pairrun from source).
+  entryPoints: {
+    bin: 'packages/cli/src/bin.ts',
+    index: 'packages/cli/src/index.ts',
+    'action/app-mode': 'packages/action/src/app-mode.ts',
+    'action/report-main': 'packages/action/src/report-main.ts',
+  },
   absWorkingDir: root,
   outdir: join(out, 'dist'),
   bundle: true,

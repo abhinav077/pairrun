@@ -1,5 +1,5 @@
-# pairrun's GitHub Action (spec G12, I2, I4, C1). It builds pairrun from this
-# repository, compares the pull request's head commit with its merge base on
+# pairrun's GitHub Action (spec G12, I2, I4, C1). It installs the matching
+# pairrun release from npm (or builds this repository), compares the pull request's head commit with its merge base on
 # this one machine, writes the comment to the run's summary page, adds notes on
 # the changed lines, and uploads the raw files.
 #
@@ -73,6 +73,9 @@ inputs:
     default: ''
   artifact-suffix:
     description: 'Added to the names of the two artifacts this step uploads, for a job that runs pairrun more than once. The report workflow reads only the unsuffixed pairrun-report.'
+    default: ''
+  pairrun-version:
+    description: "Which pairrun to run: a version from npm like 1.2.3, or source to build this Action's checkout. Default: the npm release matching this Action's version, or the checkout built from source when npm doesn't have it yet."
     default: ''
   github-token:
     description: 'Used only on the PR that adds pairrun, to post its comment and status (G15); needs pull-requests: write and statuses: write there.'
@@ -196,19 +199,27 @@ runs:
         path: ~/.cache/pairrun-action/builds
         key: pairrun-base-build-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}-${{ hashFiles(inputs.config) }}
 
-    - name: 'pairrun: install and build pairrun'
+    # pairrun itself: the npm release that matches this Action's version (about a
+    # minute faster than building), or this checkout built from source when that
+    # version isn't on npm yet or the pairrun-version input says `source`.
+    - name: 'pairrun: install pairrun'
       id: install
       shell: bash
       working-directory: ${{ github.action_path }}
       env:
         PNPM: pnpm@11.9.0
         CONFIG: ${{ inputs.config }}
+        WANTED: ${{ inputs.pairrun-version }}
       run: |
         set -euo pipefail
-        npx --yes "$PNPM" install --frozen-lockfile --store-dir ~/.cache/pairrun-action/pnpm-store
-        npx --yes "$PNPM" build
-        npx --yes "$PNPM" exec playwright install --with-deps chromium
-        echo "mode=$(node packages/action/dist/app-mode.js "$GITHUB_WORKSPACE/$CONFIG")" >> "$GITHUB_OUTPUT"
+        source "$GITHUB_ACTION_PATH/scripts/action-install.sh"
+        install_pairrun "$WANTED" "$GITHUB_ACTION_PATH" ~/.cache/pairrun-action
+        install_pairrun_browser
+        {
+          echo "bin=$PAIRRUN_BIN"
+          echo "report-main=$PAIRRUN_REPORT_MAIN"
+          echo "mode=$(node "$PAIRRUN_APP_MODE" "$GITHUB_WORKSPACE/$CONFIG")"
+        } >> "$GITHUB_OUTPUT"
     # C1: Docker's build cache in GitHub's cache, for Compose apps. buildx needs its own builder
     # to export a cache, and GitHub's cache address and token, which only actions can read.
     - if: inputs.cache == 'true' && steps.install.outputs.mode == 'compose'
@@ -228,6 +239,7 @@ runs:
         MEMORY: ${{ inputs.memory }}
         CACHE: ${{ inputs.cache }}
         APP_MODE: ${{ steps.install.outputs.mode }}
+        PAIRRUN_BIN: ${{ steps.install.outputs.bin }}
         URLS: ${{ steps.refs.outputs.urls }}
         BASE_URL: ${{ inputs.base-url }}
         PR_URL: ${{ inputs.pr-url }}
@@ -253,7 +265,7 @@ runs:
           args+=(--build-cache ~/.cache/pairrun-action/builds)
           if [ "$APP_MODE" = compose ]; then export PAIRRUN_DOCKER_CACHE=gha; fi
         fi
-        node "$GITHUB_ACTION_PATH/packages/cli/dist/bin.js" "${args[@]}"
+        node "$PAIRRUN_BIN" "${args[@]}"
         echo "pairrun exited with $?"
 
     # I4: one artifact with everything; no login state is ever saved to disk.
@@ -289,7 +301,8 @@ runs:
         PAIRRUN_REPORT_FILE: ${{ steps.compare.outputs.report-file }}
         PAIRRUN_PR: ${{ github.event.pull_request.number }}
         PAIRRUN_SHA: ${{ steps.refs.outputs.pr }}
-      run: node "$GITHUB_ACTION_PATH/packages/action/dist/report-main.js" first-pr
+        PAIRRUN_REPORT_MAIN: ${{ steps.install.outputs.report-main }}
+      run: node "$PAIRRUN_REPORT_MAIN" first-pr
 
     - name: 'pairrun: verdict'
       if: ${{ !cancelled() }}

@@ -118,7 +118,7 @@ jobs:
 
 `@v1` is a tag that moves with every 1.x release, so fixes arrive without editing these files; pin a commit SHA instead if you'd rather update by hand.
 
-Measure's inputs are `config`, `mode` (`quick`, `full` or `aa`), `pairs`, `memory`, `fail-on-regression`, `retention-days`, `cache`, `runs-on` and `timeout-minutes`. With `cache` on (the default) it keeps package downloads, Playwright's browser and base's build between runs, so a new push to the same PR doesn't build base again; Compose apps use Docker's build cache in GitHub's cache.
+Measure's inputs are `config`, `mode` (`quick`, `full` or `aa`), `pairs`, `memory`, `fail-on-regression`, `retention-days`, `cache`, `runs-on` and `timeout-minutes`. With `cache` on (the default) it keeps package downloads, Playwright's browser and base's build between runs, so a new push to the same PR doesn't build base again; Compose apps use Docker's build cache in GitHub's cache. Both workflows install the pairrun release that matches the `@v1` tag from npm, rather than building pairrun on every run.
 
 [pairrun-playground](https://github.com/abhinav077/pairrun-playground) runs both on real pull requests.
 

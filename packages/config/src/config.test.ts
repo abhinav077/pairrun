@@ -131,6 +131,7 @@ describe('parseConfig: valid files', () => {
       ],
       network: { allow: [] },
       thresholds: {},
+      noise: {},
       run: { mode: 'full', drafts: false, profile: 'none' },
       comment: 'changes',
       blocking: false,
@@ -173,6 +174,7 @@ describe('parseConfig: valid files', () => {
       auth: { setup: 'perf/login.setup.ts' },
       network: { allow: ['fonts.googleapis.com', '*.example.com'] },
       thresholds: { lcp: 5, cls: 0.05 },
+      noise: {},
       run: { mode: 'full', drafts: false, profile: 'none' },
       comment: 'changes',
       blocking: true,
@@ -204,6 +206,7 @@ describe('parseConfig: valid files', () => {
       auth: { setup: 'perf/login.setup.ts' },
       network: { allow: ['fonts.googleapis.com'] },
       thresholds: { lcp: 5 },
+      noise: {},
       run: { mode: 'full', drafts: false, profile: 'none' },
       comment: 'changes',
       blocking: false,
@@ -220,6 +223,7 @@ describe('parseConfig: valid files', () => {
       flows: [{ kind: 'file', file: 'perf/home.spec.ts', memory: false }],
       network: { allow: [] },
       thresholds: {},
+      noise: {},
       run: { mode: 'full', drafts: false, profile: 'none' },
       comment: 'changes',
       blocking: false,
@@ -567,9 +571,46 @@ describe('parseConfig: unknown and missing keys', () => {
     ]);
   });
 
+  it('reads a noise block (G6), percentages for times and an absolute value for CLS', () => {
+    const config = parseConfig(
+      file(
+        ...MINIMAL,
+        'noise:',
+        '  "check: out":',
+        '    lcp: "6.1%"',
+        '    server_cpu: 30',
+        '    cls: 0.004',
+      ),
+    );
+    expect(config.noise).toEqual({ 'check: out': { lcp: 6.1, server_cpu: 30, cls: 0.004 } });
+    expect(parseConfig(file(...MINIMAL)).noise).toEqual({});
+    expect(parseConfig(file(...MINIMAL, 'noise:')).noise).toEqual({});
+  });
+
+  it('reports wrong noise values and unknown metrics', () => {
+    expect(
+      problems(
+        file(
+          ...MINIMAL,
+          'noise:',
+          '  home:',
+          '    lcp: fast',
+          '    cls: "1%"',
+          '    inp: "5%"',
+          '  cart: 5',
+        ),
+      ),
+    ).toEqual([
+      'pairrun.yml:8:10: noise.home.lcp must be a percentage more than 0 and at most 100, like "5%", not "fast"',
+      'pairrun.yml:9:10: noise.home.cls is an absolute score, like 0.02, not a percentage ("1%")',
+      'pairrun.yml:10:5: noise.home.inp is an unknown key (did you mean noise.home.lcp?)',
+      'pairrun.yml:11:9: noise.cart must be a mapping of metrics, like { lcp: "6%" }, not 5',
+    ]);
+  });
+
   it('lists the known keys when nothing is close', () => {
     expect(problems(file(...MINIMAL, 'colour: blue'))).toEqual([
-      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, run, comment, blocking, ignore, artifacts)',
+      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, noise, run, comment, blocking, ignore, artifacts)',
     ]);
   });
 

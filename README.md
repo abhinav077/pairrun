@@ -153,7 +153,18 @@ pairrun starts warn-only: a regression (⛔) shows in the comment and the status
 
    20 runs measure the noise; they can't prove a false-alarm rate. 0 false regressions in 20 runs only shows the rate is below about 14%.
 
-3. **Decide.** If you're happy with it, set `blocking: on` in `pairrun.yml` on the default branch, and require the `pairrun` status in Settings → Branches (or rulesets). A blocking regression in LCP, CLS, a new uncaught exception or N+1 queries then fails the status.
+3. **Save the calibration.** The report ends with a `noise:` block. Paste it into `pairrun.yml` on the default branch:
+
+   ```yaml
+   noise:
+     'home page':
+       lcp: '6.2%' # how much one pair's difference spreads
+       cls: 0.004
+   ```
+
+   pairrun then sets the smallest change it reports from this calibration, the same in every run, instead of from each run's own pairs, which wobble more. The comment says when it did. Flows and metrics the block leaves out keep using their own pairs. Run the calibration again when the app or its flows change a lot.
+
+4. **Decide.** If you're happy with it, set `blocking: on` in `pairrun.yml` on the default branch, and require the `pairrun` status in Settings → Branches (or rulesets). A blocking regression in LCP, CLS, a new uncaught exception or N+1 queries then fails the status.
 
 If the report workflow itself fails, no status is set, and a required `pairrun` check would wait forever. Remove the requirement if you remove pairrun.
 

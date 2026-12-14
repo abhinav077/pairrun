@@ -10,6 +10,8 @@ export {
   type ComposeApp,
   type ConfigProblem,
   type FlowEntry,
+  type NoiseLevels,
+  type NoiseMetric,
   type PairrunConfig,
   type ThresholdFloors,
 } from './config.js';

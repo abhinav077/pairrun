@@ -8,7 +8,13 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 
-import { formatNoiseReport, noiseReport, type NoiseInput } from '@pairrun/analysis';
+import {
+  calibration,
+  formatNoiseBlock,
+  formatNoiseReport,
+  noiseReport,
+  type NoiseInput,
+} from '@pairrun/analysis';
 import { flagOffSpeed } from '@pairrun/runner';
 
 import { ConfigError, type CompareIo } from './compare-command.js';
@@ -24,7 +30,10 @@ Options:
   --json             print the numbers as JSON instead of Markdown
   --no-verdicts      skip analysing every comparison again at each checkpoint
                      (much faster)
-  -h, --help         show this help`;
+  -h, --help         show this help
+
+It ends with a noise: block for pairrun.yml. With it there, the smallest change
+a run reports comes from this calibration instead of each run's own pairs.`;
 
 export interface CalibrateArgs {
   readonly paths: readonly string[];
@@ -59,7 +68,11 @@ export function parseCalibrateArgs(argv: readonly string[]): CalibrateArgs | 'he
   };
 }
 
-export function runCalibrateReport(args: CalibrateArgs, io: CompareIo): number {
+export function runCalibrateReport(
+  args: CalibrateArgs,
+  io: CompareIo,
+  now: Date = new Date(),
+): number {
   const files = args.paths.flatMap((path) => resultFiles(path));
   const inputs: NoiseInput[] = [];
   let skipped = 0;
@@ -77,7 +90,14 @@ export function runCalibrateReport(args: CalibrateArgs, io: CompareIo): number {
     `pairrun: ${String(inputs.length)} comparisons${skipped > 0 ? `, ${String(skipped)} skipped (no runs, or not base = PR)` : ''}\n`,
   );
   const report = noiseReport(inputs, { skipVerdicts: !args.verdicts });
-  io.stdout(args.json ? `${JSON.stringify(report, null, 2)}\n` : `${formatNoiseReport(report)}\n`);
+  // G6: the block to paste into pairrun.yml, so Δ uses this calibration.
+  const calibrated = calibration(inputs);
+  const block = formatNoiseBlock(calibrated, now.toISOString().slice(0, 10));
+  io.stdout(
+    args.json
+      ? `${JSON.stringify({ ...report, calibration: { ...calibrated, block } }, null, 2)}\n`
+      : `${formatNoiseReport(report)}\n\n## For pairrun.yml\n\nPaste this into pairrun.yml so the smallest change pairrun reports (Δ) uses this calibration:\n\n\`\`\`yaml\n${block}\n\`\`\`\n`,
+  );
   return 0;
 }
 

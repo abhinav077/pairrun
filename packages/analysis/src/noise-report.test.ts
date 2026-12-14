@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest';
 
 import type { FlowOutcome } from './flow-issues.js';
 import {
+  calibration,
+  formatNoiseBlock,
   formatNoiseReport,
   noiseReport,
   quantile,
@@ -222,6 +224,58 @@ describe('noiseReport: settings and verdicts', () => {
     expect(text).toMatch(/\| LCP \| 4\d\d ms \| \d+\.\d% \|/);
     expect(text).toContain('| 20 | 1 | 0 |');
     expect(text).toContain('| GitHub, 4 CPUs | commands | pause=off | LCP |');
+  });
+});
+
+describe('calibration (G6)', () => {
+  const runs = (count: number, own = 0.05): NoiseInput[] =>
+    Array.from({ length: count }, (_, i) => simulate({ seed: i + 1, own, pairs: 20 }));
+
+  it("pools each comparison's variance of dᵢ per flow and metric", () => {
+    const c = calibration(runs(20));
+    expect(c.comparisons).toBe(20);
+    expect(c.machineClasses).toEqual(['GitHub, 4 CPUs']);
+    const lcp = c.flows[0]?.metrics.find((m) => m.metric === 'LCP');
+    // Each run has its own spread 0.05, so dᵢ = two runs' difference spreads 0.05 × √2.
+    expect(lcp?.sdDiff).toBeGreaterThan(0.05 * Math.SQRT2 * 0.85);
+    expect(lcp?.sdDiff).toBeLessThan(0.05 * Math.SQRT2 * 1.15);
+    expect(lcp?.comparisons).toBe(20);
+  });
+
+  it('needs at least 5 comparisons for a line', () => {
+    expect(calibration(runs(4)).flows).toEqual([]);
+    expect(formatNoiseBlock(calibration(runs(4)), '2026-12-15')).toContain(
+      "there's nothing to write yet",
+    );
+  });
+
+  it('prints a block that rounds up, and warns about fewer than 20 comparisons', () => {
+    const block = formatNoiseBlock(
+      {
+        comparisons: 10,
+        machineClasses: ['GitHub, 4 CPUs'],
+        flows: [
+          {
+            flow: 'check: out',
+            metrics: [
+              { metric: 'LCP', scale: 'log', sdDiff: Math.log(1.0612), comparisons: 10 },
+              { metric: 'CLS', scale: 'diff', sdDiff: 0.0031, comparisons: 10 },
+              { metric: 'Main-thread CPU', scale: 'log', sdDiff: 0, comparisons: 10 },
+            ],
+          },
+        ],
+      },
+      '2026-12-15',
+    );
+    expect(block).toContain('# From pairrun calibrate-report on 2026-12-15: 10 A/A comparisons');
+    expect(block).toContain('# Only 10 comparisons: 20 give a steadier calibration.');
+    expect(block.split('\n').slice(-5)).toEqual([
+      'noise:',
+      '  "check: out":',
+      '    lcp: "6.2%"',
+      '    cls: 0.004',
+      '    main_thread_cpu: "0.1%"',
+    ]);
   });
 });
 

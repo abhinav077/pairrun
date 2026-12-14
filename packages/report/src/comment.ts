@@ -148,6 +148,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
       return line === undefined ? [] : [line];
     }),
     ...analysis.notes.map((note) => `ℹ️ ${escape(note)}`),
+    ...calibrationLines(analysis),
   ];
   for (const remark of remarks) lines.push(remark, '');
 
@@ -744,6 +745,18 @@ export function formatChange(result: TimingResult): string {
   const absolute = result.base * (Math.exp(result.shift) - 1);
   const ms = result.unit === 'ms' ? ` (${signed(absolute, 0)} ms)` : '';
   return `${pct(result.shift)}${ms} (${pct(result.interval.low)} … ${pct(result.interval.high)})`;
+}
+
+/** G6: say when Δ came from the repo's calibration rather than this run's own pairs. */
+function calibrationLines(analysis: ComparisonAnalysis): string[] {
+  const timings = analysis.results.filter((r): r is TimingResult => r.kind === 'timing');
+  const calibrated = timings.filter((r) => r.deltaFrom === 'calibration').length;
+  if (calibrated === 0) return [];
+  const which =
+    calibrated === timings.length ? 'every' : `${String(calibrated)} of ${String(timings.length)}`;
+  return [
+    `ℹ️ The smallest change that could be caught comes from this repo's calibration (\`noise\` in pairrun.yml) for ${which} timing result${which === 'every' ? '' : 's'}.`,
+  ];
 }
 
 /** Δ in the metric's own terms: "5%" or "0.02". */

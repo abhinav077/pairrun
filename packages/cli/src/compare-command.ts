@@ -23,6 +23,7 @@ import {
   median,
   parseDiff,
   totalQueries,
+  type AnalyzeComparisonOptions,
   type ComparisonAnalysis,
   type FlowEvidence,
   type Outcome,
@@ -30,7 +31,7 @@ import {
   type SampleRun,
   type TimingMetricName,
 } from '@pairrun/analysis';
-import type { ThresholdFloors } from '@pairrun/config';
+import type { NoiseLevels, NoiseMetric, ThresholdFloors } from '@pairrun/config';
 import {
   formatComment,
   htmlReport,
@@ -55,6 +56,7 @@ import {
   type RunRecord,
   type StudySettings,
 } from '@pairrun/runner';
+import { percentToLogShift } from '@pairrun/stats';
 
 /** Exit codes (spec J7), plus the usual 130 for a run stopped with Ctrl-C. */
 export const EXIT = {
@@ -454,6 +456,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     `${result.base.sha} ${result.pr.sha}`,
     result.mode,
     floorsFrom(result.config.thresholds),
+    noiseFrom(result.config.noise),
   );
   const { dropPairs } = analyzed;
   const diff = result.diff === undefined ? undefined : parseDiff(result.diff);
@@ -518,6 +521,7 @@ export function analyzeRuns(
   seed: string,
   runMode: RunMode,
   floors?: Partial<Record<TimingMetricName, number>>,
+  noise?: AnalyzeComparisonOptions['noise'],
 ): {
   readonly analysis: ComparisonAnalysis;
   readonly dropPairs: readonly { readonly flow: string; readonly pair: number }[];
@@ -548,6 +552,7 @@ export function analyzeRuns(
     mode: runMode,
     ...(result.memory === undefined ? {} : { memory: result.memory }),
     ...(floors === undefined ? {} : { floors }),
+    ...(noise === undefined ? {} : { noise }),
   });
   return { analysis, dropPairs };
 }
@@ -560,6 +565,27 @@ function floorsFrom(thresholds: ThresholdFloors): Partial<Record<TimingMetricNam
   if (thresholds.fcp !== undefined) floors.FCP = thresholds.fcp;
   if (thresholds.ttfb !== undefined) floors.TTFB = thresholds.ttfb;
   return floors;
+}
+
+/** pairrun.yml's `noise` (G6) on the analysis's difference scale: log shifts for times. */
+export function noiseFrom(levels: NoiseLevels): AnalyzeComparisonOptions['noise'] {
+  const names = {
+    lcp: 'LCP',
+    cls: 'CLS',
+    fcp: 'FCP',
+    ttfb: 'TTFB',
+    main_thread_cpu: 'Main-thread CPU',
+    server_cpu: 'Server CPU',
+  } as const satisfies Record<NoiseMetric, TimingMetricName>;
+  const noise: Record<string, Partial<Record<TimingMetricName, number>>> = {};
+  for (const [flow, spreads] of Object.entries(levels)) {
+    const metrics: Partial<Record<TimingMetricName, number>> = {};
+    for (const [key, value] of Object.entries(spreads) as [NoiseMetric, number][]) {
+      metrics[names[key]] = key === 'cls' ? value : percentToLogShift(value);
+    }
+    noise[flow] = metrics;
+  }
+  return noise;
 }
 
 /** Every other site any run's pages asked for (C12), sorted. */

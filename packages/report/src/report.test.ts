@@ -284,6 +284,19 @@ describe('formatComment', () => {
   });
 });
 
+describe('calibration note (G6)', () => {
+  it("says when Δ came from the repo's calibration", () => {
+    const calibrated = lcp({ deltaFrom: 'calibration' });
+    expect(formatComment(analysisWith({ results: [calibrated] }), context)).toContain(
+      "comes from this repo's calibration (`noise` in pairrun.yml) for every timing result.",
+    );
+    expect(
+      formatComment(analysisWith({ results: [calibrated, lcp({ flow: 'cart' })] }), context),
+    ).toContain('for 1 of 2 timing results.');
+    expect(formatComment(analysisWith({ results: [lcp()] }), context)).not.toContain('calibration');
+  });
+});
+
 describe('formatting helpers', () => {
   it('formats CLS changes on the absolute scale', () => {
     const cls = lcp({

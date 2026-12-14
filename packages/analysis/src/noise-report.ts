@@ -224,6 +224,114 @@ function sortGroups(groups: NoiseGroup[]): NoiseGroup[] {
   );
 }
 
+/**
+ * A repo's calibration (G6): per flow and metric, how much one pair's difference dᵢ spreads over
+ * the A/A comparisons, for pairrun.yml's `noise` block. Δ's noise term then becomes
+ * 2.9 × sd ÷ √pairs (E3), the same in every run, instead of each run's own, noisier estimate.
+ */
+export interface Calibration {
+  readonly comparisons: number;
+  readonly machineClasses: readonly string[];
+  readonly flows: readonly {
+    readonly flow: string;
+    readonly metrics: readonly {
+      readonly metric: TimingMetricName;
+      readonly scale: 'log' | 'diff';
+      /** Pooled sd of dᵢ, √(mean of each comparison's variance), on the difference scale. */
+      readonly sdDiff: number;
+      readonly comparisons: number;
+    }[];
+  }[];
+}
+
+/** A flow and metric needs this many A/A comparisons to get a line in the `noise` block. */
+export const MIN_CALIBRATION_COMPARISONS = 5;
+/** What G6 asks for: 20 A/A runs. Fewer get a warning in the block. */
+export const CALIBRATION_COMPARISONS = 20;
+
+/** pairrun.yml's names for the metrics in a `noise` block. */
+export const NOISE_KEYS: Readonly<Record<TimingMetricName, string>> = {
+  LCP: 'lcp',
+  CLS: 'cls',
+  FCP: 'fcp',
+  TTFB: 'ttfb',
+  'Main-thread CPU': 'main_thread_cpu',
+  'Server CPU': 'server_cpu',
+};
+
+export function calibration(inputs: readonly NoiseInput[]): Calibration {
+  const cells = inputs.flatMap(cellsOf);
+  const flows = [...new Set(cells.map((c) => c.flow))].sort((a, b) => a.localeCompare(b));
+  return {
+    comparisons: inputs.length,
+    machineClasses: [...new Set(inputs.map((i) => i.machineClass))].sort(),
+    flows: flows.flatMap((flow) => {
+      const metrics = TIMING_METRICS.flatMap((spec) => {
+        const variances = cells
+          .filter((c) => c.flow === flow && c.metric.name === spec.name)
+          .map((c) => variance(c.diffs))
+          .filter(Number.isFinite);
+        if (variances.length < MIN_CALIBRATION_COMPARISONS) return [];
+        return [
+          {
+            metric: spec.name,
+            scale: spec.scale,
+            sdDiff: Math.sqrt(mean(variances)),
+            comparisons: variances.length,
+          },
+        ];
+      });
+      return metrics.length === 0 ? [] : [{ flow, metrics }];
+    }),
+  };
+}
+
+/**
+ * The `noise` block to paste into pairrun.yml. Times are percentages rounded up to 0.1%, CLS an
+ * absolute value rounded up to 0.001, so rounding never makes Δ smaller.
+ */
+export function formatNoiseBlock(c: Calibration, date: string): string {
+  const lines = [
+    `# From pairrun calibrate-report on ${date}: ${String(c.comparisons)} A/A comparisons on ${c.machineClasses.join('; ') || 'unknown machines'}.`,
+    "# How much one pair's difference spreads; pairrun turns it into the smallest change it reports.",
+    '# Run the calibration again when the app or the machines change a lot.',
+  ];
+  if (c.comparisons < CALIBRATION_COMPARISONS) {
+    lines.push(
+      `# Only ${String(c.comparisons)} comparisons: ${String(CALIBRATION_COMPARISONS)} give a steadier calibration.`,
+    );
+  }
+  if (c.machineClasses.length > 1) {
+    lines.push(
+      '# These comparisons ran on more than one kind of machine: calibrate on the machines the PRs run on.',
+    );
+  }
+  if (c.flows.length === 0) {
+    lines.push(
+      `# No flow had ${String(MIN_CALIBRATION_COMPARISONS)} or more comparisons with timings, so there's nothing to write yet.`,
+    );
+    return lines.join('\n');
+  }
+  lines.push('noise:');
+  for (const { flow, metrics } of c.flows) {
+    lines.push(`  ${JSON.stringify(flow)}:`);
+    for (const m of metrics) {
+      const value =
+        m.scale === 'log'
+          ? JSON.stringify(`${String(Math.max(0.1, roundUp(logShiftToPercent(m.sdDiff), 1)))}%`)
+          : String(Math.min(1, roundUp(m.sdDiff, 3)));
+      lines.push(`    ${NOISE_KEYS[m.metric]}: ${value}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+/** Rounds up to `digits` decimals, ignoring float dust (6.1000000001 stays 6.1). */
+function roundUp(value: number, digits: number): number {
+  const scale = 10 ** digits;
+  return Math.ceil(Number((value * scale).toFixed(6))) / scale;
+}
+
 /** Every measured flow's cells in one comparison: timing runs only, dropped pairs left out. */
 function cellsOf(input: NoiseInput): Cell[] {
   const dropped = new Set(input.droppedPairs.map((d) => `${d.flow}\u0000${String(d.pair)}`));

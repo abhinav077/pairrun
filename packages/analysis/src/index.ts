@@ -86,11 +86,17 @@ export {
   type RunFailureInfo,
 } from './flow-issues.js';
 export {
+  calibration,
+  CALIBRATION_COMPARISONS,
+  formatNoiseBlock,
   formatNoiseReport,
   formatSpread,
+  MIN_CALIBRATION_COMPARISONS,
+  NOISE_KEYS,
   noiseReport,
   quantile,
   REPORT_CHECKPOINTS,
+  type Calibration,
   type MetricNoise,
   type NoiseGroup,
   type NoiseInput,

@@ -41,6 +41,12 @@ export interface PairrunConfig {
   readonly network: { readonly allow: readonly string[] };
   /** The user's floors (D1). A metric left out keeps its default floor. Default {}. */
   readonly thresholds: ThresholdFloors;
+  /**
+   * The repo's calibration (G6, E3): per flow and metric, how much the paired
+   * differences spread in A/A runs, as `pairrun calibrate-report` prints it.
+   * Default {}: Δ then comes from each run's own pairs.
+   */
+  readonly noise: NoiseLevels;
   readonly run: {
     /** Default 'full'. */
     readonly mode: 'full' | 'quick';
@@ -129,6 +135,15 @@ export type ThresholdFloors = Readonly<
   Partial<Record<'lcp' | 'cls' | 'fcp' | 'ttfb' | 'inp', number>>
 >;
 
+/** The metrics a `noise:` block can name (lowercase, like `thresholds`). */
+export type NoiseMetric = 'lcp' | 'cls' | 'fcp' | 'ttfb' | 'main_thread_cpu' | 'server_cpu';
+
+/**
+ * `noise:` (G6): flow name → metric → the spread of the paired differences, a
+ * percentage for times ("6.1%" → 6.1) and an absolute value for CLS (0.004).
+ */
+export type NoiseLevels = Readonly<Record<string, Readonly<Partial<Record<NoiseMetric, number>>>>>;
+
 /** One mistake in the file. */
 export interface ConfigProblem {
   /** Where in the settings, e.g. 'app.port' or 'flows[2].file'. Empty for the file as a whole. */
@@ -192,6 +207,7 @@ const TOP_KEYS = [
   'auth',
   'network',
   'thresholds',
+  'noise',
   'run',
   'comment',
   'blocking',
@@ -215,6 +231,14 @@ const FLOW_KEYS = ['file', 'url', 'memory'] as const;
 const AUTH_KEYS = ['setup'] as const;
 const NETWORK_KEYS = ['allow'] as const;
 const METRICS: readonly (keyof ThresholdFloors)[] = ['lcp', 'cls', 'fcp', 'ttfb', 'inp'];
+const NOISE_METRICS: readonly NoiseMetric[] = [
+  'lcp',
+  'cls',
+  'fcp',
+  'ttfb',
+  'main_thread_cpu',
+  'server_cpu',
+];
 const RUN_KEYS = ['mode', 'drafts', 'profile'] as const;
 const ARTIFACTS_KEYS = ['retention_days'] as const;
 
@@ -227,6 +251,7 @@ export const CONFIG_KEYS = {
   auth: AUTH_KEYS,
   network: NETWORK_KEYS,
   thresholds: METRICS,
+  noise: NOISE_METRICS,
   run: RUN_KEYS,
   artifacts: ARTIFACTS_KEYS,
 } as const;
@@ -489,6 +514,7 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
   const auth = readAuth(r, top.get('auth'));
   const allow = readAllowedHosts(r, top.get('network'));
   const thresholds = readThresholds(r, top.get('thresholds'));
+  const noise = readNoise(r, top.get('noise'));
   const run = readRun(r, top.get('run'));
   const comment = r.choice(top.get('comment'), COMMENT_CHOICES) ?? 'changes';
   const blocking = readBlocking(r, top.get('blocking')) ?? false;
@@ -503,6 +529,7 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
     ...(auth === undefined ? {} : { auth }),
     network: { allow },
     thresholds,
+    noise,
     run,
     comment,
     blocking,
@@ -802,6 +829,30 @@ function readThresholds(r: Reader, entry: Entry | undefined): ThresholdFloors {
     if (floor !== undefined) floors[metric] = floor;
   }
   return floors;
+}
+
+/** `noise:` (G6): a mapping of flow names, each a mapping of metrics to spreads. */
+function readNoise(r: Reader, entry: Entry | undefined): NoiseLevels {
+  if (entry === undefined || isEmpty(entry.value)) return {};
+  const node = entry.value;
+  if (!isMap(node)) {
+    r.wrongValue(entry, 'a mapping of flow names, like checkout: { lcp: "6%" }');
+    return {};
+  }
+  const levels: Record<string, Partial<Record<NoiseMetric, number>>> = {};
+  for (const pair of node.items) {
+    const flow = keyName(pair.key);
+    const flowEntry: Entry = { path: joinPath(entry.path, flow), at: pair.key, value: pair.value };
+    const metrics = r.mapping(flowEntry, NOISE_METRICS, 'a mapping of metrics, like { lcp: "6%" }');
+    const spreads: Partial<Record<NoiseMetric, number>> = {};
+    for (const [metric, metricEntry] of metrics ?? []) {
+      const spread =
+        metric === 'cls' ? readClsFloor(r, metricEntry) : readPercentFloor(r, metricEntry);
+      if (spread !== undefined) spreads[metric] = spread;
+    }
+    levels[flow] = spreads;
+  }
+  return levels;
 }
 
 /** One metric's `{ floor: … }`. */

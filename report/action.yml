@@ -1,7 +1,7 @@
 # pairrun's report step (spec I1, G1–G6, G13, G14, I6, I11). It runs in the report
 # workflow (on: workflow_run), after the measure workflow, from the default
 # branch, with a write token. It never checks out or runs the PR's code: it
-# builds pairrun from this repository, reads the measure run's small
+# installs the matching pairrun release from npm (or builds this repository), reads the measure run's small
 # pairrun-report artifact through GitHub's API, checks it, and writes the PR's
 # comment and the `pairrun` commit status.
 #
@@ -30,6 +30,9 @@ inputs:
   config:
     description: pairrun.yml's path, from the repository's top folder. Read from the default branch.
     default: pairrun.yml
+  pairrun-version:
+    description: "Which pairrun to run: a version from npm like 1.2.3, or source to build this Action's checkout. Default: the npm release matching this Action's version, or the checkout built when npm doesn't have it yet."
+    default: ''
   github-token:
     description: 'A token with pull-requests: write, statuses: write, actions: read and contents: read.'
     default: ${{ github.token }}
@@ -57,23 +60,30 @@ runs:
       run: echo "lock=$(sha256sum "$GITHUB_ACTION_PATH/../pnpm-lock.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
     - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ~/.cache/pairrun-action/pnpm-store
+        path: |
+          ~/.cache/pairrun-action/pnpm-store
+          ~/.npm
         key: pairrun-report-deps-${{ runner.os }}-${{ steps.key.outputs.lock }}
 
-    # pairrun's own code, from this action's checkout. Nothing from the PR.
-    - name: 'pairrun report: build'
+    # pairrun's own code: the npm release matching this Action's version, or this
+    # Action's checkout built when npm doesn't have it yet. Nothing from the PR.
+    - name: 'pairrun report: install pairrun'
+      id: install
       shell: bash
       working-directory: ${{ github.action_path }}/..
       env:
         PNPM: pnpm@11.9.0
+        WANTED: ${{ inputs.pairrun-version }}
       run: |
         set -euo pipefail
-        npx --yes "$PNPM" install --frozen-lockfile --store-dir ~/.cache/pairrun-action/pnpm-store
-        npx --yes "$PNPM" exec tsc --build packages/action
+        source "$GITHUB_ACTION_PATH/../scripts/action-install.sh"
+        install_pairrun "$WANTED" "$GITHUB_ACTION_PATH/.." ~/.cache/pairrun-action report
+        echo "report-main=$PAIRRUN_REPORT_MAIN" >> "$GITHUB_OUTPUT"
 
     - name: 'pairrun report: comment and status'
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         PAIRRUN_CONFIG: ${{ inputs.config }}
-      run: node "$GITHUB_ACTION_PATH/../packages/action/dist/report-main.js"
+        PAIRRUN_REPORT_MAIN: ${{ steps.install.outputs.report-main }}
+      run: node "$PAIRRUN_REPORT_MAIN"

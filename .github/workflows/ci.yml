@@ -38,6 +38,17 @@ jobs:
       # M12: the npm package bundles; packed, it holds only what it should.
       - run: pnpm build:npm
       - run: cd .npm-package && npm pack --dry-run
+      # M13: the package installs the way the Action installs it, and runs.
+      - name: The packed package installs and runs
+        run: |
+          set -euo pipefail
+          tarball="$(cd .npm-package && npm pack --silent)"
+          prefix="$RUNNER_TEMP/pairrun-npm"
+          npm install --prefix "$prefix" --no-save --no-package-lock --no-audit --no-fund --ignore-scripts "$PWD/.npm-package/$tarball"
+          home="$prefix/node_modules/pairrun"
+          node "$home/dist/bin.js" --help > /dev/null
+          test "$(node "$home/dist/action/app-mode.js" examples/shop/pairrun.yml)" = commands
+          test -x "$prefix/node_modules/.bin/playwright"
 
   # The example shop (examples/shop): it builds, its flows pass, and every
   # planted regression shows up.
@@ -157,6 +168,8 @@ jobs:
       - uses: ./
         id: pairrun
         with:
+          # CI tests this commit's code, not the npm release.
+          pairrun-version: source
           config: examples/shop/pairrun.yml
           base: ${{ steps.plant.outputs.base }}
           pr: n-plus-one
@@ -197,6 +210,7 @@ jobs:
       - uses: ./
         id: urls
         with:
+          pairrun-version: source
           base-url: http://localhost:3001
           pr-url: http://localhost:3002
           flow: examples/test-page/flow.ts

@@ -57,6 +57,7 @@ const timingResult = z.object({
   shift: z.number(),
   interval,
   delta: z.number(),
+  deltaFrom: optional(z.literal('calibration')),
   verdict: z.enum(['regression', 'warning', 'improvement', 'pass', 'inconclusive']),
   pWorse: z.number(),
   pBetter: z.number(),

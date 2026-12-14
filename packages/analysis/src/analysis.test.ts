@@ -133,6 +133,45 @@ describe('analyzeComparison', () => {
     const { results } = analyzeComparison(simulate(), { seed: 't', floors: { LCP: 50 } });
     expect(timing(results, 'LCP').delta).toBeCloseTo(Math.log(1.5), 10);
   });
+
+  it("takes Δ's noise term from the repo's calibration (G6) when it names the flow", () => {
+    // sd(dᵢ) 0.2 over 20 pairs: 2.9 × 0.2 / √20 ≈ 0.13, above LCP's 5% floor.
+    const { results } = analyzeComparison(simulate(), {
+      seed: 't',
+      noise: { home: { LCP: 0.2 } },
+    });
+    const lcp = timing(results, 'LCP');
+    expect(lcp.delta).toBeCloseTo((2.9 * 0.2) / Math.sqrt(20), 10);
+    expect(lcp.deltaFrom).toBe('calibration');
+    // Metrics the block leaves out keep this run's own noise term.
+    expect(timing(results, 'FCP').deltaFrom).toBeUndefined();
+  });
+
+  it('keeps the floor when the calibrated noise term is below it', () => {
+    const { results } = analyzeComparison(simulate(), {
+      seed: 't',
+      noise: { home: { LCP: 0.001 } },
+    });
+    expect(timing(results, 'LCP').delta).toBeCloseTo(Math.log(1.05), 10);
+    expect(timing(results, 'LCP').deltaFrom).toBe('calibration');
+  });
+
+  it('ignores calibration for other flows', () => {
+    const { results } = analyzeComparison(simulate(), {
+      seed: 't',
+      noise: { checkout: { LCP: 0.2 } },
+    });
+    expect(timing(results, 'LCP').deltaFrom).toBeUndefined();
+  });
+
+  it('can turn a regression the run alone would call into a pass when calibration says the app is noisier', () => {
+    const slower = simulate({ prLcp: 440 });
+    expect(timing(analyzeComparison(slower, { seed: 't' }).results, 'LCP').verdict).toBe(
+      'regression',
+    );
+    const calibrated = analyzeComparison(slower, { seed: 't', noise: { home: { LCP: 0.5 } } });
+    expect(timing(calibrated.results, 'LCP').verdict).not.toBe('regression');
+  });
 });
 
 /** What the runner reports about the simulated flow, "home". */

@@ -123,6 +123,8 @@ export interface TimingResult {
   readonly interval: Interval;
   /** Δ on the difference scale: "smallest change this run could catch". */
   readonly delta: number;
+  /** Set when Δ's noise term came from the repo's calibration (pairrun.yml `noise`), not this run. */
+  readonly deltaFrom?: 'calibration';
   readonly verdict: Verdict;
   readonly pWorse: number;
   readonly pBetter: number;
@@ -231,6 +233,12 @@ export interface AnalyzeComparisonOptions {
   readonly seed: string;
   /** Floors per metric, overriding the defaults. */
   readonly floors?: Partial<Record<TimingMetricName, number>>;
+  /**
+   * The repo's calibration (G6, E3): flow → metric → sd of the paired
+   * differences dᵢ, on the difference scale (log for times). Where one is given,
+   * Δ's noise term uses it (sd / √pairs) instead of this run's own spread.
+   */
+  readonly noise?: Readonly<Record<string, Partial<Record<TimingMetricName, number>>>>;
   /** What happened to each flow (spec B), from the runner. Flows not listed count as measured. */
   readonly flows?: readonly FlowOutcome[];
   /** Pairs to leave out: the CPU speed check before them was off (C13). */
@@ -385,7 +393,16 @@ export function analyzeComparison(
       const analysis = analyzePairs(base, pr, { scale: spec.scale, seed });
       const floorValue = options.floors?.[spec.name] ?? spec.floor;
       const floor = spec.scale === 'log' ? percentToLogShift(floorValue) : floorValue;
-      const { delta } = threshold({ floor, runStandardError: analysis.standardError });
+      const calibratedSd = Object.hasOwn(options.noise ?? {}, flow)
+        ? options.noise?.[flow]?.[spec.name]
+        : undefined;
+      const { delta, noiseSource } = threshold({
+        floor,
+        runStandardError: analysis.standardError,
+        ...(calibratedSd === undefined
+          ? {}
+          : { calibratedStandardError: calibratedSd / Math.sqrt(usable.length) }),
+      });
       const id = `${flow}\u0000${spec.name}`;
       pending.push({
         input: {
@@ -410,6 +427,7 @@ export function analyzeComparison(
           shift: analysis.shift,
           interval: analysis.interval,
           delta,
+          ...(noiseSource === 'calibration' ? { deltaFrom: 'calibration' as const } : {}),
         },
       });
     }

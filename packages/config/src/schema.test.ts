@@ -16,8 +16,9 @@ const ROOT = join(import.meta.dirname, '../../..');
 interface SchemaNode {
   readonly properties?: Record<string, SchemaNode>;
   readonly items?: { readonly anyOf: readonly SchemaNode[] };
+  readonly additionalProperties?: SchemaNode | boolean;
 }
-type Section = 'app' | 'flows' | 'auth' | 'network' | 'thresholds' | 'run' | 'artifacts';
+type Section = 'app' | 'flows' | 'auth' | 'network' | 'thresholds' | 'noise' | 'run' | 'artifacts';
 const schema = JSON.parse(readFileSync(join(ROOT, 'schema/pairrun.schema.json'), 'utf8')) as {
   readonly properties: Record<Section, SchemaNode>;
 };
@@ -53,6 +54,10 @@ describe('pairrun.schema.json', () => {
     expect(keys(p.auth)).toEqual(CONFIG_KEYS.auth.toSorted());
     expect(keys(p.network)).toEqual(CONFIG_KEYS.network.toSorted());
     expect(keys(p.thresholds)).toEqual(CONFIG_KEYS.thresholds.toSorted());
+    const flowNoise = p.noise.additionalProperties;
+    expect(
+      Object.keys(typeof flowNoise === 'object' ? (flowNoise.properties ?? {}) : {}).toSorted(),
+    ).toEqual(CONFIG_KEYS.noise.toSorted());
     expect(keys(p.run)).toEqual(CONFIG_KEYS.run.toSorted());
     expect(keys(p.artifacts)).toEqual(CONFIG_KEYS.artifacts.toSorted());
   });

@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { parseCalibrateArgs, readInput, resultFiles } from './calibrate-command.js';
-import { ConfigError } from './compare-command.js';
+import { parseConfig } from '@pairrun/config';
+
+import { ConfigError, noiseFrom } from './compare-command.js';
 import { main } from './main.js';
 
 let dir: string;
@@ -128,6 +130,37 @@ describe('pairrun calibrate-report', () => {
     expect(code).toBe(0);
     expect(err.join('')).toContain('1 comparisons, 1 skipped');
     expect(out.join('')).toContain('## GitHub, 4 CPUs · plain commands · pause=off');
+  });
+
+  it('ends with a noise block that pairrun.yml reads back, never smaller than measured', async () => {
+    for (let i = 0; i < 6; i++) save(`m/${String(i)}/result.json`, result());
+    const out: string[] = [];
+    await main(['calibrate-report', dir, '--no-verdicts'], {
+      stdout: (t) => out.push(t),
+      stderr: () => undefined,
+    });
+    const text = out.join('');
+    expect(text).toContain('## For pairrun.yml');
+    const block = /```yaml\n([\s\S]*?)```/.exec(text)?.[1] ?? '';
+    expect(block).toContain('# Only 6 comparisons: 20 give a steadier calibration.');
+    const config = parseConfig(
+      ['version: 1', 'app:', '  start: npm start', 'flows: [perf/home.spec.ts]', block].join('\n'),
+    );
+    const lcp = noiseFrom(config.noise)?.['home']?.LCP ?? 0;
+    const json: string[] = [];
+    await main(['calibrate-report', dir, '--no-verdicts', '--json'], {
+      stdout: (t) => json.push(t),
+      stderr: () => undefined,
+    });
+    const measured = (
+      JSON.parse(json.join('')) as {
+        calibration: { flows: { metrics: { metric: string; sdDiff: number }[] }[] };
+      }
+    ).calibration.flows[0]?.metrics.find((m) => m.metric === 'LCP')?.sdDiff;
+    expect(measured).toBeGreaterThan(0);
+    expect(lcp).toBeGreaterThanOrEqual(measured ?? Infinity);
+    expect(lcp).toBeLessThan((measured ?? 0) * 1.1);
+    expect(config.noise['home']?.cls).toBe(0);
   });
 
   it('is a config error (exit 4) when nothing can be read', async () => {

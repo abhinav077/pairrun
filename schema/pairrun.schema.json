@@ -197,6 +197,28 @@
         }
       }
     },
+    "noise": {
+      "description": "The repo's calibration, as `pairrun calibrate-report` prints it: per flow, how much each metric's paired difference spreads in A/A runs. With it, the smallest change a run reports comes from this instead of the run's own pairs.",
+      "type": "object",
+      "additionalProperties": {
+        "description": "A flow's name, then its metrics.",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "lcp": { "$ref": "#/definitions/percentSpread" },
+          "fcp": { "$ref": "#/definitions/percentSpread" },
+          "ttfb": { "$ref": "#/definitions/percentSpread" },
+          "main_thread_cpu": { "$ref": "#/definitions/percentSpread" },
+          "server_cpu": { "$ref": "#/definitions/percentSpread" },
+          "cls": {
+            "description": "An absolute spread of the layout shift score, like 0.004.",
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        }
+      }
+    },
     "run": {
       "type": "object",
       "additionalProperties": false,
@@ -250,6 +272,13 @@
     "appPath": {
       "type": "string",
       "pattern": "^/(?!/)"
+    },
+    "percentSpread": {
+      "description": "A percentage, like \"6.1%\" (or the number 6.1).",
+      "anyOf": [
+        { "type": "number", "exclusiveMinimum": 0, "maximum": 100 },
+        { "type": "string", "pattern": "^\\d+(\\.\\d+)?%$" }
+      ]
     },
     "percentFloor": {
       "type": "object",

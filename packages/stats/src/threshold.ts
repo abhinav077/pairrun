@@ -41,17 +41,16 @@ export function threshold(input: ThresholdInput): Threshold {
 }
 
 /**
- * What Δ would be after `laterPairs` pairs, if the spread stays the same.
- * A run-based noise term shrinks with √n; a calibrated one and the floor don't.
+ * What Δ would be after `laterPairs` pairs, if the spread stays the same (spec E7c).
+ * The noise term is a standard error, sd / √pairs, whether the sd comes from this run or from
+ * the repo's calibration (the analysis divides a calibrated sd by √pairs too), so it shrinks
+ * with √n; the floor doesn't. max(floor, Δ·√(n/m)) equals max(floor, noise·√(n/m)) for m ≥ n.
  */
 export function projectThreshold(
-  current: Threshold,
+  current: Pick<Threshold, 'delta' | 'floor'>,
   currentPairs: number,
   laterPairs: number,
 ): number {
-  const noiseTerm =
-    current.noiseSource === 'run'
-      ? current.noiseTerm * Math.sqrt(currentPairs / laterPairs)
-      : current.noiseTerm;
-  return Math.max(current.floor, noiseTerm);
+  const shrink = Math.sqrt(currentPairs / Math.max(currentPairs, laterPairs));
+  return Math.max(current.floor, current.delta * shrink);
 }

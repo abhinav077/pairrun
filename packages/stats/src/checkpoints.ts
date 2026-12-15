@@ -31,7 +31,8 @@ export interface BlockingMetricState {
   readonly verdict: Verdict;
   readonly shift: number;
   readonly interval: Interval;
-  readonly threshold: Threshold;
+  /** Δ and its floor, on the difference scale. */
+  readonly threshold: Pick<Threshold, 'delta' | 'floor'>;
 }
 
 export type StopDecision =

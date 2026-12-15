@@ -36,11 +36,15 @@ describe('threshold Δ (E3)', () => {
     expect(t.delta).toBeCloseTo(0.029);
   });
 
-  it('projects a run-based noise term down with more pairs, but not a calibrated one', () => {
+  it('projects the noise term down with more pairs, calibrated or not, but never the floor', () => {
     const run = threshold({ floor: 0, runStandardError: 0.02 });
     expect(projectThreshold(run, 20, 80)).toBeCloseTo(0.029);
+    // A calibrated standard error is sd / √pairs too, so it shrinks the same way (E7c).
     const calibrated = threshold({ floor: 0, runStandardError: 0, calibratedStandardError: 0.02 });
-    expect(projectThreshold(calibrated, 20, 80)).toBeCloseTo(0.058);
+    expect(projectThreshold(calibrated, 20, 80)).toBeCloseTo(0.029);
+    const floored = threshold({ floor: 0.05, runStandardError: 0.01 });
+    expect(projectThreshold(floored, 20, 80)).toBe(0.05);
+    expect(projectThreshold(floored, 20, 10)).toBe(0.05);
   });
 });
 

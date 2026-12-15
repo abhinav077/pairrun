@@ -86,3 +86,4 @@ export {
 } from './postgres-log.js';
 export { pageScript, REPORT_BINDING, type PageMetricReport } from './page-script.js';
 export { BYTES_PER_MB, measureHeap, type HeapSession } from './memory.js';
+export { isLockfile, LOCKFILES } from './lockfiles.js';

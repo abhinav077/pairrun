@@ -780,6 +780,30 @@ describe('causes and diagnostics (M9)', () => {
     ]);
   });
 
+  it('names the package bump a cause stands for (F10)', () => {
+    const analysis = analysisWith({
+      outcome: 'regression',
+      results: [
+        lcp({
+          flow: 'browse',
+          cause: {
+            file: 'package.json',
+            line: 14,
+            label: 'likely',
+            how: 'package',
+            package: { name: 'chart.js', from: ['4.4.1'], to: ['4.5.0'], others: 2 },
+          },
+        }),
+      ],
+    });
+    const lines = formatComment(analysis, commits)
+      .split('\n')
+      .filter((line) => line.startsWith('📍'));
+    expect(lines).toEqual([
+      '📍 **browse** · LCP +1,000% (+300 ms) (+900% … +1,100%) → `package.json:14` *(likely)*: **chart.js 4.4.1 → 4.5.0 and 2 other packages**',
+    ]);
+  });
+
   it("shows the slower flow's LCP element, its screenshots and the files no flow loaded", () => {
     const analysis = analysisWith({
       outcome: 'regression',

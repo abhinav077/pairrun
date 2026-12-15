@@ -22,6 +22,7 @@ import {
   checkpointDecision,
   CHECKPOINTS,
   DEFAULT_PAIRS,
+  dependencyBumps,
   noiseTooHighNote,
   median,
   notRunAnalysis,
@@ -50,6 +51,8 @@ import {
   compareRefs,
   compareUrls,
   flagOffSpeed,
+  ignorePatterns,
+  matchesAny,
   MEMORY_LOOPS,
   MEMORY_RUNS,
   parseStudy,
@@ -572,8 +575,19 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     withProbeNote(analyzed.analysis, result.databaseProbe),
     comparison,
   );
+  // F10: the packages the PR bumped, from the lockfiles it changed.
+  const bumps =
+    diff === undefined || result.lockfiles === undefined
+      ? undefined
+      : dependencyBumps(result.lockfiles, diff);
+  for (const path of bumps?.unread ?? []) {
+    io.stderr(`pairrun: note: couldn't read ${path}, so its package bumps aren't known\n`);
+  }
+  const ignore = ignorePatterns(result.config, result.appDir);
   const analysis = attachCauses(withNotes, {
     ...(diff === undefined ? {} : { diff }),
+    ...(bumps === undefined || bumps.bumps.length === 0 ? {} : { bumps: bumps.bumps }),
+    ignored: (path) => matchesAny(path, ignore),
     appDir: result.appDir,
     evidence: evidenceByFlow(comparison.runs),
     ...(result.frontEndFiles === undefined ? {} : { frontEndFiles: result.frontEndFiles }),

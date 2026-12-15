@@ -5,6 +5,7 @@
 
 import {
   CAUSE_LABELS,
+  causePackageText,
   QUERY_COUNT_MIN,
   QUERY_COUNT_SHARE,
   type AppFailure,
@@ -288,7 +289,9 @@ function causeLines(analysis: ComparisonAnalysis): string[] {
       cause.seen === undefined
         ? ''
         : `, ${cause.how === 'stack' ? 'seen at' : 'near'} line ${String(cause.seen.line)}`;
-    return `📍 **${escape(where)}** · ${what} → \`${escapeCode(cause.file)}:${String(cause.line)}\` *(${CAUSE_LABELS[cause.label]})*${seen}`;
+    const bump =
+      cause.package === undefined ? '' : `: **${escape(causePackageText(cause.package))}**`;
+    return `📍 **${escape(where)}** · ${what} → \`${escapeCode(cause.file)}:${String(cause.line)}\` *(${CAUSE_LABELS[cause.label]})*${bump}${seen}`;
   });
   if (entries.length > MAX_CAUSES) {
     lines.push(`…and ${String(entries.length - MAX_CAUSES)} more causes in the raw results.`);

@@ -40,8 +40,16 @@ const cause = z.object({
   file: text(),
   line: z.number().int().positive(),
   label: z.enum(['in-diff', 'called-from-diff', 'likely']),
-  how: z.enum(['stack', 'url', 'ran', 'words']),
+  how: z.enum(['stack', 'url', 'ran', 'words', 'package']),
   seen: optional(z.object({ file: text(), line: z.number().int().positive() })),
+  package: optional(
+    z.object({
+      name: text(300),
+      from: list(text(200), 50),
+      to: list(text(200), 50),
+      others: optional(count()),
+    }),
+  ),
 });
 
 const timingResult = z.object({

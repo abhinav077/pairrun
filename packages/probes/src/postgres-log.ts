@@ -444,7 +444,7 @@ function stepQueries(step: string, queries: readonly Query[]): StepQueries {
         list.flatMap((query) => (query.route === undefined ? [] : [query.route])),
       );
       const [route] = routes;
-      const { stack, packages } = sourceOf(list);
+      const { stack, otherStacks, packages } = sourceOf(list);
       return {
         sql,
         // A further batch of rows is time for a query already counted, not one more query.
@@ -453,18 +453,24 @@ function stepQueries(step: string, queries: readonly Query[]): StepQueries {
         // Only when every query that names a route names the same one.
         ...(route === undefined || routes.size > 1 ? {} : { route }),
         ...(stack.length === 0 ? {} : { stack }),
+        ...(otherStacks.length === 0 ? {} : { otherStacks }),
         ...(packages.length === 0 ? {} : { packages }),
       };
     });
   return { step, queries: counts, ms: took(queries) };
 }
 
+/** How many stacks besides the most common one a query shape keeps. */
+const MAX_OTHER_STACKS = 3;
+
 /**
  * Where one shape's queries came from (F1c): the stack seen most often among them (a tie
- * goes to the one seen first), and every package on any of them, at most 8.
+ * goes to the one seen first), up to MAX_OTHER_STACKS others, most often first, and every
+ * package on any of them, at most 8.
  */
 function sourceOf(queries: readonly Query[]): {
   stack: readonly QueryFrame[];
+  otherStacks: readonly (readonly QueryFrame[])[];
   packages: readonly string[];
 } {
   const stacks = new Map<string, { frames: readonly QueryFrame[]; seen: number }>();
@@ -482,11 +488,13 @@ function sourceOf(queries: readonly Query[]): {
       if (packages.length < 8 && !packages.includes(name)) packages.push(name);
     }
   }
-  let best: { frames: readonly QueryFrame[]; seen: number } | undefined;
-  for (const candidate of stacks.values()) {
-    if (best === undefined || candidate.seen > best.seen) best = candidate;
-  }
-  return { stack: best?.frames ?? [], packages };
+  // Most often first; a tie keeps the order first seen (sort is stable).
+  const ranked = [...stacks.values()].sort((a, b) => b.seen - a.seen);
+  return {
+    stack: ranked[0]?.frames ?? [],
+    otherStacks: ranked.slice(1, 1 + MAX_OTHER_STACKS).map((s) => s.frames),
+    packages,
+  };
 }
 
 /**

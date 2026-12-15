@@ -48,9 +48,22 @@ export {
   type Cause,
   type CauseInput,
   type CauseLabel,
+  type CausePackage,
   type FlowDiagnostics,
   type FlowEvidence,
 } from './causes.js';
+export {
+  bumpText,
+  causePackageText,
+  compareVersions,
+  dependencyBumps,
+  isLockfile,
+  isManifest,
+  readLockfile,
+  type Bump,
+  type Installed,
+  type LockfileChange,
+} from './bumps.js';
 export { parseDiff, type ChangedFile, type ChangedLine, type Hunk, type PrDiff } from './diff.js';
 export { describeDrift, findDrift, type Drift } from './drift.js';
 export {

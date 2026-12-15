@@ -15,24 +15,29 @@ import type { LineRanges, SourceFrame } from './evidence.js';
 /** Fetches a text file; undefined when it can't. */
 export type FetchText = (url: string) => Promise<string | undefined>;
 
-/** One mapped position of the app's own code in a script. */
+/** One mapped position in a script: the app's own code, or a dependency's. */
 interface AppSegment {
   /** Character offset in the script. */
   readonly offset: number;
+  /** The app's own file; `''` for a dependency's code or the bundler's. */
   readonly source: string;
   /** 1-based. */
   readonly line: number;
   readonly column: number;
+  /** For a dependency's code: its npm package (F10), when its path names one. */
+  readonly pkg?: string;
 }
 
 export interface LoadedScript {
   readonly url: string;
   /** Character offset of each line's start. */
   readonly lineStarts: readonly number[];
-  /** The app's own mapped positions, in offset order. Empty without a map. */
+  /** The mapped positions, in offset order: the app's own and its dependencies'. Empty without a map. */
   readonly segments: readonly AppSegment[];
   /** The app's own source files in the map. */
   readonly sources: readonly string[];
+  /** The npm packages whose code is in the map (F10). */
+  readonly packages?: readonly string[];
 }
 
 /** A V8 coverage range: character offsets and how often that code ran. */
@@ -73,13 +78,22 @@ export class SourceMaps {
     if (script === undefined) return undefined;
     const offset = (script.lineStarts[line0] ?? Infinity) + column0;
     const segment = segmentAt(script.segments, offset, script.lineStarts[line0] ?? 0);
-    if (segment === undefined) return undefined;
+    // A dependency's code is no frame of the app's own.
+    if (segment === undefined || segment.source === '') return undefined;
     return {
       file: segment.source,
       line: segment.line,
       column: segment.column + 1,
       ...(fn === undefined || fn === '' ? {} : { fn }),
     };
+  }
+
+  /** The npm package whose code is at a 0-based line and column (F10), if the map says. */
+  async packageAt(url: string, line0: number, column0: number): Promise<string | undefined> {
+    const script = await this.load(url);
+    if (script === undefined) return undefined;
+    const offset = (script.lineStarts[line0] ?? Infinity) + column0;
+    return segmentAt(script.segments, offset, script.lineStarts[line0] ?? 0)?.pkg;
   }
 
   async #loadScript(url: string): Promise<LoadedScript | undefined> {
@@ -122,12 +136,14 @@ function segmentAt(
 function appSegments(
   map: TraceMap,
   lineStarts: readonly number[],
-): Pick<LoadedScript, 'segments' | 'sources'> {
+): Pick<LoadedScript, 'segments' | 'sources' | 'packages'> {
   const resolved = map.resolvedSources;
-  const own = resolved.map((source, index) => {
+  const kinds = resolved.map((source, index) => {
     const path = sourcePath(source);
     const dependency = isIgnored(map, map.sources[index] ?? '') || isDependency(path);
-    return dependency || path === '' ? undefined : path;
+    if (!dependency && path !== '') return { own: path };
+    const pkg = packageOf(path);
+    return pkg === undefined ? {} : { pkg };
   });
   const segments: AppSegment[] = [];
   for (const [line, lineSegments] of decodedMappings(map).entries()) {
@@ -135,17 +151,48 @@ function appSegments(
     if (start === undefined) break;
     for (const segment of lineSegments) {
       if (segment.length < 4) continue;
-      const source = own[segment[1] ?? -1];
-      if (source === undefined) continue;
+      const kind = kinds[segment[1] ?? -1];
+      if (kind === undefined) continue;
       segments.push({
         offset: start + segment[0],
-        source,
+        source: kind.own ?? '',
         line: (segment[2] ?? 0) + 1,
         column: segment[3] ?? 0,
+        ...(kind.pkg === undefined ? {} : { pkg: kind.pkg }),
       });
     }
   }
-  return { segments, sources: [...new Set(own.filter((s): s is string => s !== undefined))] };
+  const own = kinds.flatMap((kind) => (kind.own === undefined ? [] : [kind.own]));
+  const packages = kinds.flatMap((kind) => (kind.pkg === undefined ? [] : [kind.pkg]));
+  return { segments, sources: [...new Set(own)], packages: [...new Set(packages)].sort() };
+}
+
+/**
+ * The npm package a dependency's path belongs to: what follows its last `node_modules/`
+ * (`node_modules/.pnpm/chart.js@4.4.1/node_modules/chart.js/dist/x.js` → `chart.js`).
+ */
+/** Folder names a package's own nested source maps leave behind (node_modules/src/…), not packages. */
+const NOT_PACKAGES = new Set([
+  'src',
+  'lib',
+  'dist',
+  'build',
+  'esm',
+  'cjs',
+  'es',
+  'source',
+  'sources',
+]);
+
+export function packageOf(path: string): string | undefined {
+  const at = path.lastIndexOf('node_modules/');
+  if (at === -1) return undefined;
+  const parts = path.slice(at + 'node_modules/'.length).split('/');
+  const first = parts[0] ?? '';
+  const name = first.startsWith('@') ? `${first}/${parts[1] ?? ''}` : first;
+  return name === '' || name.startsWith('.') || name.endsWith('/') || NOT_PACKAGES.has(name)
+    ? undefined
+    : name;
 }
 
 /**
@@ -156,6 +203,8 @@ function appSegments(
 export function ranLines(
   script: LoadedScript,
   ranges: readonly CoverageRange[],
+  /** Filled with the npm packages whose code ran (F10), when given. */
+  packages?: Set<string>,
 ): Map<string, Set<number>> {
   const result = new Map<string, Set<number>>();
   const sorted = [...ranges].sort(
@@ -174,6 +223,10 @@ export function ranLines(
     }
     const innermost = open.at(-1);
     if (innermost === undefined || innermost.count === 0) continue;
+    if (segment.source === '') {
+      if (segment.pkg !== undefined) packages?.add(segment.pkg);
+      continue;
+    }
     let lines = result.get(segment.source);
     if (lines === undefined) result.set(segment.source, (lines = new Set()));
     lines.add(segment.line);

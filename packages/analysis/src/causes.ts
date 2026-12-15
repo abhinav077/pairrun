@@ -14,6 +14,12 @@
  * "In a changed hunk" means within HUNK_LINES of a line the PR added or changed,
  * git's own context: the line that throws is often just after the one edited.
  * One cause per finding, the most certain one.
+ *
+ * Dependency bumps (F10) come in between: a bumped package on the finding's stack comes
+ * after the own-code causes in or called from the diff and before the "likely" ones; a
+ * bumped package whose code loaded in the step comes after those; and in a PR that changes
+ * nothing but package.json and lockfiles (Dependabot, Renovate), anything still without a
+ * cause gets the bump list.
  */
 
 import type {
@@ -27,6 +33,7 @@ import type {
 } from '@pairrun/probes';
 
 import type { ComparisonAnalysis, TimingResult } from './analyze-comparison.js';
+import { isManifest, type Bump } from './bumps.js';
 import type { ChangedFile, PrDiff } from './diff.js';
 import type { MemoryResult } from './memory.js';
 import type { Finding } from './network-findings.js';
@@ -51,9 +58,21 @@ export interface Cause {
   readonly line: number;
   readonly label: CauseLabel;
   /** How it was found. */
-  readonly how: 'stack' | 'url' | 'ran' | 'words';
+  readonly how: 'stack' | 'url' | 'ran' | 'words' | 'package';
+  /** The dependency bump it is (F10): the line is the one the bump is tied to. */
+  readonly package?: CausePackage;
   /** Where the browser saw it, when that's another line: the frame that sent or threw. */
   readonly seen?: { readonly file: string; readonly line: number };
+}
+
+/** A bumped package named as a cause (F10). */
+export interface CausePackage {
+  readonly name: string;
+  /** Base's versions; empty for a package the PR added. */
+  readonly from: readonly string[];
+  readonly to: readonly string[];
+  /** How many other packages the PR bumped, when the cause stands for the whole list. */
+  readonly others?: number;
 }
 
 /** The PR's and base's diagnostic runs of one flow. */
@@ -91,6 +110,10 @@ export interface CauseInput {
    * in the evidence). Changed ones that no flow loaded make the "not covered" note.
    */
   readonly frontEndFiles?: readonly string[];
+  /** The packages the PR bumped (F10, from its lockfiles), each tied to a changed line. */
+  readonly bumps?: readonly Bump[];
+  /** True for a path `ignore:` leaves out; such files don't stop a PR being "only bumps". */
+  readonly ignored?: (path: string) => boolean;
 }
 
 /** Adds causes, F9's diagnostics and the "not covered" note to an analysis. */
@@ -99,27 +122,48 @@ export function attachCauses(analysis: ComparisonAnalysis, input: CauseInput): C
   const { diff } = input;
   if (diff === undefined) return { ...analysis, diagnostics };
   const finder = new CauseFinder(diff, input.appDir ?? '');
+  const bumps = new BumpCauses(input.bumps ?? [], diff, input.ignored);
   const byFlow = new Map(input.evidence.map((e) => [e.flow, e]));
   const evidenceOf = (flow: string): readonly RunEvidence[] => byFlow.get(flow)?.pr ?? [];
+  // Own code in or called from the diff, then a bump on the stack, then own code "likely",
+  // then a bump that loaded, then (only bumps changed) the bump list.
+  const decide = (
+    own: Cause | undefined,
+    stacks: readonly PackageStack[],
+    runs: readonly RunEvidence[],
+    step: string | undefined,
+  ): Cause | undefined => {
+    if (own !== undefined && own.label !== 'likely') return own;
+    return bumps.onStack(stacks) ?? own ?? bumps.loaded(runs, step) ?? bumps.fallback();
+  };
 
   const findings = analysis.findings.map((finding) => {
     if (finding.verdict === 'info') return finding;
-    const cause = finder.forFinding(
-      finding,
-      evidenceOf(finding.flow),
-      byFlow.get(finding.flow)?.queries,
+    const runs = evidenceOf(finding.flow);
+    const queries = byFlow.get(finding.flow)?.queries;
+    const cause = decide(
+      finder.forFinding(finding, runs, queries),
+      packageStacks(finding, runs, queries),
+      runs,
+      finding.step,
     );
     return cause === undefined ? finding : { ...finding, cause };
   });
   const results = analysis.results.map((result) => {
     if (result.kind !== 'timing') return result;
     if (result.verdict !== 'regression' && result.verdict !== 'warning') return result;
-    const cause = finder.forTiming(result, byFlow.get(result.flow));
+    const cause = decide(
+      finder.forTiming(result, byFlow.get(result.flow)),
+      [],
+      evidenceOf(result.flow),
+      undefined,
+    );
     return cause === undefined ? result : { ...result, cause };
   });
   let memory: MemoryResult | undefined = analysis.memory;
   if (memory?.verdict === 'warning') {
-    const cause = finder.fromRan(evidenceOf(memory.flow), undefined);
+    const runs = evidenceOf(memory.flow);
+    const cause = decide(finder.fromRan(runs, undefined), [], runs, undefined);
     if (cause !== undefined) memory = { ...memory, cause };
   }
   const notCovered = notCoveredFiles(diff, input.appDir ?? '', input.evidence, input.frontEndFiles);
@@ -193,7 +237,7 @@ function queryStacks(
   return (queries?.pr ?? []).flatMap((run) =>
     stepOfQueries(run, step).flatMap((query) =>
       wanted(query.sql) && query.stack !== undefined && query.stack.length > 0
-        ? [[...query.stack]]
+        ? [query.stack, ...(query.otherStacks ?? [])].map((frames) => [...frames])
         : [],
     ),
   );
@@ -222,6 +266,136 @@ function grownShapes(queries: FlowEvidence['queries'], step: string): string[] {
 function stepOfQueries(run: RunQueries, step: string): RunQueries['steps'][number]['queries'] {
   if (run.perFlow === true) return run.steps.flatMap((s) => s.queries);
   return run.steps.find((s) => s.step === step)?.queries ?? [];
+}
+
+/** The npm packages on one stack, innermost first; `first` when the innermost frame is theirs. */
+interface PackageStack {
+  readonly packages: readonly string[];
+  readonly first: boolean;
+}
+
+/**
+ * The stacks of what a finding is about, as packages (F10): the requests' initiators, the
+ * errors' stacks, the queries' `pairrun_packages`. A query's first package is the code that
+ * called the database driver, so it counts as the innermost frame.
+ */
+function packageStacks(
+  finding: Finding,
+  runs: readonly RunEvidence[],
+  queries: FlowEvidence['queries'],
+): PackageStack[] {
+  const steps = stepsOf(runs, finding.step);
+  const ofRequests = (match: (r: StepEvidence['requests'][number]) => boolean): PackageStack[] =>
+    steps.flatMap((s) =>
+      s.requests.flatMap((r) =>
+        match(r) && r.packages !== undefined
+          ? [{ packages: r.packages, first: r.packageFirst === true }]
+          : [],
+      ),
+    );
+  const ofQueries = (wanted: (sql: string) => boolean): PackageStack[] =>
+    (queries?.pr ?? []).flatMap((run) =>
+      stepOfQueries(run, finding.step).flatMap((query) =>
+        wanted(query.sql) && query.packages !== undefined && query.packages.length > 0
+          ? [{ packages: query.packages, first: true }]
+          : [],
+      ),
+    );
+  switch (finding.type) {
+    case 'query-n-plus-one':
+      return ofQueries((sql) => sql === finding.subject);
+    case 'more-queries': {
+      const grown = grownShapes(queries, finding.step);
+      return ofQueries((sql) => grown.includes(sql));
+    }
+    case 'new-error': {
+      const kind = finding.errorKind ?? 'console';
+      if (kind === 'http' || kind === 'failed-request') {
+        const key = requestKeyIn(finding.subject);
+        return key === undefined ? [] : ofRequests((r) => r.key === key);
+      }
+      return matchingErrors(steps, kind, finding.subject).flatMap((e) =>
+        e.packages === undefined ? [] : [{ packages: e.packages, first: e.packageFirst === true }],
+      );
+    }
+    case 'new-domain':
+      return ofRequests((r) => r.host === finding.subject);
+    case 'transfer-size':
+      return [];
+    default:
+      return ofRequests((r) => r.key === finding.subject);
+  }
+}
+
+/** Causes from the PR's dependency bumps (F10). */
+class BumpCauses {
+  readonly #byName: ReadonlyMap<string, Bump>;
+  /** Direct dependencies first, then by name: the order a choice between bumps follows. */
+  readonly #ordered: readonly Bump[];
+  readonly #onlyBumps: boolean;
+
+  constructor(bumps: readonly Bump[], diff: PrDiff, ignored?: (path: string) => boolean) {
+    this.#byName = new Map(bumps.map((bump) => [bump.name, bump]));
+    this.#ordered = [...bumps].sort(
+      (a, b) => Number(b.direct) - Number(a.direct) || (a.name < b.name ? -1 : 1),
+    );
+    const counted = diff.files.filter((file) => ignored?.(file.path) !== true);
+    this.#onlyBumps =
+      bumps.length > 0 && counted.length > 0 && counted.every((file) => isManifest(file.path));
+  }
+
+  /**
+   * A bumped package on a stack: in your diff when the innermost frame is its code, called
+   * from your diff when it's further down. The first stack with one in the innermost place
+   * wins; else the first stack with one at all.
+   */
+  onStack(stacks: readonly PackageStack[]): Cause | undefined {
+    let further: Cause | undefined;
+    for (const stack of stacks) {
+      for (const [index, name] of stack.packages.entries()) {
+        const bump = this.#byName.get(name);
+        if (bump === undefined) continue;
+        if (index === 0 && stack.first) return causeOf(bump, 'in-diff');
+        further ??= causeOf(bump, 'called-from-diff');
+        break;
+      }
+    }
+    return further;
+  }
+
+  /** Likely: a bumped package whose code loaded in the step (every step when undefined). */
+  loaded(runs: readonly RunEvidence[], step: string | undefined): Cause | undefined {
+    if (this.#ordered.length === 0) return undefined;
+    const names = new Set(stepsOf(runs, step).flatMap((s) => s.packages ?? []));
+    const bump = this.#ordered.find((b) => names.has(b.name));
+    return bump === undefined ? undefined : causeOf(bump, 'likely');
+  }
+
+  /**
+   * Likely, in a PR that changes only package.json files and lockfiles: the one bump, or
+   * the first direct one with how many others there are.
+   */
+  fallback(): Cause | undefined {
+    if (!this.#onlyBumps) return undefined;
+    const bump = this.#ordered[0];
+    if (bump === undefined) return undefined;
+    return causeOf(bump, 'likely', this.#ordered.length - 1);
+  }
+}
+
+function causeOf(bump: Bump, label: CauseLabel, others = 0): Cause {
+  return {
+    file: bump.file,
+    line: bump.line,
+    label,
+    how: 'package',
+    package: {
+      name: bump.name,
+      from: bump.from,
+      to: bump.to,
+      ...(others > 0 ? { others } : {}),
+    },
+  };
 }
 
 /** Merges the runs' evidence of one step (every step when `step` is undefined). */

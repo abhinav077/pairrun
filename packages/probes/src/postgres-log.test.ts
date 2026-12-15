@@ -248,7 +248,7 @@ function marksFor(...steps: string[]): QueryMark[] {
 }
 
 describe('runQueries', () => {
-  it('keeps the most common stack of a shape and every package on its stacks (F1c)', () => {
+  it('keeps the most common stack of a shape, the others, and every package on its stacks (F1c)', () => {
     const tag = (frames: string, packages: string): string =>
       `/*pairrun_source='${encodeURIComponent(frames)}',pairrun_packages='${encodeURIComponent(packages)}'*/ `;
     const loop = tag('src/lib/catalog.ts:12\nsrc/app/page.tsx:30', 'drizzle-orm,pg');
@@ -271,6 +271,7 @@ describe('runQueries', () => {
       { file: 'src/lib/catalog.ts', line: 12 },
       { file: 'src/app/page.tsx', line: 30 },
     ]);
+    expect(reviews?.otherStacks).toEqual([[{ file: 'src/lib/other.ts', line: 5 }]]);
     expect(reviews?.packages).toEqual(['drizzle-orm', 'pg', 'pg-pool']);
     const plain = queries.find((q) => q.sql === 'select ?');
     expect(plain?.stack).toBeUndefined();

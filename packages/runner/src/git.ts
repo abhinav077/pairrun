@@ -18,6 +18,8 @@ import { mkdir, rm } from 'node:fs/promises';
 import { dirname, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
+import { isLockfile } from '@pairrun/probes';
+
 const execFileAsync = promisify(execFile);
 
 /** Room for git's output: a big file read from a commit must still fit. */
@@ -110,6 +112,37 @@ export function prDiff(root: string, base: string, pr: string): Promise<string> 
       pr,
     ],
     root,
+  );
+}
+
+/** The paths `prDiff` changes, as they are in `pr` (renames at their new path). */
+export async function changedPaths(root: string, base: string, pr: string): Promise<string[]> {
+  const out = await runGit(['diff', '--name-only', '-z', '-M', base, pr], root);
+  return out.split('\0').filter((path) => path !== '');
+}
+
+/**
+ * The text of each lockfile the PR changed (spec F10), at `base` and at `pr`: a side
+ * without the file has no text.
+ */
+export async function changedLockfiles(
+  root: string,
+  base: string,
+  pr: string,
+): Promise<{ readonly path: string; readonly base?: string; readonly pr?: string }[]> {
+  const paths = (await changedPaths(root, base, pr)).filter((path) => isLockfile(path));
+  return Promise.all(
+    paths.map(async (path) => {
+      const [before, after] = await Promise.all([
+        readFileAtCommit(root, base, path),
+        readFileAtCommit(root, pr, path),
+      ]);
+      return {
+        path,
+        ...(before === undefined ? {} : { base: before }),
+        ...(after === undefined ? {} : { pr: after }),
+      };
+    }),
   );
 }
 

@@ -10,8 +10,11 @@ import { describe, expect, it } from 'vitest';
 
 import {
   analysisJson,
+  checkpointPlan,
   commentSelection,
+  decideAt,
   evidenceByFlow,
+  stoppedEarly,
   withProbeNote,
 } from './compare-command.js';
 import { ConfigError, EXIT, exitCodeFor, main, parseCompareArgs, summaryLine } from './index.js';
@@ -28,6 +31,7 @@ describe('parseCompareArgs', () => {
       allow: [],
       json: false,
       outDir: '.pairrun',
+      privateRepo: false,
       memory: true,
       github: false,
     });
@@ -76,6 +80,16 @@ describe('parseCompareArgs', () => {
     ).toThrow(/http or https/);
   });
 
+  it('reads --time-budget and --private (E7d, E7e)', () => {
+    const args = parseCompareArgs(['--base', 'main', '--time-budget', '35', '--private']);
+    expect(args).toMatchObject({ timeBudgetMinutes: 35, privateRepo: true });
+    for (const bad of ['0', '-0.5', 'soon', '2000']) {
+      expect(() => parseCompareArgs(['--base', 'main', `--time-budget=${bad}`])).toThrow(
+        /--time-budget is in minutes/,
+      );
+    }
+  });
+
   it('reads --allow, repeated, as lowercase hosts (C12)', () => {
     expect(
       parseCompareArgs([
@@ -116,6 +130,7 @@ describe('parseCompareArgs', () => {
       allFlows: false,
       json: false,
       outDir: '.pairrun',
+      privateRepo: false,
       memory: true,
       github: false,
     });
@@ -515,5 +530,95 @@ describe('evidenceByFlow', () => {
       { flow: 'a', base: [evidence('one')], pr: [evidence('two')] },
       { flow: 'b', base: [], pr: [evidence('three')] },
     ]);
+  });
+});
+
+describe('checkpoints (E7b, E8)', () => {
+  it('plans 20, 30, 40 pairs on public repos and 16, 24 on private ones, unless --pairs fixes it', () => {
+    expect(checkpointPlan({ privateRepo: false }, 0)).toEqual({ at: [20, 30, 40] });
+    expect(checkpointPlan({ privateRepo: true }, 0)).toEqual({ at: [16, 24] });
+    expect(checkpointPlan({ privateRepo: false, pairs: 25 }, 0)).toBeUndefined();
+    expect(checkpointPlan({ privateRepo: false, timeBudgetMinutes: 40 }, 1_000)).toEqual({
+      at: [20, 30, 40],
+      deadline: 1_000 + 40 * 60_000,
+    });
+  });
+
+  /** A comparison of one flow with `pairs` timing pairs, LCP `prLcp` on the PR side. */
+  const soFar = (pairs: number, prLcp: (pair: number) => number) => {
+    const runs: RunRecord[] = [];
+    for (let pair = 0; pair < pairs; pair++) {
+      const wobble = 1 + ((pair * 7) % 5) / 100;
+      for (const side of ['base', 'pr'] as const) {
+        runs.push({
+          flow: 'home',
+          side,
+          kind: 'timing',
+          pair,
+          sequence: runs.length,
+          metrics: {
+            lcp: (side === 'base' ? 400 : prLcp(pair)) * wobble,
+            cls: 0,
+            requests: 1,
+            steps: [],
+          },
+          steps: [],
+          duration: 100,
+          blockedHosts: [],
+        });
+      }
+    }
+    return {
+      flows: [
+        {
+          name: 'home',
+          status: 'measured' as const,
+          runs: { base: pairs, pr: pairs },
+          failures: { base: 0, pr: 0 },
+          firstFailure: {},
+          firstTimingFailure: {},
+        },
+      ],
+      pairs,
+      runs,
+      speedChecks: Array.from({ length: pairs }, (_, pair) => ({ flow: 'home', pair, ms: 50 })),
+      startTime: 0,
+    };
+  };
+
+  it('stops when every blocking metric is decided, and goes on while one is open', () => {
+    const how = { seed: 'a b', runMode: 'full' as const };
+    // The same LCP on both sides: a clear pass at 20.
+    expect(
+      decideAt(
+        soFar(20, () => 400),
+        [20, 30, 40],
+        how,
+      ),
+    ).toMatchObject({
+      stop: true,
+      reason: 'all-decided',
+    });
+    // About 4% slower, give or take 3%, against a 5% floor: not a pass, not a regression; with
+    // more pairs it could still pass.
+    const wavering = soFar(20, (pair) => (pair % 2 === 0 ? 404 : 428));
+    expect(decideAt(wavering, [20, 30, 40], how)).toEqual({
+      stop: false,
+      undecided: ['home · LCP'],
+    });
+  });
+
+  it('uses the normal rule at the last checkpoint, and names what is still open there', () => {
+    const how = { seed: 'a b', runMode: 'full' as const };
+    const wavering = soFar(20, (pair) => (pair % 2 === 0 ? 404 : 428));
+    expect(decideAt(wavering, [10, 20], how)).toEqual({ stop: false, undecided: ['home · LCP'] });
+  });
+
+  it('knows a run stopped early from its stop reason', () => {
+    const at = { checkedAt: [20], checkpoints: [20, 30, 40], undecided: [] };
+    expect(stoppedEarly({ stop: { reason: 'all-decided', ...at } })).toBe(true);
+    expect(stoppedEarly({ stop: { reason: 'time-cap', ...at } })).toBe(true);
+    expect(stoppedEarly({ stop: { reason: 'last-checkpoint', ...at } })).toBe(false);
+    expect(stoppedEarly({})).toBe(false);
   });
 });

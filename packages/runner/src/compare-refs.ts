@@ -74,6 +74,8 @@ import {
   runComparison,
   throwIfStopped,
   timeLimit,
+  type CheckpointChoice,
+  type CheckpointEvent,
   type ComparisonResult,
   type RunMode,
   type RunRecord,
@@ -121,7 +123,16 @@ export interface CompareRefsOptions {
    * file's first flow. Full mode only. Default true; `--no-memory` turns it off.
    */
   readonly memory?: boolean;
-  /** Called once the mode and the number of pairs are known (they can come from pairrun.yml). */
+  /**
+   * Checkpoints (spec E7b): in a full run without a fixed `pairs`, the run looks at its results
+   * after each of `at` and stops when `decide` says so. Ignored in quick mode and when `pairs`
+   * is given (E8).
+   */
+  readonly checkpoints?: RefCheckpoints;
+  /**
+   * Called once the mode and the number of pairs are known (they can come from pairrun.yml).
+   * With checkpoints, `pairs` is the first checkpoint.
+   */
   readonly onPlan?: (plan: { readonly mode: RunMode; readonly pairs: number }) => void;
   /**
    * The apps' environment. Default: pairrun's own. `PAIRRUN_DOCKER_CACHE=gha` there turns on
@@ -241,6 +252,21 @@ export type CompareRefsResult =
       readonly message: string;
     });
 
+export interface RefCheckpoints {
+  readonly at: readonly number[];
+  /**
+   * `setup` has what the final analysis uses too: the config's thresholds and calibration, and
+   * the two commits (the bootstrap's seed), so a checkpoint decides on the same verdicts.
+   */
+  readonly decide: (
+    soFar: ComparisonResult,
+    setup: { readonly config: PairrunConfig; readonly baseSha: string; readonly prSha: string },
+  ) => CheckpointChoice;
+  /** When the whole run must be over, in ms since 1970 (E7d). */
+  readonly deadline?: number;
+  readonly onCheckpoint?: (event: CheckpointEvent) => void;
+}
+
 export async function compareRefs(options: CompareRefsOptions): Promise<CompareRefsResult> {
   const { log, signal } = options;
   const env = options.env ?? process.env;
@@ -304,7 +330,14 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       );
     }
     const mode: RunMode = options.mode ?? config.run.mode;
-    const pairs = options.pairs ?? (mode === 'quick' ? QUICK_RUNS : options.defaultPairs);
+    // E8: checkpoints only in a full run whose number of pairs wasn't fixed.
+    const checkpoints =
+      mode === 'full' && options.pairs === undefined ? options.checkpoints : undefined;
+    const pairs =
+      options.pairs ??
+      (mode === 'quick'
+        ? QUICK_RUNS
+        : (checkpoints?.at[checkpoints.at.length - 1] ?? options.defaultPairs));
     if (mode === 'quick' && pairs > QUICK_RUNS) {
       throw new UsageError(
         `Quick mode does 1 to ${String(QUICK_RUNS)} runs per side, got ${String(pairs)} pairs` +
@@ -316,7 +349,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     if (mode === 'full' && pairs < 2) {
       throw new UsageError(`A full run needs at least 2 pairs, got ${String(pairs)}`);
     }
-    options.onPlan?.({ mode, pairs });
+    options.onPlan?.({ mode, pairs: checkpoints?.at[0] ?? pairs });
     // The noise study's switches. A CPU split needs at least two CPUs and Linux's CPU folder.
     const settings = options.study ?? DEFAULT_STUDY;
     const split = settings.cpuset ? cpuSplit() : undefined;
@@ -582,9 +615,10 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     // 5. The runs.
     const quick = mode === 'quick';
     // Per side: a warm-up, the pairs and, in a full run, 2 diagnostic runs.
-    const perFlow = 1 + pairs + (quick ? 0 : 2);
+    const firstPairs = checkpoints?.at[0] ?? pairs;
+    const perFlow = 1 + firstPairs + (quick ? 0 : 2);
     log(
-      `pairrun: ${String(flows.length)} flows × ${String(pairs)} ${quick ? 'quick runs per side (counts only)' : 'pairs'}, about ${String(flows.length * perFlow * 2)} runs${memoryFlow === undefined ? '' : `, then ${String(MEMORY_RUNS * 2)} memory runs of "${memoryFlow.name}"`}`,
+      `pairrun: ${String(flows.length)} flows × ${String(firstPairs)} ${quick ? 'quick runs per side (counts only)' : 'pairs'}${checkpoints === undefined || checkpoints.at.length < 2 ? '' : ` (${listOr(checkpoints.at.slice(1))} if still unclear)`}, about ${String(flows.length * perFlow * 2)} runs${memoryFlow === undefined ? '' : `, then ${String(MEMORY_RUNS * 2)} memory runs of "${memoryFlow.name}"`}`,
     );
     let comparison: ComparisonResult;
     try {
@@ -598,6 +632,18 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         block: settings.block,
         outDir: options.outDir,
         ...(options.onRun === undefined ? {} : { onRun: options.onRun }),
+        ...(checkpoints === undefined
+          ? {}
+          : {
+              checkpoints: {
+                at: checkpoints.at,
+                decide: (soFar) => checkpoints.decide(soFar, { config, baseSha, prSha }),
+                ...(checkpoints.deadline === undefined ? {} : { deadline: checkpoints.deadline }),
+                ...(checkpoints.onCheckpoint === undefined
+                  ? {}
+                  : { onCheckpoint: checkpoints.onCheckpoint }),
+              },
+            }),
         ...(memoryFlow === undefined ? {} : { memory: { flow: memoryFlow } }),
         ...(options.onMemoryRun === undefined ? {} : { onMemoryRun: options.onMemoryRun }),
         ...(signal === undefined ? {} : { signal }),
@@ -1161,4 +1207,12 @@ export function withTail(error: AppStageError, log: (line: string) => void): App
   log(`pairrun: the base app failed (${error.stage}): ${error.message}`);
   printTail(log, error.tail);
   return error;
+}
+
+/** "30 or 40". */
+function listOr(items: readonly number[]): string {
+  const words = items.map(String);
+  return words.length <= 1
+    ? words.join('')
+    : `${words.slice(0, -1).join(', ')} or ${words[words.length - 1] ?? ''}`;
 }

@@ -96,6 +96,7 @@ jobs:
           base: ${{ inputs.mode == 'aa' && github.sha || '' }}
           pr: ${{ inputs.mode == 'aa' && github.sha || '' }}
           pairs: ${{ inputs.pairs }}
+          job-timeout-minutes: ${{ inputs.timeout-minutes }}
           memory: ${{ inputs.memory }}
           all-flows: ${{ inputs.all-flows }}
           fail-on-regression: ${{ inputs.fail-on-regression }}

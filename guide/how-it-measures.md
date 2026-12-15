@@ -8,6 +8,18 @@
 4. Requests to any site other than the app get an empty answer, so a slow ad or widget can't make one side look slower. The comment lists the blocked sites; `network.allow` lets some through.
 5. It compares the two sides with paired statistics and writes the comment, `result.json` (every sample) and `pairrun-report.html` (the comment, a chart of every run, and screenshots).
 
+## How many pairs
+
+pairrun doesn't always run the same number of pairs. It looks at the results after 20 pairs, and again after 30 and 40 only if it needs to (16 and 24 on private repositories, whose machines have 2 CPUs):
+
+- **It stops at 20** when every blocking metric (LCP and CLS of every flow) already has an answer: a clear regression or a clear pass. Before the last check a regression needs very strong evidence (p < 0.001), so looking early doesn't add false alarms.
+- **It stops as soon as a blocking regression is found** (a much slower page at p < 0.001, an N+1, an uncaught error): the PR fails anyway, so more pairs would only add detail about other metrics.
+- **It stops at 20 with "too noisy today"** when a metric is so noisy that even 40 pairs couldn't make it pass. The comment names it.
+- **Otherwise it keeps going** to 30, then 40: that's the borderline case, where more pairs can still settle it.
+- **It stops early to stay within its time budget** when the next checkpoint wouldn't fit. The Action takes the job's `timeout-minutes` as `job-timeout-minutes` and keeps pairrun's run 10 minutes inside it (the reusable workflow passes it for you); locally, `--time-budget <minutes>` does the same.
+
+The comment says how many pairs ran and why it stopped. `--pairs <n>` (the Action's `pairs` input) fixes the count instead.
+
 ## Page speed
 
 Per flow: LCP, FCP and TTFB of the flow's first page load, CLS over the whole flow, the main thread's CPU time, and the app server's CPU time (Linux). Each base/PR pair is compared (the change, as a ratio), and the median change gets a confidence interval. A regression must be clearly beyond a minimum change: the larger of a floor per metric (`thresholds:` in `pairrun.yml`) and what the measured noise allows. A "pass" means the whole interval is below that; otherwise the result is inconclusive, never a silent pass.

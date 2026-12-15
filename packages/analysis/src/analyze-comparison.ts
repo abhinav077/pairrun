@@ -123,6 +123,8 @@ export interface TimingResult {
   readonly interval: Interval;
   /** Δ on the difference scale: "smallest change this run could catch". */
   readonly delta: number;
+  /** Δ's floor on the difference scale: Δ is the larger of it and the noise term (E3). */
+  readonly floor?: number;
   /** Set when Δ's noise term came from the repo's calibration (pairrun.yml `noise`), not this run. */
   readonly deltaFrom?: 'calibration';
   readonly verdict: Verdict;
@@ -258,6 +260,11 @@ export interface AnalyzeComparisonOptions {
   readonly mode?: 'full' | 'quick';
   /** The memory runs (D4.1), when there were any. */
   readonly memory?: MemorySamples;
+  /**
+   * True when these are the results of a checkpoint before the last one (E7b, E7c): a blocking
+   * regression then needs p < 0.001 (Haybittle-Peto). Default false.
+   */
+  readonly interim?: boolean;
 }
 
 /**
@@ -453,13 +460,17 @@ export function analyzeComparison(
           shift: analysis.shift,
           interval: analysis.interval,
           delta,
+          floor,
           ...(noiseSource === 'calibration' ? { deltaFrom: 'calibration' as const } : {}),
         },
       });
     }
   }
 
-  const decisions = decideVerdicts(pending.map((p) => p.input));
+  const decisions = decideVerdicts(
+    pending.map((p) => p.input),
+    options.interim === true ? { interim: true } : {},
+  );
   const timings: TimingResult[] = pending.map((p, i) => {
     const d = decisions[i];
     return {

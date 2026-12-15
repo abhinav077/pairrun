@@ -12,13 +12,22 @@ import { launchBrowser } from './browser.js';
 import { loadFlows } from './load-flows.js';
 import type { MemoryRunRecord } from './memory-loop.js';
 import { hostResolverRules } from './study.js';
-import { runComparison, type ComparisonResult, type RunMode, type RunRecord } from './run-loop.js';
+import {
+  runComparison,
+  type CheckpointOptions,
+  type ComparisonResult,
+  type RunMode,
+  type RunRecord,
+} from './run-loop.js';
 
 export interface CompareOptions {
   readonly baseUrl: string;
   readonly prUrl: string;
   readonly flowFile: string;
+  /** Pairs to run; with checkpoints, the last checkpoint. */
   readonly pairs: number;
+  /** Checkpoints (spec E7b): stop early when the answer is clear. Full mode only. */
+  readonly checkpoints?: CheckpointOptions;
   /** `quick`: counts only (spec J6). Default `full`. */
   readonly mode?: RunMode;
   /** Hosts never blocked (C12). */
@@ -69,6 +78,9 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
       ...(options.allow === undefined ? {} : { allow: options.allow }),
       ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
       ...(options.onRun === undefined ? {} : { onRun: options.onRun }),
+      ...(options.checkpoints === undefined || options.mode === 'quick'
+        ? {}
+        : { checkpoints: options.checkpoints }),
       ...(options.memory === false || flows[0] === undefined ? {} : { memory: { flow: flows[0] } }),
       ...(options.onMemoryRun === undefined ? {} : { onMemoryRun: options.onMemoryRun }),
       ...(signal === undefined ? {} : { signal }),

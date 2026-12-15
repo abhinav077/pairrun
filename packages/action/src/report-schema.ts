@@ -57,6 +57,7 @@ const timingResult = z.object({
   shift: z.number(),
   interval,
   delta: z.number(),
+  floor: optional(z.number()),
   deltaFrom: optional(z.literal('calibration')),
   verdict: z.enum(['regression', 'warning', 'improvement', 'pass', 'inconclusive']),
   pWorse: z.number(),
@@ -170,6 +171,21 @@ export const analysisSchema = z.object({
 const commit = z.object({ ref: text(), sha: text(64) });
 export const contextSchema = z.object({
   pairs: count(),
+  stop: optional(
+    z.object({
+      reason: z.enum([
+        'all-decided',
+        'regression-found',
+        'noise-too-high',
+        'last-checkpoint',
+        'time-cap',
+        'nothing-to-decide',
+      ]),
+      checkedAt: list(count(), 10),
+      checkpoints: list(count(), 10),
+      undecided: list(text(), 200),
+    }),
+  ),
   browser: text(),
   durationMs: z.number().nonnegative(),
   rawPath: optional(text()),

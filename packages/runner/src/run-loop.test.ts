@@ -8,7 +8,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { runStep, type Flow, type FlowBody, type StorageState } from './flow-api.js';
 import type { QueryRecorder } from './query-log.js';
-import { catchStrayErrors, runComparison, type RunRecord, type SideTarget } from './run-loop.js';
+import {
+  catchStrayErrors,
+  estimateRemainingMs,
+  runComparison,
+  type CheckpointEvent,
+  type ComparisonResult,
+  type RunRecord,
+  type SideTarget,
+} from './run-loop.js';
 
 /**
  * A stand-in for Playwright's browser: just enough for the run loop, the
@@ -473,6 +481,196 @@ describe('runComparison', () => {
       warn.mockRestore();
       for (const listener of vitest) process.on('uncaughtException', listener);
     }
+  });
+
+  describe('checkpoints (E7b, E7d)', () => {
+    const sides = { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:2' } };
+    const timingPairs = (result: ComparisonResult, flowName: string): number[] => [
+      ...new Set(
+        result.runs.filter((r) => r.kind === 'timing' && r.flow === flowName).map((r) => r.pair),
+      ),
+    ];
+
+    it('stops at a checkpoint when decide says so, after whole rounds of flows', async () => {
+      const { browser } = fakeBrowser();
+      const seen: { pairs: number; flows: string[]; timing: number }[] = [];
+      const events: CheckpointEvent[] = [];
+      const result = await runComparison({
+        settle: FAST_SETTLE,
+        browser,
+        flows: [flow('home', pass), flow('cart', pass)],
+        sides,
+        pairs: 6,
+        diagnosticRuns: 1,
+        checkpoints: {
+          at: [2, 4, 6],
+          decide: (soFar) => {
+            seen.push({
+              pairs: soFar.pairs,
+              flows: soFar.flows.map((f) => f.name),
+              timing: soFar.runs.filter((r) => r.kind === 'timing').length,
+            });
+            return soFar.pairs === 4
+              ? { stop: true, reason: 'all-decided', undecided: [] }
+              : { stop: false, undecided: ['home · LCP'] };
+          },
+          onCheckpoint: (event) => events.push(event),
+        },
+      });
+      // Every flow did each pair index on both sides before each checkpoint.
+      expect(seen).toEqual([
+        { pairs: 2, flows: ['home', 'cart'], timing: 8 },
+        { pairs: 4, flows: ['home', 'cart'], timing: 16 },
+      ]);
+      expect(result.pairs).toBe(4);
+      expect(timingPairs(result, 'home')).toEqual([0, 1, 2, 3]);
+      expect(timingPairs(result, 'cart')).toEqual([0, 1, 2, 3]);
+      expect(result.stop).toEqual({
+        reason: 'all-decided',
+        checkedAt: [2, 4],
+        checkpoints: [2, 4, 6],
+        undecided: [],
+      });
+      expect(events).toEqual([
+        { pairs: 2, next: 4, undecided: ['home · LCP'] },
+        { pairs: 4, reason: 'all-decided', undecided: [] },
+      ]);
+      // The ABBA order carries on across the checkpoint, and diagnostic runs come after.
+      const order = result.runs
+        .filter((r) => r.kind === 'timing' && r.flow === 'home')
+        .map((r) => r.side);
+      expect(order).toEqual(['base', 'pr', 'pr', 'base', 'base', 'pr', 'pr', 'base']);
+      expect(result.runs.filter((r) => r.kind === 'diagnostic')).toHaveLength(4);
+      expect(result.flows[0]?.runs).toEqual({ base: 4, pr: 4 });
+    });
+
+    it('runs to the last checkpoint, keeping only what is still open there', async () => {
+      const { browser } = fakeBrowser();
+      const asked: number[] = [];
+      const result = await runComparison({
+        settle: FAST_SETTLE,
+        browser,
+        flows: [flow('home', pass)],
+        sides,
+        pairs: 4,
+        diagnosticRuns: 0,
+        checkpoints: {
+          at: [2, 3, 4],
+          decide: (soFar) => {
+            asked.push(soFar.pairs);
+            // At the last one, a stop says nothing: the run ends there anyway.
+            return soFar.pairs === 4
+              ? { stop: true, reason: 'all-decided', undecided: ['home · LCP'] }
+              : { stop: false };
+          },
+        },
+      });
+      expect(asked).toEqual([2, 3, 4]);
+      expect(result.pairs).toBe(4);
+      expect(result.stop).toEqual({
+        reason: 'last-checkpoint',
+        checkedAt: [2, 3, 4],
+        checkpoints: [2, 3, 4],
+        undecided: ['home · LCP'],
+      });
+    });
+
+    it('stops when the next checkpoint would end past the deadline', async () => {
+      const { browser } = fakeBrowser();
+      const events: CheckpointEvent[] = [];
+      const result = await runComparison({
+        settle: FAST_SETTLE,
+        browser,
+        flows: [flow('home', pass)],
+        sides,
+        pairs: 40,
+        diagnosticRuns: 0,
+        checkpoints: {
+          at: [2, 40],
+          decide: () => ({ stop: false, undecided: ['home · LCP'] }),
+          // Already past: whatever the runs take, 38 more pairs don't fit.
+          deadline: Date.now() - 1,
+          onCheckpoint: (event) => events.push(event),
+        },
+      });
+      expect(result.pairs).toBe(2);
+      expect(result.stop).toMatchObject({
+        reason: 'time-cap',
+        checkedAt: [2],
+        undecided: ['home · LCP'],
+      });
+      expect(events).toEqual([{ pairs: 2, reason: 'time-cap', undecided: ['home · LCP'] }]);
+    });
+
+    it('judges flaky against the checkpoint reached so far', async () => {
+      const { browser } = fakeBrowser();
+      let prRuns = 0;
+      // Passes its warm-up, then fails its 5th and 15th PR timing runs.
+      const shaky: FlowBody = ({ baseURL }) => {
+        if (!baseURL.includes('pr')) return Promise.resolve();
+        prRuns++;
+        return prRuns === 6 || prRuns === 16
+          ? Promise.reject(new Error('flake'))
+          : Promise.resolve();
+      };
+      const result = await runComparison({
+        settle: FAST_SETTLE,
+        browser,
+        flows: [flow('shaky', shaky)],
+        sides,
+        pairs: 20,
+        diagnosticRuns: 0,
+        // 1 failure allowed by 10 pairs, 2 by 20: never flaky.
+        checkpoints: { at: [10, 20], decide: () => ({ stop: false }) },
+      });
+      expect(result.flows[0]?.status).toBe('measured');
+      expect(result.flows[0]?.failures.pr).toBe(2);
+      expect(result.pairs).toBe(20);
+    });
+
+    it('refuses checkpoints that are out of order or miss the planned pairs', async () => {
+      const { browser } = fakeBrowser();
+      const run = (at: number[]): Promise<unknown> =>
+        runComparison({
+          settle: FAST_SETTLE,
+          browser,
+          flows: [],
+          sides,
+          pairs: 40,
+          checkpoints: { at, decide: () => ({ stop: false }) },
+        });
+      await expect(run([20, 30])).rejects.toThrow(/ending at pairs \(40\)/);
+      await expect(run([30, 20, 40])).rejects.toThrow(/ascending/);
+      await expect(run([])).rejects.toThrow(/checkpoints/);
+      await expect(run([1, 40])).rejects.toThrow(/at least 2/);
+    });
+  });
+
+  it('estimates the rest of a run from each flow’s median run (E7d)', () => {
+    const runMs = new Map([
+      ['home', 1_000],
+      ['cart', 2_000],
+    ]);
+    // 10 more pairs: (1 s + 2 s) × 2 sides × 10 = 60 s; 2 diagnostic runs per side, 1.5× slower:
+    // (1 + 2) × 2 × 2 × 1.5 = 18 s; memory on cart, 5 runs per side of 6 loops: 2 × 6 × 5 × 2 = 120 s.
+    expect(
+      estimateRemainingMs({
+        runMs,
+        morePairs: 10,
+        diagnosticRuns: 2,
+        memory: { flow: 'cart', runs: 5, loops: 6 },
+      }),
+    ).toBe(198_000);
+    expect(estimateRemainingMs({ runMs, morePairs: 0, diagnosticRuns: 0 })).toBe(0);
+    // A memory flow that isn't measured adds nothing.
+    expect(
+      estimateRemainingMs({
+        runMs,
+        morePairs: 0,
+        diagnosticRuns: 0,
+        memory: { flow: 'gone', runs: 5, loops: 6 },
+      }),
+    ).toBe(0);
   });
 
   it('refuses fewer than 2 pairs', async () => {

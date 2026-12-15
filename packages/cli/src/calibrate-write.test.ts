@@ -275,18 +275,17 @@ describe('calibrate-check (G16)', () => {
   });
 
   it('says yes when forced, missing, from another setup, or old', () => {
-    expect(decide({ force: true })).toMatchObject({
+    expect(decide({ force: true })).toEqual({
       needed: true,
-      reason: expect.stringContaining('force'),
+      reason: 'a new calibration was asked for (force)',
     });
     expect(decide({ calibration: undefined, hasNoise: false })).toEqual({
       needed: true,
       reason: 'pairrun.yml has no calibration yet',
     });
-    expect(decide({ calibration: undefined })).toMatchObject({
-      needed: true,
-      reason: expect.stringContaining('calibrated by hand'),
-    });
+    const byHand = decide({ calibration: undefined });
+    expect(byHand.needed).toBe(true);
+    expect(byHand.reason).toContain('calibrated by hand');
     expect(decide({ fingerprint: 'ffffffffffffffff' })).toEqual({
       needed: true,
       reason: 'the flows or the app setup changed after the calibration of 2026-12-01',

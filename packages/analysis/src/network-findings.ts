@@ -25,6 +25,7 @@ import type { ErrorKind, RequestCount, RunMetrics, StepNetwork } from '@pairrun/
 
 import type { Cause } from './causes.js';
 import { median } from './median.js';
+import { renamedFiles, withRenamedFiles } from './renamed-files.js';
 
 export type FindingType =
   | 'n-plus-one'
@@ -90,12 +91,16 @@ export const ERROR_SHARE = 0.5;
 /** The findings of one flow, from the runs both sides completed. */
 export function networkFindings(
   flow: string,
-  base: readonly RunMetrics[],
-  pr: readonly RunMetrics[],
+  baseRuns: readonly RunMetrics[],
+  prRuns: readonly RunMetrics[],
 ): Finding[] {
   // Results saved before M6 have no steps: nothing to compare.
-  if (base.length === 0 || pr.length === 0) return [];
-  if (![...base, ...pr].every((run) => run.steps !== undefined)) return [];
+  if (baseRuns.length === 0 || prRuns.length === 0) return [];
+  if (![...baseRuns, ...prRuns].every((run) => run.steps !== undefined)) return [];
+  // A build file whose hash didn't look like one, renamed by the PR, is one file.
+  const renamed = renamedFiles(baseRuns, prRuns);
+  const base = withRenamedFiles(baseRuns, renamed);
+  const pr = withRenamedFiles(prRuns, renamed);
   const steps = stepNames([...base, ...pr]);
   const newHosts = newDomains(base, pr);
 

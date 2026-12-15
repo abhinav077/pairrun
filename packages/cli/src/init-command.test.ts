@@ -93,6 +93,22 @@ describe('pairrun init', () => {
     expect(out).toContain('Next.js');
   });
 
+  it("copies testIdAttribute from the app's Playwright config (B1b)", async () => {
+    const dir = repo({
+      ...NEXT_APP,
+      'playwright.config.ts': "export default { use: { testIdAttribute: 'data-test' } };\n",
+    });
+    expect((await init(dir)).code).toBe(0);
+    expect(parseConfig(read(dir, 'pairrun.yml')).testIdAttribute).toBe('data-test');
+
+    const usual = repo({
+      ...NEXT_APP,
+      'playwright.config.ts': "export default { use: { testIdAttribute: 'data-testid' } };\n",
+    });
+    expect((await init(usual)).code).toBe(0);
+    expect(read(usual, 'pairrun.yml')).not.toContain('test_id_attribute');
+  });
+
   it('reads the example shop', () => {
     const detection = detectProject(join(ROOT, 'examples/shop'));
     expect(detection.framework).toBe('Next.js');

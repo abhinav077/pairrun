@@ -19,9 +19,10 @@ import { createHash } from 'node:crypto';
 import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, posix, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { parseConfig, type PairrunConfig } from '@pairrun/config';
-import type { Browser, BrowserContext } from '@playwright/test';
+import type { Browser, BrowserContext, Page } from '@playwright/test';
 
 import {
   AppSide,
@@ -226,7 +227,22 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       throw new UsageError(errorMessage(error));
     });
     const configPath = posix.normalize(posix.join(repo.prefix, toPosix(options.configFile)));
-    const { config, from: configFrom } = await readConfig(repo.root, configPath, baseSha, prSha);
+    const { config: mergeBaseConfig, from: configFrom } = await readConfig(
+      repo.root,
+      configPath,
+      baseSha,
+      prSha,
+    );
+    // G6b: a calibration made after the PR branched still counts.
+    const { config, note: noiseNote } =
+      configFrom === 'base' && tip !== baseSha
+        ? noiseFromTip(
+            mergeBaseConfig,
+            await readFileAtCommit(repo.root, tip, configPath),
+            configPath,
+            options.base,
+          )
+        : { config: mergeBaseConfig };
     const appPath = posix.dirname(configPath);
     log(
       `pairrun: base ${options.base} → merge base ${shortSha(baseSha)}, PR ${options.pr} ${shortSha(prSha)}`,
@@ -235,6 +251,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       `pairrun: ${configPath} from the ${configFrom === 'base' ? 'base commit' : 'PR (base has none yet)'}; ` +
         `the app starts with ${config.app.mode === 'compose' ? 'Docker Compose' : 'plain commands'}`,
     );
+    if (noiseNote !== undefined) log(`pairrun: ${noiseNote}`);
     for (const note of config.notes) log(`pairrun: note: ${note}`);
     const secrets = withSecrets(env, config.app.secrets, options.secrets ?? {});
     for (const name of secrets.missing) {
@@ -424,6 +441,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     }
     const { browser, description } = await launchBrowser({
       handleSignals: false,
+      ...(config.testIdAttribute === undefined ? {} : { testIdAttribute: config.testIdAttribute }),
       ...(settings.block === 'dns' ? { args: [hostResolverRules(config.network.allow)] } : {}),
     });
     cleanup.add('close the browser', () => browser.close());
@@ -441,6 +459,9 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
             allow: config.network.allow,
             block: settings.block,
             strays,
+            log: (line) => {
+              log(`pairrun: note: ${side}: ${line}`);
+            },
             ...(signal === undefined ? {} : { signal }),
           });
         } catch (error) {
@@ -583,13 +604,16 @@ interface LogInArgs {
   readonly allow: readonly string[];
   readonly block: BlockMode;
   readonly strays: StrayErrors;
+  /** For notes about what the saved state can't keep (IndexedDB that won't save, OPFS). */
+  readonly log: (line: string) => void;
   readonly signal?: AbortSignal;
 }
 
 /**
  * Logs in with the setup flows in one fresh context and returns its browser
- * state (B3). Like a run, each setup flow has a time limit, and an error from
- * a call it didn't await fails it instead of ending the process.
+ * state (B3): cookies, localStorage and IndexedDB (B3b). Like a run, each setup
+ * flow has a time limit, and an error from a call it didn't await fails it
+ * instead of ending the process.
  */
 async function logIn(args: LogInArgs): Promise<StorageState> {
   const { browser, setupFlows, url, signal } = args;
@@ -629,13 +653,58 @@ async function logIn(args: LogInArgs): Promise<StorageState> {
         limit.clear();
       }
     }
-    return await Promise.race([context.storageState(), interrupted]);
+    const state = await Promise.race([savedState(context, args.log), interrupted]);
+    if (await Promise.race([usesOpfs(page, url), interrupted])) {
+      args.log(
+        "the login left data in the browser's private file system (OPFS), which pairrun can't keep between runs: set that data up in each flow instead",
+      );
+    }
+    return state;
   } finally {
     // Stop listening first: closing the context rejects calls the flow left
     // waiting, and those are only warnings.
     release();
     signal?.removeEventListener('abort', onAbort);
     await context?.close();
+  }
+}
+
+/**
+ * The browser state after login (B3b): with each origin's IndexedDB, or, when Playwright can't
+ * save that (a value it can't copy), cookies and localStorage only, with a note.
+ */
+async function savedState(
+  context: BrowserContext,
+  log: (line: string) => void,
+): Promise<StorageState> {
+  try {
+    return await context.storageState({ indexedDB: true });
+  } catch (error) {
+    log(
+      `the login's IndexedDB couldn't be saved (${errorMessage(error)}), so runs start with its cookies and localStorage only`,
+    );
+    return await context.storageState();
+  }
+}
+
+/** Run in the page: true when the origin's private file system (OPFS) holds anything. */
+const OPFS_CHECK = `(async () => {
+  if (typeof navigator.storage?.getDirectory !== 'function') return false;
+  const root = await navigator.storage.getDirectory();
+  for await (const _ of root.keys()) return true;
+  return false;
+})()`;
+
+/**
+ * Whether the login left anything in the app's OPFS, which Playwright's saved state can't
+ * hold (B3b). Only asked when the setup's page is still on the app; false when it can't tell.
+ */
+async function usesOpfs(page: Page, url: string): Promise<boolean> {
+  try {
+    if (page.isClosed() || new URL(page.url()).origin !== new URL(url).origin) return false;
+    return (await page.evaluate(OPFS_CHECK)) === true;
+  } catch {
+    return false;
   }
 }
 
@@ -708,6 +777,41 @@ async function loadPrFlows(
     }
   }
   return { kind: 'loaded', flows: loaded.run ?? [], setupFlows: loaded.login ?? [] };
+}
+
+/**
+ * G6b: the `noise:` block from the target branch's tip, when it differs from the merge base's.
+ * Calibrating writes `noise:` on the target branch, and a PR that branched earlier should use
+ * it without merging that branch. Only `noise:` moves: everything else in the file changes what
+ * is run or what can fail the check, so it stays as the merge base has it (G14). A tip file
+ * that's missing or doesn't parse leaves the merge base's `noise:`, with a note.
+ */
+export function noiseFromTip(
+  config: PairrunConfig,
+  tipText: string | undefined,
+  path: string,
+  baseRef: string,
+): { readonly config: PairrunConfig; readonly note?: string } {
+  if (tipText === undefined) {
+    return {
+      config,
+      note: `note: ${baseRef}'s newest commit has no ${path}, so noise: comes from the merge base`,
+    };
+  }
+  let tip: PairrunConfig;
+  try {
+    tip = parseConfig(tipText, path);
+  } catch {
+    return {
+      config,
+      note: `note: ${path} on ${baseRef}'s newest commit can't be read, so noise: comes from the merge base`,
+    };
+  }
+  if (isDeepStrictEqual(tip.noise, config.noise)) return { config };
+  return {
+    config: { ...config, noise: tip.noise },
+    note: `noise: from ${baseRef}'s newest commit (calibrated after this PR branched); the rest of ${path} from the merge base`,
+  };
 }
 
 /** Reads pairrun.yml from base, or from the PR when base doesn't have one yet (G15). */

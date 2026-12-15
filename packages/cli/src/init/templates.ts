@@ -55,6 +55,8 @@ export interface InitAnswers {
   readonly configPath: string;
   /** Lines to put at the top of pairrun.yml, like where the answers came from. */
   readonly comments: readonly string[];
+  /** From playwright.config's `testIdAttribute` (B1b), when it isn't the default. */
+  readonly testIdAttribute?: string;
 }
 
 export function renderConfig(answers: InitAnswers): string {
@@ -93,6 +95,13 @@ export function renderConfig(answers: InitAnswers): string {
   lines.push('', 'flows:');
   for (const flow of answers.flows) {
     lines.push('file' in flow ? `  - ${scalar(flow.file)}` : `  - url: ${scalar(flow.url)}`);
+  }
+  if (answers.testIdAttribute !== undefined) {
+    lines.push(
+      '',
+      "# As in your Playwright config: the attribute flows' getByTestId matches.",
+      `test_id_attribute: ${scalar(answers.testIdAttribute)}`,
+    );
   }
   if (answers.schedule === 'quick-then-full') {
     lines.push(

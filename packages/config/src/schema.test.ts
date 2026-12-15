@@ -81,6 +81,7 @@ app:
   seed: npm run seed
   secrets: [STRIPE_TEST_KEY]
   database: { service: db, url_env: DATABASE_URL, queries: true }
+  reset: { redis: redis-cli FLUSHALL }
 flows:
   - perf/checkout.spec.ts
   - url: /
@@ -97,6 +98,7 @@ comment: changes
 blocking: off
 ignore: ["**/*.md", "docs/**"]
 artifacts: { retention_days: 30 }
+test_id_attribute: data-test
 `;
 
   it("accepts every key in the spec's example", () => {
@@ -127,6 +129,11 @@ artifacts: { retention_days: 30 }
     ],
     ['a host with https://', `${MINIMAL}network: { allow: ["https://a.com"] }\n`],
     ['a bad secret name', MINIMAL.replace('npm start', 'npm start\n  secrets: [1KEY]')],
+    [
+      'a reset without services',
+      MINIMAL.replace('npm start', 'npm start\n  reset: { redis: redis-cli FLUSHALL }'),
+    ],
+    ['a test id attribute with a space', `${MINIMAL}test_id_attribute: "data test"\n`],
   ];
 
   it.each(BAD)('rejects %s, like the reader', (_name, text) => {

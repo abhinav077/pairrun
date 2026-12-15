@@ -57,7 +57,7 @@ Start the production build instead: `next start`, `vite preview --port $PORT`, `
 
 ## PR014
 
-**A service isn't in the Compose file** (error). `app.service` or `app.database.service` names a service the Compose file doesn't have. doctor lists the services it does have. Files pulled in with `include:` count.
+**A service isn't in the Compose file** (error). `app.service`, `app.database.service` or a key of `app.reset` names a service the Compose file doesn't have. doctor lists the services it does have. Files pulled in with `include:` count.
 
 ## PR015
 
@@ -65,7 +65,15 @@ Start the production build instead: `next start`, `vite preview --port $PORT`, `
 
 ## PR016
 
-**A stateful service isn't reset between runs** (warning). pairrun resets only Postgres. If the app keeps state in Redis, a queue or a search index, one run can change what the next one sees: a warm cache on one side, say. Clear it in `app.seed`, or leave the service out if the flows don't need it.
+**A stateful service isn't reset between runs** (warning). pairrun resets Postgres before every run, and other services only when `pairrun.yml` says how. If the app keeps state in Redis, a queue or a search index, one run can change what the next one sees: a warm cache on one side, say. Give the service a command in `app.reset`, run in its container before every run:
+
+```yaml
+app:
+  reset:
+    redis: redis-cli FLUSHALL
+```
+
+If login sessions live in that service, delete only what runs change (for example `redis-cli --scan --pattern 'cache:*' | xargs -r redis-cli del`), so the saved login keeps working. Or leave the service out if the flows don't need it.
 
 ## PR020
 

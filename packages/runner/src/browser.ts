@@ -4,7 +4,7 @@
  * comparison; every run gets a fresh context (spec C5).
  */
 
-import { chromium, type Browser } from '@playwright/test';
+import { chromium, selectors, type Browser } from '@playwright/test';
 
 export interface LaunchedBrowser {
   readonly browser: Browser;
@@ -21,9 +21,18 @@ export interface LaunchOptions {
   readonly handleSignals?: boolean;
   /** Extra Chrome flags (the noise study's `block: dns`). */
   readonly args?: readonly string[];
+  /**
+   * The attribute `getByTestId` matches (pairrun.yml's `test_id_attribute`, B1b). Default
+   * Playwright's own, `data-testid`. It's a setting of the whole process, so it's set every time.
+   */
+  readonly testIdAttribute?: string;
 }
 
+/** Playwright's default for `getByTestId`. */
+export const DEFAULT_TEST_ID_ATTRIBUTE = 'data-testid';
+
 export async function launchBrowser(options: LaunchOptions = {}): Promise<LaunchedBrowser> {
+  selectors.setTestIdAttribute(options.testIdAttribute ?? DEFAULT_TEST_ID_ATTRIBUTE);
   const signals = options.handleSignals ?? true;
   const launch = {
     handleSIGINT: signals,

@@ -441,3 +441,187 @@ jobs:
             tee --append leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # M14: the settings real apps needed (found by the M13 replays), on the shop.
+  # It's compared with itself in quick mode with a Redis service reset before
+  # every run (app.reset), a seed that reaches the running app on $PORT, a
+  # login kept in IndexedDB that the flow reads back, and getByTestId on a
+  # data-test attribute (test_id_attribute). Then doctor, on a flow that
+  # fails, must leave the screenshot it names in its --out folder. The files
+  # are written here, on a throwaway branch, so the shop itself stays plain.
+  real-app-settings:
+    name: real-app settings (reset, seed $PORT, IndexedDB login, test ids, doctor files)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      RESET_LOG_DIR: ${{ runner.temp }}/resets
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Write the settings and flows on a branch
+        working-directory: examples/shop
+        run: |
+          mkdir -p perf/real-app "$RESET_LOG_DIR"
+          cat > docker-compose.real-app.yml <<'EOF'
+          include:
+            - docker-compose.db.yml
+          services:
+            cache:
+              image: redis:7-alpine
+              volumes:
+                - ${RESET_LOG_DIR:?}:/resets
+          EOF
+          cat > pairrun.real-app.yml <<'EOF'
+          version: 1
+          app:
+            build: npm ci && npm run build
+            start: npm start
+            ready: /healthz
+            services: docker-compose.real-app.yml
+            seed: npm run seed && node perf/real-app/seed-check.mjs
+            database:
+              service: db
+            reset:
+              cache: redis-cli DBSIZE >> /resets/log && redis-cli FLUSHALL > /dev/null
+          flows:
+            - perf/real-app/state.spec.mjs
+          auth:
+            setup: perf/real-app/login.setup.mjs
+          test_id_attribute: data-test
+          EOF
+          cat > pairrun.real-app-broken.yml <<'EOF'
+          version: 1
+          app:
+            build: npm ci && npm run build
+            start: npm start
+            ready: /healthz
+            services: docker-compose.db.yml
+            seed: npm run seed
+            database:
+              service: db
+          flows:
+            - perf/real-app/broken.spec.mjs
+          EOF
+          cat > perf/real-app/seed-check.mjs <<'EOF'
+          // The seed runs once the app answers, with the app's $PORT (A4b).
+          const response = await fetch(`http://localhost:${process.env.PORT}/healthz`);
+          if (!response.ok) throw new Error(`the app answered ${response.status}`);
+          console.log(`the seed reached the app on port ${process.env.PORT}`);
+          EOF
+          cat > perf/real-app/login.setup.mjs <<'EOF'
+          import { test } from '@playwright/test';
+
+          // A login that keeps its session in IndexedDB, plus a file in OPFS (which can't be kept).
+          test('log in', async ({ page }) => {
+            await page.goto('/');
+            await page.evaluate(async () => {
+              await new Promise((done, fail) => {
+                const open = indexedDB.open('shop-session', 1);
+                open.onupgradeneeded = () => open.result.createObjectStore('kv');
+                open.onerror = () => fail(open.error);
+                open.onsuccess = () => {
+                  const write = open.result.transaction('kv', 'readwrite');
+                  write.objectStore('kv').put('logged in', 'session');
+                  write.onerror = () => fail(write.error);
+                  write.oncomplete = () => {
+                    open.result.close();
+                    done();
+                  };
+                };
+              });
+              const root = await navigator.storage.getDirectory();
+              await root.getFileHandle('local.sqlite', { create: true });
+            });
+          });
+          EOF
+          cat > perf/real-app/state.spec.mjs <<'EOF'
+          import { test } from '@playwright/test';
+
+          test('state', async ({ page }) => {
+            await test.step('open shop', async () => {
+              await page.goto('/');
+              const session = await page.evaluate(
+                () =>
+                  new Promise((done, fail) => {
+                    const open = indexedDB.open('shop-session', 1);
+                    open.onupgradeneeded = () => open.result.createObjectStore('kv');
+                    open.onerror = () => fail(open.error);
+                    open.onsuccess = () => {
+                      const read = open.result.transaction('kv').objectStore('kv').get('session');
+                      read.onerror = () => fail(read.error);
+                      read.onsuccess = () => {
+                        open.result.close();
+                        done(read.result ?? null);
+                      };
+                    };
+                  }),
+              );
+              if (session !== 'logged in') throw new Error(`IndexedDB was not restored: ${session}`);
+              await page.evaluate(() => document.querySelector('h1')?.setAttribute('data-test', 'title'));
+              await page.getByTestId('title').waitFor({ timeout: 5000 });
+            });
+          });
+          EOF
+          cat > perf/real-app/broken.spec.mjs <<'EOF'
+          import { expect, test } from '@playwright/test';
+
+          test('broken', async ({ page }) => {
+            await page.goto('/');
+            await expect(page.getByText('This text is not on the page')).toBeVisible({ timeout: 2000 });
+          });
+          EOF
+          git switch --create real-app-settings
+          git add .
+          git -c user.name=ci -c user.email=ci@example.invalid commit --quiet --message 'real-app settings'
+      - name: The settings work, and the same commit has no findings
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr HEAD --config examples/shop/pairrun.real-app.yml \
+            --quick --json > real-app.json 2> real-app.log
+          code=$?
+          set -e
+          cat real-app.log
+          echo "pairrun exited with $code"
+          jq '{outcome, appFailure, flowIssues, findings}' real-app.json
+          [ "$code" -eq 0 ]
+          # The flow ran on both sides: the seed reached the app, the login's IndexedDB came
+          # back in every run, and getByTestId found the data-test attribute.
+          jq --exit-status '.appFailure == null and .flowIssues == [] and .findings == []' real-app.json
+          # The reset ran before every run: a warm-up and 3 quick runs, on each side.
+          cat "$RESET_LOG_DIR/log"
+          [ "$(wc -l < "$RESET_LOG_DIR/log")" -eq 8 ]
+          # The OPFS file can't be kept, and pairrun said so for each side.
+          [ "$(grep --count 'private file system (OPFS)' real-app.log)" -eq 2 ]
+      - name: doctor keeps the screenshot it names
+        run: |
+          set +e
+          pnpm --silent pairrun doctor --config examples/shop/pairrun.real-app-broken.yml \
+            --out "$RUNNER_TEMP/doctor-files" > doctor.txt 2> doctor.log
+          code=$?
+          set -e
+          cat doctor.txt
+          echo "doctor exited with $code"
+          [ "$code" -eq 4 ]
+          grep --quiet 'PR040' doctor.txt
+          shot=$(grep --only-matching --max-count 1 'screenshot: [^)]*' doctor.txt | cut --delimiter ' ' --fields 2-)
+          echo "screenshot: $shot"
+          [ -n "$shot" ] && [ -s "$shot" ]
+          case "$shot" in "$RUNNER_TEMP/doctor-files/"*) ;; *) echo "not in the --out folder"; exit 1 ;; esac
+          grep --quiet "Files from the trial run (screenshots, logs, results): $RUNNER_TEMP/doctor-files" doctor.txt
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          docker volume ls --quiet --filter name=pairrun- | tee --append leftovers
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

@@ -209,15 +209,73 @@ export interface ComparisonOptions {
   /** How long one run may take, in ms. Default RUN_TIMEOUT_MS. */
   readonly runTimeoutMs?: number;
   /**
+   * Checkpoints (spec E7b, E7d): look at the results after each of these pair counts and stop
+   * as soon as `decide` says so. Left out, the run does exactly `pairs` pairs.
+   */
+  readonly checkpoints?: CheckpointOptions;
+  /**
    * Abort to stop early (Ctrl-C): the run in progress is cut short, no further
    * run starts, the apps aren't frozen again, and the promise rejects.
    */
   readonly signal?: AbortSignal;
 }
 
+/**
+ * Why a run stopped where it did (spec E7b, E7d); the same words as @pairrun/analysis's
+ * StopReason, which decides most of them.
+ */
+export type StopReason =
+  'all-decided' | 'noise-too-high' | 'last-checkpoint' | 'time-cap' | 'nothing-to-decide';
+
+export interface CheckpointOptions {
+  /** Pair counts to stop and look at, ascending. The last one is the most the run will do. */
+  readonly at: readonly number[];
+  /**
+   * Called at every checkpoint but the last, with the results so far (no diagnostic or memory
+   * runs yet): stop here, or go on to the next checkpoint.
+   */
+  readonly decide: (soFar: ComparisonResult) => CheckpointChoice;
+  /** When the whole run must be over, in ms since 1970 (E7d). Left out: no time cap. */
+  readonly deadline?: number;
+  /** Called after every checkpoint, the last one too, with what was decided. */
+  readonly onCheckpoint?: (event: CheckpointEvent) => void;
+}
+
+export type CheckpointChoice =
+  | { readonly stop: false; readonly undecided?: readonly string[] }
+  | {
+      readonly stop: true;
+      readonly reason: Exclude<StopReason, 'time-cap' | 'last-checkpoint'>;
+      readonly undecided?: readonly string[];
+    };
+
+export interface CheckpointEvent {
+  readonly pairs: number;
+  /** The next checkpoint, when the run goes on. */
+  readonly next?: number;
+  /** Set when the run stops here. */
+  readonly reason?: StopReason;
+  /** The blocking metrics still undecided, as `decide` named them. */
+  readonly undecided: readonly string[];
+}
+
+/** Where a run with checkpoints stopped, and why (E7b). */
+export interface StopInfo {
+  readonly reason: StopReason;
+  /** The checkpoints looked at, in order; the last is where it stopped. */
+  readonly checkedAt: readonly number[];
+  /** The checkpoints it could have gone to. */
+  readonly checkpoints: readonly number[];
+  /** The blocking metrics still undecided when it stopped. */
+  readonly undecided: readonly string[];
+}
+
 export interface ComparisonResult {
   readonly flows: readonly FlowReport[];
+  /** Pairs run: the planned count, or the checkpoint the run stopped at. */
   readonly pairs: number;
+  /** Set when the run had checkpoints (E7b). */
+  readonly stop?: StopInfo;
   /** Every run in order: warm-ups, timing runs and diagnostic runs. */
   readonly runs: readonly RunRecord[];
   readonly speedChecks: readonly SpeedCheckRecord[];
@@ -273,6 +331,15 @@ export async function runComparison(options: ComparisonOptions): Promise<Compari
     throw new Error(
       `pairs must be a whole number of at least ${String(least)}, got ${String(options.pairs)}`,
     );
+  }
+  const at = options.checkpoints?.at;
+  if (at !== undefined) {
+    const ascending = at.every((n, i) => Number.isInteger(n) && n >= least && n > (at[i - 1] ?? 0));
+    if (at.length === 0 || !ascending || at[at.length - 1] !== options.pairs) {
+      throw new Error(
+        `checkpoints must be whole numbers of at least ${String(least)}, ascending, ending at pairs (${String(options.pairs)}), got ${at.join(', ')}`,
+      );
+    }
   }
   const strays = catchStrayErrors();
   try {
@@ -370,29 +437,104 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
     stateOf(flow).status = flowStatus(base, pr);
   }
 
-  // Timing runs in pairs (C3), flows rotated within each pair index.
-  const allowedFailures = Math.floor(options.pairs * FLAKY_SHARE);
-  for (let pair = 0; pair < options.pairs; pair++) {
-    for (const flow of options.flows) {
+  const flowReports = (): FlowReport[] =>
+    options.flows.map((flow) => {
       const state = stateOf(flow);
-      if (state.status !== 'measured') continue;
-      speedChecks.push({ flow: flow.name, pair, ms: speedCheck.run() });
-      for (const side of pairOrder(pair)) {
-        state.runs[side]++;
-        const record = await run(flow, side, 'timing', pair);
-        if (record.failure === undefined) continue;
-        state.failures[side]++;
-        // Past this many failures the flow can't end at 10% or fewer: stop running it.
-        if (state.failures[side] > allowedFailures) {
-          state.status = 'flaky';
-          break;
+      return {
+        name: flow.name,
+        status: state.status,
+        runs: { ...state.runs },
+        failures: { ...state.failures },
+        firstFailure: { ...state.firstFailure },
+        firstTimingFailure: { ...state.firstTimingFailure },
+      };
+    });
+
+  // Timing runs in pairs (C3), flows rotated within each pair index. With checkpoints (E7b)
+  // the pairs come in stretches, each ending after a whole round: every flow has done that
+  // pair index on both sides, so the order and the rotation are the same as in one long run.
+  const plan = options.checkpoints?.at ?? [options.pairs];
+  const diagnosticRuns = options.diagnosticRuns ?? (options.mode === 'quick' ? 0 : DIAGNOSTIC_RUNS);
+  /** Per flow: how long each timing run took, wall clock, its reset and freeze included. */
+  const runWallMs = new Map<string, number[]>();
+  const checkedAt: number[] = [];
+  let stop: StopInfo | undefined;
+  let pair = 0;
+  for (let index = 0; index < plan.length; index++) {
+    const target = plan[index] ?? options.pairs;
+    // Flaky (spec B) is judged against the pairs planned so far.
+    const allowedFailures = Math.floor(target * FLAKY_SHARE);
+    for (; pair < target; pair++) {
+      for (const flow of options.flows) {
+        const state = stateOf(flow);
+        if (state.status !== 'measured') continue;
+        speedChecks.push({ flow: flow.name, pair, ms: speedCheck.run() });
+        for (const side of pairOrder(pair)) {
+          state.runs[side]++;
+          const began = Date.now();
+          const record = await run(flow, side, 'timing', pair);
+          runWallMs.set(flow.name, [...(runWallMs.get(flow.name) ?? []), Date.now() - began]);
+          if (record.failure === undefined) continue;
+          state.failures[side]++;
+          // Past this many failures the flow can't end at 10% or fewer: stop running it.
+          if (state.failures[side] > allowedFailures) {
+            state.status = 'flaky';
+            break;
+          }
         }
       }
     }
+    const checkpoints = options.checkpoints;
+    if (checkpoints === undefined) break;
+    checkedAt.push(target);
+    const next = plan[index + 1];
+    const stopHere = (reason: StopReason, undecided: readonly string[]): void => {
+      stop = { reason, checkedAt: [...checkedAt], checkpoints: [...plan], undecided };
+      checkpoints.onCheckpoint?.({ pairs: target, reason, undecided });
+    };
+    if (next === undefined) {
+      stopHere('last-checkpoint', []);
+      break;
+    }
+    const choice = checkpoints.decide({
+      flows: flowReports(),
+      pairs: target,
+      runs: [...runs],
+      speedChecks: [...speedChecks],
+      startTime,
+    });
+    const undecided = choice.undecided ?? [];
+    if (choice.stop) {
+      stopHere(choice.reason, undecided);
+      break;
+    }
+    if (checkpoints.deadline !== undefined) {
+      const measured = options.flows.filter((flow) => stateOf(flow).status === 'measured');
+      const memoryFlow =
+        options.memory === undefined || options.mode === 'quick' ? undefined : options.memory.flow;
+      const leftMs = estimateRemainingMs({
+        runMs: new Map(measured.map((flow) => [flow.name, median(runWallMs.get(flow.name) ?? [])])),
+        morePairs: next - target,
+        diagnosticRuns,
+        ...(memoryFlow === undefined
+          ? {}
+          : {
+              memory: {
+                flow: memoryFlow.name,
+                runs: options.memory?.runs ?? MEMORY_RUNS,
+                loops: options.memory?.loops ?? MEMORY_LOOPS,
+              },
+            }),
+      });
+      if (Date.now() + leftMs > checkpoints.deadline) {
+        stopHere('time-cap', undecided);
+        break;
+      }
+    }
+    checkpoints.onCheckpoint?.({ pairs: target, next, undecided });
   }
 
   // Diagnostic runs (C11): tracing on, numbers never used for verdicts.
-  const diagnosticRuns = options.diagnosticRuns ?? (options.mode === 'quick' ? 0 : DIAGNOSTIC_RUNS);
   for (const flow of options.flows) {
     if (stateOf(flow).status !== 'measured') continue;
     for (let index = 0; index < diagnosticRuns; index++) {
@@ -413,23 +555,51 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
   strays.throwIfFatal();
 
   return {
-    flows: options.flows.map((flow) => {
-      const state = stateOf(flow);
-      return {
-        name: flow.name,
-        status: state.status,
-        runs: { ...state.runs },
-        failures: { ...state.failures },
-        firstFailure: { ...state.firstFailure },
-        firstTimingFailure: { ...state.firstTimingFailure },
-      };
-    }),
-    pairs: options.pairs,
+    flows: flowReports(),
+    pairs: pair,
+    ...(stop === undefined ? {} : { stop }),
     runs,
     speedChecks,
     ...(memory === undefined ? {} : { memory }),
     startTime,
   };
+}
+
+/** Diagnostic runs trace everything (C11): this much slower than a timing run, roughly. */
+export const DIAGNOSTIC_SLOWDOWN = 1.5;
+
+/**
+ * How long the rest of a run would take if it went on `morePairs` pairs (spec E7d): per
+ * measured flow, its median timing run (wall clock) × 2 sides × the extra pairs, plus the
+ * diagnostic runs (slower by DIAGNOSTIC_SLOWDOWN), plus the memory runs (a loop ≈ one run).
+ */
+export function estimateRemainingMs(input: {
+  /** Per measured flow: its median timing run, in ms. */
+  readonly runMs: ReadonlyMap<string, number>;
+  readonly morePairs: number;
+  /** Diagnostic runs per side and flow. */
+  readonly diagnosticRuns: number;
+  readonly memory?: { readonly flow: string; readonly runs: number; readonly loops: number };
+}): number {
+  let total = 0;
+  for (const ms of input.runMs.values()) {
+    total += ms * 2 * input.morePairs;
+    total += ms * 2 * input.diagnosticRuns * DIAGNOSTIC_SLOWDOWN;
+  }
+  const memoryRunMs = input.memory === undefined ? undefined : input.runMs.get(input.memory.flow);
+  if (input.memory !== undefined && memoryRunMs !== undefined) {
+    total += memoryRunMs * input.memory.loops * input.memory.runs * 2;
+  }
+  return total;
+}
+
+function median(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1
+    ? (sorted[mid] ?? 0)
+    : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
 }
 
 /**

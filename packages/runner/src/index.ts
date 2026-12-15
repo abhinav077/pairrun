@@ -12,6 +12,7 @@ export {
   calibrationStatus,
   type CalibrationStatus,
   type CompareRefsResult,
+  type RefCheckpoints,
   type CompareRefsSetup,
   type SelectionSummary,
 } from './compare-refs.js';
@@ -63,6 +64,8 @@ export {
 } from './query-log.js';
 export {
   DIAGNOSTIC_RUNS,
+  DIAGNOSTIC_SLOWDOWN,
+  estimateRemainingMs,
   FLAKY_SHARE,
   flowStatus,
   pairOrder,
@@ -70,6 +73,9 @@ export {
   RANDOM_SEED,
   appFetcher,
   runComparison,
+  type CheckpointChoice,
+  type CheckpointEvent,
+  type CheckpointOptions,
   type ComparisonOptions,
   type ComparisonResult,
   type FlowReport,
@@ -81,6 +87,8 @@ export {
   type Side,
   type SideTarget,
   type SpeedCheckRecord,
+  type StopInfo,
+  type StopReason,
 } from './run-loop.js';
 export {
   DEFAULT_STUDY,

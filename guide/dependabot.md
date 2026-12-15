@@ -2,6 +2,8 @@
 
 Dependency updates are a common cause of slowdowns: a bigger bundle, a slower ORM release, a polyfill that comes back. pairrun runs on their pull requests like on any other, with a few things worth knowing.
 
+Such a PR changes no line of your own code, so pairrun names the update itself: it reads the lockfile on both sides and says which package moved, for example "→ `package.json:14` _(likely)_: **chart.js 4.4.1 → 4.5.0**". When the package's code is on the problem's stack (it sent the request, threw the error or ran the query), the label is _in your diff_ or _called from your diff_; when a group PR bumps many packages and none shows on the stack, the comment names the first direct dependency and how many others there are.
+
 ## Dependabot
 
 Dependabot's PRs come from a branch in your repository, but GitHub treats their workflows much like a fork PR's: the token is read-only unless the workflow's `permissions:` asks for more, and only **Dependabot secrets** are available, not Actions secrets. pairrun works with that. The measure job only needs to read, and the report workflow (which runs from your default branch and asks for `pull-requests: write` and `statuses: write`) posts the comment and status.

@@ -558,7 +558,7 @@ export function analyzeRuns(
 }
 
 /** pairrun.yml's `thresholds` (lowercase names) as the analysis's floors. */
-function floorsFrom(thresholds: ThresholdFloors): Partial<Record<TimingMetricName, number>> {
+export function floorsFrom(thresholds: ThresholdFloors): Partial<Record<TimingMetricName, number>> {
   const floors: Partial<Record<TimingMetricName, number>> = {};
   if (thresholds.lcp !== undefined) floors.LCP = thresholds.lcp;
   if (thresholds.cls !== undefined) floors.CLS = thresholds.cls;

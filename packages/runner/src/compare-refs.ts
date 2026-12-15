@@ -814,7 +814,8 @@ export function noiseFromTip(
   ) {
     return { config };
   }
-  const { calibration: _old, ...rest } = config;
+  const rest: PairrunConfig = { ...config };
+  delete (rest as { calibration?: unknown }).calibration;
   return {
     config: {
       ...rest,

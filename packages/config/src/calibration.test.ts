@@ -86,7 +86,7 @@ describe('calibrationFingerprint (E9)', () => {
   it('changes when a flow file or the login file changes, or goes missing', () => {
     for (const path of Object.keys(FILES)) {
       expect(calibrationFingerprint(BASE, read({ ...FILES, [path]: 'edited' }))).not.toBe(base);
-      const { [path]: _gone, ...rest } = FILES;
+      const rest = Object.fromEntries(Object.entries(FILES).filter(([name]) => name !== path));
       expect(calibrationFingerprint(BASE, read(rest))).not.toBe(base);
     }
   });
@@ -98,7 +98,10 @@ describe('calibrationFingerprint (E9)', () => {
       `${BASE}noise:\n  browse:\n    lcp: "6%"\n${formatCalibrationKey(CALIBRATION)}\n`,
       `${BASE}run:\n  mode: quick\n  drafts: true\nignore: ["*.md"]\nartifacts:\n  retention_days: 3\n`,
       // Same settings, other order and style.
-      BASE.replace('  start: npm start\n  ready: /healthz', '  ready: "/healthz"\n  start: npm start'),
+      BASE.replace(
+        '  start: npm start\n  ready: /healthz',
+        '  ready: "/healthz"\n  start: npm start',
+      ),
     ];
     for (const text of same) expect(calibrationFingerprint(text, read())).toBe(base);
   });

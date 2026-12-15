@@ -33,6 +33,7 @@ import {
 import {
   analyzeComparison,
   TIMING_METRICS,
+  type AnalyzeComparisonOptions,
   type ComparisonAnalysis,
   type SampleRun,
   type TimingMetricName,
@@ -162,6 +163,12 @@ export interface NoiseReportOptions {
   readonly checkpoints?: readonly number[];
   /** Skip re-analysing verdicts (faster; the counts are then empty). */
   readonly skipVerdicts?: boolean;
+  /**
+   * Re-analyse the verdicts with this calibration and these floors, as a PR run with them in
+   * pairrun.yml would (E9c). Default: each comparison's own pairs and the default floors.
+   */
+  readonly noise?: AnalyzeComparisonOptions['noise'];
+  readonly floors?: AnalyzeComparisonOptions['floors'];
 }
 
 /** The spreads and verdicts of one cell: one comparison, one flow, one metric. */
@@ -201,7 +208,7 @@ export function noiseReport(
         options.skipVerdicts === true
           ? []
           : (options.checkpoints ?? REPORT_CHECKPOINTS).flatMap((n) => {
-              const counts = verdictCounts(members, n);
+              const counts = verdictCounts(members, n, options);
               return counts === undefined ? [] : [counts];
             }),
     };
@@ -438,7 +445,11 @@ function perComparison(
  * Flow statuses are the full run's: they're decided by the warm-ups, except "flaky", which a run
  * might have reached only later (rare in A/A).
  */
-function verdictCounts(members: readonly NoiseInput[], n: number): VerdictCounts | undefined {
+function verdictCounts(
+  members: readonly NoiseInput[],
+  n: number,
+  options: NoiseReportOptions = {},
+): VerdictCounts | undefined {
   const analyses: ComparisonAnalysis[] = [];
   for (const input of members) {
     const samples: SampleRun[] = input.runs.flatMap((r) =>
@@ -461,6 +472,8 @@ function verdictCounts(members: readonly NoiseInput[], n: number): VerdictCounts
         seed: `${input.machine} ${input.study} ${String(n)}`,
         flows: input.flows,
         dropPairs: input.droppedPairsAt?.(n) ?? input.droppedPairs.filter((d) => d.pair < n),
+        ...(options.noise === undefined ? {} : { noise: options.noise }),
+        ...(options.floors === undefined ? {} : { floors: options.floors }),
       }),
     );
   }

@@ -36,11 +36,13 @@ export function replaceCalibration(
   if (isMap(doc.contents)) {
     for (const pair of doc.contents.items) {
       if (!isScalar(pair.key) || !REPLACED_KEYS.has(String(pair.key.value))) continue;
-      const offset = pair.key.range?.[0];
-      if (offset === undefined) continue;
+      const [offset] = pair.key.range;
       const keyLine = counter.linePos(offset).line - 1;
       const header = OWN_HEADERS[String(pair.key.value)] ?? '';
-      removed.push({ start: ownHeaderStart(lines, keyLine, header), end: blockEnd(lines, keyLine) });
+      removed.push({
+        start: ownHeaderStart(lines, keyLine, header),
+        end: blockEnd(lines, keyLine),
+      });
     }
   }
   removed.sort((a, b) => a.start - b.start);

@@ -60,6 +60,20 @@ describe('normalizeUrl', () => {
     expect(key('/assets/index-BX2s3k9q.js')).toBe('/assets/:hash.js');
     expect(key('/static/css/main.2c79e2a6.css')).toBe('/static/css/main.:hash.css');
     expect(key('/fonts/inter.a5b6c7d8e9.woff2')).toBe('/fonts/inter.:hash.woff2');
+    // Rollup and Vite: 8 characters, often without a digit (found in the M13 replay of actual).
+    expect(key('/static/js/AutomaticSyncSettings.BIJDcSPN.chunk.js')).toBe(
+      '/static/js/AutomaticSyncSettings.:hash.chunk.js',
+    );
+    expect(key('/assets/index-BIJDcSPN.js')).toBe('/assets/:hash.js');
+    expect(key('/assets/index-qWERtyUi.css')).toBe('/assets/:hash.css');
+  });
+
+  it('keeps TitleCase and camelCase words of 8 letters', () => {
+    const key = (path: string): string => normalizeUrl(`http://app.test${path}`, 'http://app.test');
+    expect(key('/assets/PageView.js')).toBe('/assets/PageView.js');
+    expect(key('/assets/useState.js')).toBe('/assets/useState.js');
+    expect(key('/assets/Settings.css')).toBe('/assets/Settings.css');
+    expect(key('/assets/settings-PageView.js')).toBe('/assets/settings-PageView.js');
   });
 
   it('keeps readable names, even with numbers in them', () => {

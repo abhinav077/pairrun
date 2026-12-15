@@ -786,11 +786,20 @@ describe('dependency bumps (F10)', () => {
     expect(bumpCause(f, withOwn, [step({ step: 'home', packages: ['chart.js'] })])).toEqual(
       chartCause('likely'),
     );
-    // A render-blocking file follows the same rule.
+    // A render-blocking file is a request: where its address is written, then the same rule.
     const blocking = finding({ type: 'render-blocking', subject: 'GET /chart.css' });
     expect(bumpCause(blocking, withOwn, [step({ step: 'home', packages: ['chart.js'] })])).toEqual(
       chartCause('likely'),
     );
+    const imported = diffOf(
+      fileDiff('examples/shop/src/app/layout.tsx', { 10: "import './chart.css';" }),
+    );
+    expect(bumpCause(blocking, imported, [step({ step: 'home' })])).toEqual({
+      file: 'examples/shop/src/app/layout.tsx',
+      line: 10,
+      label: 'in-diff',
+      how: 'url',
+    });
     // Loaded in another step: nothing.
     expect(bumpCause(f, withOwn, [step({ step: 'cart', packages: ['chart.js'] })])).toBe(undefined);
     // Own changed code that ran in the step comes first.

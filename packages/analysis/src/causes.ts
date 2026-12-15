@@ -321,7 +321,6 @@ function packageStacks(
     case 'new-domain':
       return ofRequests((r) => r.host === finding.subject);
     case 'transfer-size':
-    case 'render-blocking':
       return [];
     default:
       return ofRequests((r) => r.key === finding.subject);
@@ -445,7 +444,6 @@ class CauseFinder {
       case 'new-domain':
         return this.#request(undefined, finding.subject, steps, runs, finding.step);
       case 'transfer-size':
-      case 'render-blocking':
         return this.fromRan(runs, finding.step);
       default:
         return this.#request(finding.subject, undefined, steps, runs, finding.step);

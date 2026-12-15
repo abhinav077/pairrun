@@ -9,8 +9,9 @@
  *   project. Either way the project is rewritten so the two sides share
  *   nothing: no ports, volumes, container names or images (compose.ts);
  * - seed its database once; after the saved login, copy it to a template (A4);
- * - around every run: unfreeze it, reset the database from the template, send
- *   one warm-up request (C5), and freeze it again afterwards (C10).
+ * - around every run: unfreeze it, reset the database from the template and any
+ *   other service pairrun.yml's `app.reset` names, send one warm-up request (C5,
+ *   C5b), and freeze it again afterwards (C10).
  *
  * Everything it starts is added to the comparison's cleanup as soon as it
  * exists, so a failure or Ctrl-C still stops it.
@@ -135,6 +136,8 @@ export interface DatabaseProbe {
 const BUILD_TIMEOUT_MS = 30 * 60_000;
 /** Longest a seed may take. */
 const SEED_TIMEOUT_MS = 10 * 60_000;
+/** Longest one service's reset command (`app.reset`, C5b) may take before a run. */
+const RESET_TIMEOUT_MS = 30_000;
 /** Longest `docker compose up` may take, including pulling images on a fresh machine. */
 const UP_TIMEOUT_SEC = 300;
 /** Postgres's port inside its container, unless the service sets PGPORT. */
@@ -150,6 +153,8 @@ export class AppSide {
   #database: DatabaseSnapshots | undefined;
   #databaseUrl: string | undefined;
   #url: string | undefined;
+  /** With plain commands, the port the app listens on (`$PORT`), once it has started. */
+  #port: number | undefined;
   #appContainers: readonly string[] = [];
   #serviceContainers: readonly string[] = [];
   #warnings: readonly string[] = [];
@@ -227,6 +232,15 @@ export class AppSide {
         'start',
         `pairrun.yml: app.database.service is "${database}", but ${file} has no such service (it has: ${serviceNames(model)})`,
       );
+    }
+    for (const service of Object.keys(app.reset ?? {})) {
+      if (model.services[service] === undefined) {
+        throw new AppStageError(
+          this.side,
+          'start',
+          `pairrun.yml: app.reset names "${service}", but ${file} has no such service (it has: ${serviceNames(model)})`,
+        );
+      }
     }
     if (app.mode === 'compose' && model.services[app.service] === undefined) {
       throw new AppStageError(
@@ -322,6 +336,7 @@ export class AppSide {
     }
 
     const port = await freePort();
+    this.#port = port;
     const cpus = this.#options.study?.cpus;
     const child = startProcess(cpus === undefined ? app.start : onCpus(cpus, app.start), {
       cwd: appDir,
@@ -345,7 +360,11 @@ export class AppSide {
     }
   }
 
-  /** Runs `app.seed` once (A4): on this machine with plain commands, in the app's container with Compose. */
+  /**
+   * Runs `app.seed` once (A4): on this machine with plain commands, in the app's container with
+   * Compose. The app is up by then, so with plain commands the seed gets `$PORT` too (A4b) and
+   * can fill the app through its own API.
+   */
   async seed(): Promise<void> {
     const { app, appDir } = this.#options;
     if (app.seed === undefined) return;
@@ -355,7 +374,10 @@ export class AppSide {
       } else {
         await runCommand(app.seed, {
           cwd: appDir,
-          env: this.#appEnv(),
+          env: {
+            ...this.#appEnv(),
+            ...(this.#port === undefined ? {} : { PORT: String(this.#port) }),
+          },
           timeoutMs: SEED_TIMEOUT_MS,
           ...this.#signal(),
         });
@@ -515,7 +537,10 @@ export class AppSide {
     return [];
   }
 
-  /** Unfreeze, reset the database, then one warm-up request through the app (C5, C10). */
+  /**
+   * Unfreeze, reset the database and the services `app.reset` names, then one warm-up request
+   * through the app (C5, C5b, C10).
+   */
   async #beforeRun(): Promise<{ readonly resetMs?: number }> {
     // Without pausing between runs (a noise study setting), the app is still frozen during the
     // reset (C5), so the reset is the same either way.
@@ -523,11 +548,37 @@ export class AppSide {
     // Before the reset, so a follower that had to be started again has that time to attach.
     this.#keepQueryLog();
     await unpauseContainers(this.#serviceContainers);
-    const resetMs = await this.#database?.reset();
+    const databaseMs = await this.#database?.reset();
+    const servicesMs = await this.#resetServices();
     this.#process?.resume();
     await unpauseContainers(this.#appContainers);
     await this.#warmUpRequest();
-    return resetMs === undefined ? {} : { resetMs };
+    if (databaseMs === undefined && servicesMs === undefined) return {};
+    return { resetMs: (databaseMs ?? 0) + (servicesMs ?? 0) };
+  }
+
+  /**
+   * Runs each `app.reset` command in its service's container (C5b), one after the other, while
+   * the app is still frozen. Returns how long they took, or undefined when there are none. A
+   * failing command is a pairrun error, not the PR's: it throws a plain Error, which the run
+   * loop doesn't catch.
+   */
+  async #resetServices(): Promise<number | undefined> {
+    const commands = Object.entries(this.#options.app.reset ?? {});
+    if (commands.length === 0) return undefined;
+    const started = performance.now();
+    for (const [service, command] of commands) {
+      try {
+        await this.#compose().exec(service, command, { timeoutMs: RESET_TIMEOUT_MS });
+      } catch (error) {
+        const tail = error instanceof ComposeError ? error.tail.slice(-10) : [];
+        const output = tail.map((line) => `\n  │ ${line}`).join('');
+        throw new Error(
+          `pairrun: the ${this.side} side's reset of "${service}" (app.reset) failed: ${describe(error)}${output}`,
+        );
+      }
+    }
+    return performance.now() - started;
   }
 
   async #afterRun(): Promise<void> {

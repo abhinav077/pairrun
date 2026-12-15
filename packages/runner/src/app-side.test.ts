@@ -463,6 +463,108 @@ createServer((request, response) => response.end('ok')).listen(Number(process.en
     expect(readdirSync(workDir)).toEqual([]);
   });
 
+  describe('the seed and app.reset (A4b, C5b)', () => {
+    const SERVER = `import { writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+createServer((request, response) => {
+  if (request.url === '/seeded') writeFileSync('seeded', 'yes');
+  response.end('ok');
+}).listen(Number(process.env.PORT));
+`;
+    // Without $PORT the address is http://localhost:undefined/seeded, and fetch throws.
+    const SEED = `const response = await fetch(\`http://localhost:\${process.env.PORT}/seeded\`);
+if (!response.ok) process.exit(1);
+`;
+    const SERVICES = `services:
+  cache:
+    image: alpine
+    command: ${SLEEPER}
+`;
+
+    it("gives the seed the app's $PORT, and runs each reset before every run", async () => {
+      const { side, cleanup, log, appDir, workDir } = makeSide(
+        commandsApp({
+          start: 'node server.mjs',
+          seed: 'node seed.mjs',
+          services: 'docker-compose.services.yml',
+          reset: { cache: 'echo reset >> /tmp/resets' },
+        }),
+        { 'server.mjs': SERVER, 'seed.mjs': SEED, 'docker-compose.services.yml': SERVICES },
+      );
+      try {
+        await side.prepare();
+        await side.start();
+        await side.seed();
+        expect(existsSync(join(appDir, 'seeded'))).toBe(true);
+        await side.snapshot();
+        const target = side.target();
+        for (let run = 0; run < 2; run += 1) {
+          const { resetMs } = (await target.beforeRun?.()) ?? {};
+          expect(resetMs).toBeGreaterThanOrEqual(0);
+          await target.afterRun?.();
+        }
+        // Read while the side runs: afterRun froze it, so unfreeze it first, as a run would.
+        await target.beforeRun?.();
+        const project = new ComposeProject(
+          projects.at(-1) ?? '',
+          join(workDir, 'pr.compose.json'),
+          {
+            cwd: workDir,
+            env: process.env,
+          },
+        );
+        const { tail } = await project.exec('cache', 'wc -l < /tmp/resets');
+        expect(tail.join('').trim()).toBe('3');
+      } finally {
+        await cleanup.runAll();
+      }
+      expect(log).toEqual([]);
+    });
+
+    it("says which services there are when app.reset names one the file doesn't have", async () => {
+      const { side, cleanup } = makeSide(
+        commandsApp({
+          services: 'docker-compose.services.yml',
+          reset: { redis: 'redis-cli FLUSHALL' },
+        }),
+        { 'docker-compose.services.yml': SERVICES },
+      );
+      try {
+        const error = await rejection(side.prepare());
+        expect(error).toBeInstanceOf(AppStageError);
+        expect(error).toMatchObject({ side: 'pr', stage: 'start' });
+        expect(String(error)).toMatch(
+          /app\.reset names "redis", but docker-compose\.services\.yml has no such service \(it has: cache\)/,
+        );
+      } finally {
+        await cleanup.runAll();
+      }
+    });
+
+    it("makes a failing reset pairrun's error, not the side's", async () => {
+      const { side, cleanup } = makeSide(
+        commandsApp({
+          start: 'node server.mjs',
+          services: 'docker-compose.services.yml',
+          reset: { cache: 'echo cannot reset; exit 3' },
+        }),
+        { 'server.mjs': SERVER, 'docker-compose.services.yml': SERVICES },
+      );
+      try {
+        await side.prepare();
+        await side.start();
+        await side.snapshot();
+        const error = await rejection(side.target().beforeRun?.() ?? Promise.resolve());
+        expect(error).toBeInstanceOf(Error);
+        expect(error).not.toBeInstanceOf(AppStageError);
+        expect(String(error)).toMatch(/the pr side's reset of "cache" \(app\.reset\) failed/);
+        expect(String(error)).toMatch(/cannot reset/);
+      } finally {
+        await cleanup.runAll();
+      }
+    });
+  });
+
   it("stops waiting soon when the app's container stops, instead of after 120 s", async () => {
     const { side, cleanup, log } = makeSide(composeApp(), {
       'docker-compose.yml': `services:

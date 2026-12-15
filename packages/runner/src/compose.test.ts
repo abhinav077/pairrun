@@ -34,12 +34,14 @@ import {
   composeVersion,
   hideStatements,
   imageCommand,
+  imageEnvironment,
   isolateModel,
   loadComposeModel,
   parseImageCommand,
   pauseContainers,
   unpauseContainers,
   withBuildCache,
+  withImageNodeOptions,
   withQuerySource,
   type ComposeModel,
   type ComposeService,
@@ -470,6 +472,33 @@ describe('withQuerySource (F1b)', () => {
   });
 });
 
+describe('withImageNodeOptions (F1b)', () => {
+  const model = withQuerySource(
+    { services: { web: { image: 'pairrun-x-web' }, db: { image: 'postgres' } } },
+    'web',
+    '/work/preload/query-source.cjs',
+  );
+
+  it("keeps the image's own NODE_OPTIONS before the preload", () => {
+    const next = withImageNodeOptions(model, 'web', [
+      'PATH=/usr/bin',
+      'NODE_OPTIONS=--max-old-space-size=4096',
+    ]);
+    expect(next.services['web']?.environment?.['NODE_OPTIONS']).toBe(
+      '--max-old-space-size=4096 --require /pairrun/query-source.cjs',
+    );
+    expect(next.services['web']?.volumes).toEqual(model.services['web']?.volumes);
+    expect(next.services['db']).toBe(model.services['db']);
+  });
+
+  it('changes nothing when the image sets no NODE_OPTIONS, or an empty one', () => {
+    expect(withImageNodeOptions(model, 'web', ['PATH=/usr/bin'])).toBe(model);
+    expect(withImageNodeOptions(model, 'web', ['NODE_OPTIONS= '])).toBe(model);
+    expect(withImageNodeOptions(model, 'web', [])).toBe(model);
+    expect(withImageNodeOptions(model, 'missing', ['NODE_OPTIONS=--x'])).toBe(model);
+  });
+});
+
 describe('withBuildCache (C1)', () => {
   const model: ComposeModel = {
     services: {
@@ -827,6 +856,15 @@ describe.skipIf(process.platform === 'win32')('talking to docker (a stand-in doc
     expect(await imageCommand('scratchy', fakeEnv('print', 'null'))).toEqual([]);
     // The image isn't on this machine: docker fails.
     expect(await imageCommand('missing', fakeEnv('fail'))).toBeUndefined();
+  });
+
+  it("reads an image's environment, and gives undefined when docker can't say", async () => {
+    expect(
+      await imageEnvironment('web:1', fakeEnv('print', '["PATH=/bin","NODE_OPTIONS=--x"]')),
+    ).toEqual(['PATH=/bin', 'NODE_OPTIONS=--x']);
+    expect(lastArgs()).toEqual(['image', 'inspect', '--format', '{{json .Config.Env}}', 'web:1']);
+    expect(await imageEnvironment('bare', fakeEnv('print', 'null'))).toEqual([]);
+    expect(await imageEnvironment('missing', fakeEnv('fail'))).toBeUndefined();
   });
 
   it("passes exec's environment variables as -e options", async () => {

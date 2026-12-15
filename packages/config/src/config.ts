@@ -55,6 +55,11 @@ export interface PairrunConfig {
     /** Default 'none'. */
     readonly profile: 'none' | 'mid-phone';
   };
+  /**
+   * From `test_id_attribute` (B1b): the attribute `getByTestId` matches in flows, like the
+   * app's own Playwright config sets it. Undefined: Playwright's default, `data-testid`.
+   */
+  readonly testIdAttribute?: string;
   /** When to post a PR comment (G13). Default 'changes'. */
   readonly comment: 'changes' | 'always' | 'never';
   /** `on`/`off` or true/false in the file (G6). Default false. */
@@ -93,6 +98,12 @@ interface AppCommon {
   };
   /** Names of environment variables the app needs (I5). Default none. */
   readonly secrets: readonly string[];
+  /**
+   * From `reset` (C5b): Compose service name → a shell command run in that service's
+   * container before every run, right after the database reset (a Redis `FLUSHALL`, say).
+   * Left out when the file has none: only the database is reset.
+   */
+  readonly reset?: Readonly<Record<string, string>>;
 }
 
 /** Plain commands (spec A9): `app.start` is set. */
@@ -213,6 +224,7 @@ const TOP_KEYS = [
   'blocking',
   'ignore',
   'artifacts',
+  'test_id_attribute',
 ] as const;
 const APP_KEYS = [
   'build',
@@ -225,6 +237,7 @@ const APP_KEYS = [
   'seed',
   'secrets',
   'database',
+  'reset',
 ] as const;
 const DATABASE_KEYS = ['service', 'url_env', 'queries'] as const;
 const FLOW_KEYS = ['file', 'url', 'memory'] as const;
@@ -273,6 +286,9 @@ const COMMANDS_ONLY = [
 const MAX_TYPO_EDITS = 2;
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** An HTML attribute name as people write them: data-test, data-qa, qa_id, x:id. */
+const ATTRIBUTE_NAME = /^[A-Za-z_:][A-Za-z0-9_:.-]*$/;
+const ATTRIBUTE = 'an HTML attribute name, like data-test (letters, digits, -, _, : and .)';
 const HOST_PATTERN = /^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)*$/;
 
 // What each kind of value must be, as the start of "must be …" messages.
@@ -520,6 +536,7 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
   const blocking = readBlocking(r, top.get('blocking')) ?? false;
   const ignore = readIgnore(r, top.get('ignore')) ?? [...DEFAULT_IGNORE];
   const artifacts = readArtifacts(r, top.get('artifacts'));
+  const testIdAttribute = readAttributeName(r, top.get('test_id_attribute'));
 
   if (version === undefined || app === undefined || flows === undefined) return undefined;
   return {
@@ -535,6 +552,7 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
     blocking,
     ignore,
     artifacts,
+    ...(testIdAttribute === undefined ? {} : { testIdAttribute }),
     notes: notesFor(run),
   };
 }
@@ -575,12 +593,49 @@ function readApp(r: Reader, entry: Entry | undefined): AppConfig | undefined {
 function readAppCommon(r: Reader, app: AppFields): AppCommon {
   const seed = r.text(app.get('seed'), 'a shell command, like npm run seed');
   const database = readDatabase(r, app.get('database'));
+  const reset = readReset(r, app.get('reset'), database?.service);
   return {
     ready: readAppPath(r, app.get('ready'), '/healthz') ?? DEFAULT_READY,
     ...(seed === undefined ? {} : { seed }),
     ...(database === undefined ? {} : { database }),
     secrets: readEnvNames(r, app.get('secrets')) ?? [],
+    ...(hasKeys(reset) ? { reset } : {}),
   };
+}
+
+/**
+ * `app.reset` (C5b): service name → shell command. Whether the service exists is checked
+ * when the Compose file is read; here only what the file alone can tell.
+ */
+function readReset(
+  r: Reader,
+  entry: Entry | undefined,
+  databaseService: string | undefined,
+): Record<string, string> {
+  if (entry === undefined || isEmpty(entry.value)) return {};
+  const node = entry.value;
+  const expected = 'a mapping of Compose service names to commands, like redis: redis-cli FLUSHALL';
+  if (!isMap(node)) {
+    r.wrongValue(entry, expected);
+    return {};
+  }
+  const reset: Record<string, string> = {};
+  for (const pair of node.items) {
+    const service = keyName(pair.key);
+    const item: Entry = { path: joinPath(entry.path, service), at: pair.key, value: pair.value };
+    const command = r.text(item, 'a shell command, like redis-cli FLUSHALL');
+    if (command === undefined) continue;
+    if (service === databaseService) {
+      r.report(
+        item.path,
+        'names the database service, which pairrun already resets from its template before every run: leave it out',
+        pair.key,
+      );
+      continue;
+    }
+    reset[service] = command;
+  }
+  return reset;
 }
 
 function readCommandsApp(
@@ -609,6 +664,15 @@ function readCommandsApp(
       database.path,
       'needs app.services: the Compose file that runs the database, like services: docker-compose.db.yml',
       database.at,
+    );
+  }
+  const resetEntry = app.get('reset');
+  if (resetEntry !== undefined && servicesEntry === undefined && common.reset !== undefined) {
+    // With plain commands, the services to reset run from app.services.
+    r.report(
+      resetEntry.path,
+      'needs app.services: the Compose file that runs the services to reset, like services: docker-compose.services.yml',
+      resetEntry.at,
     );
   }
   // Read only so a wrong value is still caught: pairrun picks the ports itself.
@@ -650,6 +714,14 @@ function readComposeApp(
     'is required with app.compose: give the port the app listens on inside its container, like port: 3000',
   );
   const port = r.wholeNumber(portEntry, 1, 65_535);
+  const resetEntry = app.get('reset');
+  if (service !== undefined && common.reset?.[service] !== undefined && resetEntry !== undefined) {
+    r.report(
+      joinPath(resetEntry.path, service),
+      "names the app's own service: pairrun keeps the app running between runs, so reset its backing services instead",
+      resetEntry.at,
+    );
+  }
   if (compose === undefined || service === undefined || port === undefined) return undefined;
   return { mode: 'compose', ...common, compose, service, port };
 }
@@ -668,6 +740,15 @@ function readDatabase(r: Reader, entry: Entry | undefined): AppCommon['database'
   const urlEnv = readEnvName(r, database.get('url_env')) ?? DEFAULT_URL_ENV;
   const queries = r.flag(database.get('queries')) ?? true;
   return service === undefined ? undefined : { service, urlEnv, queries };
+}
+
+function readAttributeName(r: Reader, entry: Entry | undefined): string | undefined {
+  if (entry === undefined) return undefined;
+  const text = r.text(entry, ATTRIBUTE);
+  if (text === undefined) return undefined;
+  if (ATTRIBUTE_NAME.test(text)) return text;
+  r.wrongValue(entry, ATTRIBUTE);
+  return undefined;
 }
 
 function readEnvNames(r: Reader, entry: Entry | undefined): string[] | undefined {
@@ -1029,6 +1110,10 @@ function joinOr(words: readonly string[]): string {
 
 function isOneOf<T extends string>(value: unknown, choices: readonly T[]): value is T {
   return choices.some((choice) => choice === value);
+}
+
+function hasKeys(record: object): boolean {
+  return Object.keys(record).length > 0;
 }
 
 function isDefined<T>(value: T | undefined): value is T {

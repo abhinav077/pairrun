@@ -610,7 +610,7 @@ describe('parseConfig: unknown and missing keys', () => {
 
   it('lists the known keys when nothing is close', () => {
     expect(problems(file(...MINIMAL, 'colour: blue'))).toEqual([
-      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, noise, run, comment, blocking, ignore, artifacts)',
+      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, noise, run, comment, blocking, ignore, artifacts, test_id_attribute)',
     ]);
   });
 
@@ -941,6 +941,108 @@ describe('parseConfig: blocking and notes', () => {
     expect(problems(text)).toEqual([
       'pairrun.yml:7:5: flows[1] has memory: true, like flows[0]: mark one flow only',
       "pairrun.yml:10:13: flows[2].memory can't be true on a url flow: the memory check loops a flow through the app's own links, so mark a flow file",
+    ]);
+  });
+});
+
+describe('parseConfig: app.reset (C5b) and test_id_attribute (B1b)', () => {
+  const COMMANDS_WITH_SERVICES = [
+    'version: 1',
+    'app:',
+    '  start: npm start',
+    '  services: docker-compose.services.yml',
+  ];
+
+  it('reads a reset command per service', () => {
+    const config = parseConfig(
+      file(
+        ...COMMANDS_WITH_SERVICES,
+        '  reset:',
+        '    redis: redis-cli FLUSHALL',
+        '    "search index": curl -X DELETE localhost:9200/_all',
+        'flows: [a.spec.ts]',
+      ),
+    );
+    expect(config.app.reset).toStrictEqual({
+      redis: 'redis-cli FLUSHALL',
+      'search index': 'curl -X DELETE localhost:9200/_all',
+    });
+  });
+
+  it('leaves reset out when the file has none, or an empty one', () => {
+    expect(parseConfig(file(...MINIMAL)).app.reset).toBeUndefined();
+    const empty = parseConfig(file(...COMMANDS_WITH_SERVICES, '  reset:', 'flows: [a.spec.ts]'));
+    expect(empty.app.reset).toBeUndefined();
+  });
+
+  it('reads reset in Compose mode too', () => {
+    const config = parseConfig(
+      file(
+        'version: 1',
+        'app:',
+        '  compose: docker-compose.yml',
+        '  service: web',
+        '  port: 3000',
+        '  reset: { redis: redis-cli FLUSHALL }',
+        'flows: [a.spec.ts]',
+      ),
+    );
+    expect(config.app.reset).toStrictEqual({ redis: 'redis-cli FLUSHALL' });
+  });
+
+  it('needs app.services with plain commands', () => {
+    expect(
+      problems(
+        file('version: 1', 'app:', '  start: npm start', '  reset: { redis: x }', 'flows: [a]'),
+      ),
+    ).toEqual([
+      'pairrun.yml:4:3: app.reset needs app.services: the Compose file that runs the services to reset, like services: docker-compose.services.yml',
+    ]);
+  });
+
+  it("refuses the database's service, the app's own service and commands that aren't text", () => {
+    expect(
+      problems(
+        file(
+          ...COMMANDS_WITH_SERVICES,
+          '  database: { service: db }',
+          '  reset:',
+          '    db: psql -c "truncate x"',
+          '    redis: [redis-cli, FLUSHALL]',
+          'flows: [a.spec.ts]',
+        ),
+      ),
+    ).toEqual([
+      'pairrun.yml:7:5: app.reset.db names the database service, which pairrun already resets from its template before every run: leave it out',
+      'pairrun.yml:8:12: app.reset.redis must be a shell command, like redis-cli FLUSHALL, not a list',
+    ]);
+    expect(
+      problems(
+        file(
+          'version: 1',
+          'app:',
+          '  compose: docker-compose.yml',
+          '  service: web',
+          '  port: 3000',
+          '  reset: { web: rm -rf /tmp/cache }',
+          'flows: [a.spec.ts]',
+        ),
+      ),
+    ).toEqual([
+      "pairrun.yml:6:3: app.reset.web names the app's own service: pairrun keeps the app running between runs, so reset its backing services instead",
+    ]);
+    expect(problems(file(...COMMANDS_WITH_SERVICES, '  reset: FLUSHALL', 'flows: [a]'))).toEqual([
+      'pairrun.yml:5:10: app.reset must be a mapping of Compose service names to commands, like redis: redis-cli FLUSHALL, not "FLUSHALL"',
+    ]);
+  });
+
+  it('reads test_id_attribute, and refuses what is not an attribute name', () => {
+    expect(parseConfig(file(...MINIMAL)).testIdAttribute).toBeUndefined();
+    expect(parseConfig(file(...MINIMAL, 'test_id_attribute: data-test')).testIdAttribute).toBe(
+      'data-test',
+    );
+    expect(problems(file(...MINIMAL, 'test_id_attribute: "data test"'))).toEqual([
+      'pairrun.yml:6:20: test_id_attribute must be an HTML attribute name, like data-test (letters, digits, -, _, : and .), not "data test"',
     ]);
   });
 });

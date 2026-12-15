@@ -83,6 +83,14 @@
               "type": "boolean"
             }
           }
+        },
+        "reset": {
+          "description": "Other Compose services to reset before every run, each with a shell command run in its container, like redis: redis-cli FLUSHALL. The database is already reset; the app's own service can't be.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "oneOf": [
@@ -90,7 +98,7 @@
           "title": "Plain commands",
           "required": ["start"],
           "not": { "anyOf": [{ "required": ["compose"] }, { "required": ["service"] }] },
-          "dependencies": { "database": ["services"] }
+          "dependencies": { "database": ["services"], "reset": ["services"] }
         },
         {
           "title": "Docker Compose",
@@ -249,6 +257,11 @@
       "description": "File patterns whose changes never need a run. Default: Markdown files, docs/ and test files.",
       "type": "array",
       "items": { "type": "string", "minLength": 1 }
+    },
+    "test_id_attribute": {
+      "description": "The attribute getByTestId matches in flows, like testIdAttribute in your Playwright config. Default data-testid.",
+      "type": "string",
+      "pattern": "^[A-Za-z_:][A-Za-z0-9_:.-]*$"
     },
     "artifacts": {
       "type": "object",

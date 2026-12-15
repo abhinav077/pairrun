@@ -214,17 +214,32 @@ jobs:
           base-url: http://localhost:3001
           pr-url: http://localhost:3002
           flow: examples/test-page/flow.ts
-          pairs: '10'
+          # No pairs: checkpoints (M15, E7b), with the time budget from the job's timeout.
+          job-timeout-minutes: '20'
           memory: 'false'
           artifact-suffix: '-urls'
-      - name: Two-URL mode found the slow image
+      - name: Two-URL mode found the slow image, and stopped at the first checkpoint
         env:
           OUTCOME: ${{ steps.urls.outputs.outcome }}
           DIR: ${{ steps.urls.outputs.result-dir }}
+          REPORT: ${{ steps.urls.outputs.report-file }}
         run: |
           echo "outcome=$OUTCOME"
           [ "$OUTCOME" = regression ]
-          jq --exit-status '.mode == "urls"' "$DIR/result.json"
+          jq '{pairs, stop}' "$DIR/result.json"
+          # 300 ms on a tiny page is decided at 20 pairs, even with p < 0.001 (E7b).
+          jq --exit-status '
+            .mode == "urls" and .pairs == 20
+            and .stop == {reason: "all-decided", checkedAt: [20], checkpoints: [20, 30, 40], undecided: []}
+          ' "$DIR/result.json"
+          grep --quiet 'checked at 20: every blocking metric decided' "$DIR/comment.md"
+          node --input-type=module --eval '
+            import { readFileSync } from "node:fs";
+            import { parseReport } from "./packages/action/dist/report-schema.js";
+            const parsed = parseReport(readFileSync(process.env.REPORT));
+            if (!parsed.ok) { console.error(parsed.detail); process.exit(1); }
+            if (parsed.report.context?.stop?.reason !== "all-decided") process.exit(1);
+          '"
 
   # M17 (G16, E9): the calibration steps without GitHub's PR API. The check step
   # of ./calibrate on a repo with no calibration, then real A/A comparisons
@@ -394,15 +409,23 @@ jobs:
             and .findings == []
             and .memory.flow == "browse" and .memory.pairs == 5 and .memory.verdict != "warning"
           ' aa.json
-      - name: The planted slow image is a regression
+      # No --pairs: checkpoints (E7b), the private ones (16, 24) to keep CI short. The slow
+      # image must be caught at a checkpoint, with p < 0.001 if that's before the last one.
+      - name: The planted slow image is a regression, found at a checkpoint
         run: |
           set +e
-          pnpm --silent pairrun compare --base HEAD --pr slow-image --config "$CONFIG" --pairs 8 --no-memory --json > slow.json
+          pnpm --silent pairrun compare --base HEAD --pr slow-image --config "$CONFIG" --private --time-budget 30 --no-memory --json > slow.json
           code=$?
           set -e
           echo "pairrun exited with $code"
-          jq '{outcome, appFailure, flowIssues, results: [.results[] | {flow, metric, verdict}]}' slow.json
+          jq '{outcome, pairs, stop, appFailure, flowIssues, results: [.results[] | {flow, metric, verdict}]}' slow.json
           [ "$code" -eq 1 ]
+          jq --exit-status '
+            (.pairs == 16 or .pairs == 24)
+            and .stop.checkpoints == [16, 24]
+            and .stop.checkedAt[-1] == .pairs
+            and (.stop.reason | IN("all-decided", "last-checkpoint", "time-cap"))
+          ' slow.json
           # The PR's app ran, and the regression found is the slow image: LCP on the browse flow.
           jq '[.results[] | select(.cause) | {flow, metric, cause}]' slow.json
           jq --exit-status '

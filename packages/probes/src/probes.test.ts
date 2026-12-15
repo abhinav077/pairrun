@@ -53,6 +53,16 @@ describe('normalizeUrl', () => {
     expect(key('/_next/static/chunks/00-djd4mh0jgh.js')).toBe('/_next/static/chunks/:hash.js');
     // In the chunk folder even a name without a digit is a hash.
     expect(key('/_next/static/chunks/abcdefghijklm.js')).toBe('/_next/static/chunks/:hash.js');
+    // Turbopack names can hold `.` and `~` (found in the M13 replay of umami, Next.js 16).
+    expect(key('/_next/static/chunks/0diix~9.qmbns.js')).toBe('/_next/static/chunks/:hash.js');
+    expect(key('/_next/static/chunks/0c.nh.vd9vd.b.js')).toBe('/_next/static/chunks/:hash.js');
+    expect(key('/_next/static/chunks/0vwfhvspeag7..css')).toBe('/_next/static/chunks/:hash.css');
+    expect(key('/_next/static/chunks/turbopack-13onn346x1t_..js')).toBe(
+      '/_next/static/chunks/:hash.js',
+    );
+    expect(key('/_next/static/chunks/0c.nh.vd9vd.b.js.map')).toBe(
+      '/_next/static/chunks/:hash.js.map',
+    );
     expect(key('/_next/static/idy1PIyO_OvebnhH4TjyX/_buildManifest.js')).toBe(
       '/_next/static/:hash/_buildManifest.js',
     );

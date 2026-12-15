@@ -53,10 +53,17 @@ export function requestKey(method: string, url: string, appOrigin?: string): str
 function hashedName(segment: string, chunk: boolean): string {
   const parts = segment.split('.');
   if (parts.length < 2) return looksLikeHash(segment) ? ':hash' : segment;
+  if (chunk && parts[0] !== '') {
+    // Turbopack's names may hold dots themselves (`0diix~9.qmbns.js`,
+    // `0vwfhvspeag7..css`), so everything before the extension is the hash.
+    const extension =
+      parts.at(-1) === 'map' && parts.length > 2 ? parts.slice(-2) : parts.slice(-1);
+    return [':hash', ...extension].join('.');
+  }
   return parts
     .map((part, index) => {
       if (index === parts.length - 1) return part;
-      return (chunk && index === 0 && part !== '') || looksLikeHash(part) ? ':hash' : part;
+      return looksLikeHash(part) ? ':hash' : part;
     })
     .join('.');
 }

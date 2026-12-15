@@ -23,6 +23,13 @@ export {
   type TimingResult,
 } from './analyze-comparison.js';
 export {
+  checkpointDecision,
+  metricName,
+  noiseTooHighNote,
+  type CheckpointDecision,
+  type StopReason,
+} from './checkpoint.js';
+export {
   CHECKPOINTS,
   DEFAULT_FLOORS,
   DEFAULT_PAIRS,

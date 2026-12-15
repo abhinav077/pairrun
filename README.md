@@ -60,6 +60,24 @@ blocking: off # warn-only until you've measured the noise
 
 To run the whole app with Docker Compose, use `compose: docker-compose.yml`, `service: web` and `port: 3000` instead of `build`, `start` and `services`. Editors autocomplete every key from [the JSON Schema](schema/pairrun.schema.json); `init` adds the line that links it. The [example shop's file](examples/shop/pairrun.yml) is a complete one.
 
+A few settings for apps with more moving parts:
+
+```yaml
+app:
+  # The seed runs once the app answers, with the same $PORT, so it can fill the app through
+  # its own API: curl -X POST localhost:$PORT/api/...
+  seed: node scripts/seed.mjs
+  # Postgres is reset before every run. Other services keep their state unless you give them
+  # a command, run in their container before every run:
+  reset:
+    redis: redis-cli FLUSHALL
+# If your Playwright config sets testIdAttribute, say the same here (init copies it):
+test_id_attribute: data-test
+```
+
+- **`app.reset`** runs while the app is paused, after the database reset. If login sessions live in that service, delete only what a run changes (cache keys, queues), or the saved login stops working.
+- **The saved login** (`auth.setup`) keeps cookies, localStorage and IndexedDB, and every run starts from it. Data in the browser's private file system (OPFS) can't be saved: pairrun says so after logging in, and the flows must set that data up themselves.
+
 ## On GitHub
 
 pairrun runs as two workflows:
@@ -162,7 +180,7 @@ pairrun starts warn-only: a regression (⛔) shows in the comment and the status
        cls: 0.004
    ```
 
-   pairrun then sets the smallest change it reports from this calibration, the same in every run, instead of from each run's own pairs, which wobble more. The comment says when it did. Flows and metrics the block leaves out keep using their own pairs. Run the calibration again when the app or its flows change a lot.
+   pairrun then sets the smallest change it reports from this calibration, the same in every run, instead of from each run's own pairs, which wobble more. The comment says when it did. Flows and metrics the block leaves out keep using their own pairs. Run the calibration again when the app or its flows change a lot. The `noise:` block is read from the default branch's newest commit, so open PRs use it straight away; the rest of `pairrun.yml` comes from where each PR branched.
 
 4. **Decide.** If you're happy with it, set `blocking: on` in `pairrun.yml` on the default branch, and require the `pairrun` status in Settings → Branches (or rulesets). A blocking regression in LCP, CLS, a new uncaught exception or N+1 queries then fails the status.
 

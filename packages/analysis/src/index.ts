@@ -3,6 +3,7 @@ export const PACKAGE_NAME = '@pairrun/analysis';
 export {
   analyzeComparison,
   appFailureAnalysis,
+  notRunAnalysis,
   commonLoadStep,
   crossProbeLink,
   LINK_SHARE,
@@ -10,6 +11,7 @@ export {
   TIMING_METRICS,
   type AnalyzeComparisonOptions,
   type AppFailure,
+  type NotRun,
   type ComparisonAnalysis,
   type CountResult,
   type CrossProbeLink,

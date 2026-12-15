@@ -103,6 +103,7 @@ describe('parseCompareArgs', () => {
       configFile: 'pairrun.yml',
       keep: false,
       study: DEFAULT_STUDY,
+      allFlows: false,
       json: false,
       outDir: '.pairrun',
       memory: true,
@@ -121,6 +122,23 @@ describe('parseCompareArgs', () => {
         '8',
       ]),
     ).toMatchObject({ pr: 'slow-image', configFile: 'pairrun.compose.yml', keep: true, pairs: 8 });
+  });
+
+  it('reads --all-flows and --coverage-cache, which only two commits have (B6g)', () => {
+    expect(
+      parseCompareArgs(['--base', 'main', '--all-flows', '--coverage-cache', '/tmp/cov']),
+    ).toMatchObject({ allFlows: true, coverageCache: '/tmp/cov' });
+    expect(() =>
+      parseCompareArgs([
+        '--base-url',
+        'http://a',
+        '--pr-url',
+        'http://b',
+        '--flow',
+        'f.ts',
+        '--all-flows',
+      ]),
+    ).toThrow(/either --base/);
   });
 
   it('reads the noise study switches, and refuses unknown ones as a config error', () => {

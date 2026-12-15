@@ -102,7 +102,6 @@ function coverage(overrides: Partial<CoverageFile> = {}): CoverageFile {
     schema: 1,
     commit: 'c0ffee0',
     created: '2026-12-15T10:00:00.000Z',
-    pairrun: '1.2.0',
     allFlows: ['account', 'browse', 'checkout', 'login'],
     shipped: [
       'src/components/LoginForm.tsx',
@@ -136,7 +135,6 @@ describe('coverage file', () => {
   it('resolves shipped and loaded paths, and counts loaded files as shipped', () => {
     const file = buildCoverage({
       commit: 'abc1234',
-      pairrun: '1.2.0',
       now: new Date('2026-12-15T00:00:00Z'),
       appDir: 'app',
       tracked: ['app/src/a.tsx', 'app/src/b.tsx', 'app/src/c.tsx'],
@@ -151,7 +149,6 @@ describe('coverage file', () => {
       schema: 1,
       commit: 'abc1234',
       created: '2026-12-15T00:00:00.000Z',
-      pairrun: '1.2.0',
       allFlows: ['one', 'two'],
       shipped: ['app/src/a.tsx', 'app/src/b.tsx', 'app/src/c.tsx'],
       flows: { one: ['app/src/c.tsx'], two: ['app/src/a.tsx', 'app/src/b.tsx'] },

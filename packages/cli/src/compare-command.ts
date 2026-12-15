@@ -21,6 +21,7 @@ import {
   attachCauses,
   DEFAULT_PAIRS,
   median,
+  notRunAnalysis,
   parseDiff,
   totalQueries,
   type AnalyzeComparisonOptions,
@@ -37,6 +38,7 @@ import {
   htmlReport,
   summaryLine,
   type CommentContext,
+  type CommentSelection,
   type HtmlRun,
   type HtmlScreenshot,
 } from '@pairrun/report';
@@ -54,6 +56,7 @@ import {
   type MemoryRunRecord,
   type RunMode,
   type RunRecord,
+  type SelectionSummary,
   type StudySettings,
 } from '@pairrun/runner';
 import { percentToLogShift } from '@pairrun/stats';
@@ -111,6 +114,10 @@ export interface RefArgs extends CommonArgs {
   readonly study: StudySettings;
   /** `--build-cache <dir>`: save base's build there and reuse it while the merge base stays (C1). */
   readonly buildCache?: string;
+  /** `--coverage-cache <dir>`: where flow coverage is kept between runs (B6). */
+  readonly coverageCache?: string;
+  /** `--all-flows`: run every flow, whatever the PR changed (B6g). */
+  readonly allFlows: boolean;
 }
 
 export type CompareArgs = UrlArgs | RefArgs;
@@ -130,6 +137,11 @@ Two commits (builds, starts and seeds both, as pairrun.yml says):
                      save base's build in this folder, and reuse it next time
                      while the merge base and pairrun.yml's app settings stay
                      the same (plain commands only; the Action keeps the folder)
+  --all-flows        run every flow, even those the PR's changes can't reach
+  --coverage-cache <dir>
+                     keep which files each flow loads in this folder (default:
+                     pairrun's cache folder); pairrun runs only the flows a PR
+                     reaches, and says "not covered" when it reaches none
   --study <settings> for the noise study only: turn pairrun's noise techniques
                      off or change them, e.g. pause=off,block=dns,cpuset=on,
                      ramdisk=on,healthchecks=quiet (saved in result.json)
@@ -173,6 +185,8 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         config: { type: 'string' },
         keep: { type: 'boolean' },
         'build-cache': { type: 'string' },
+        'coverage-cache': { type: 'string' },
+        'all-flows': { type: 'boolean' },
         study: { type: 'string' },
         'base-url': { type: 'string' },
         'pr-url': { type: 'string' },
@@ -230,9 +244,9 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
   };
 
   const urlFlags = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] !== undefined);
-  const refFlags = (['base', 'pr', 'config', 'keep', 'study', 'build-cache'] as const).filter(
-    (k) => v[k] !== undefined,
-  );
+  const refFlags = (
+    ['base', 'pr', 'config', 'keep', 'study', 'build-cache', 'coverage-cache', 'all-flows'] as const
+  ).filter((k) => v[k] !== undefined);
   if (urlFlags.length > 0 && refFlags.length > 0) {
     throw new ConfigError(
       `Use either --base (two commits) or --base-url, --pr-url and --flow (two running apps), not both: got --${refFlags[0] ?? ''} and --${urlFlags[0] ?? ''}`,
@@ -271,6 +285,8 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
     keep: v.keep === true,
     study: studySettings(v.study),
     ...(v['build-cache'] === undefined ? {} : { buildCache: v['build-cache'] }),
+    ...(v['coverage-cache'] === undefined ? {} : { coverageCache: v['coverage-cache'] }),
+    allFlows: v['all-flows'] === true,
   };
 }
 
@@ -406,6 +422,8 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     keepWorktrees: args.keep,
     study: args.study,
     ...(args.buildCache === undefined ? {} : { buildCache: args.buildCache }),
+    ...(args.coverageCache === undefined ? {} : { coverageCache: args.coverageCache }),
+    allFlows: args.allFlows,
     log: (line) => {
       io.stderr(`${line}\n`);
     },
@@ -435,7 +453,28 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...(result.reusedBaseBuild === true ? { reusedBaseBuild: true } : {}),
     study: { label: studyLabel(result.study), ...result.study },
     ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
+    ...(result.selection === undefined ? {} : { selection: result.selection }),
   };
+  const selection = commentSelection(result.selection);
+
+  if (result.kind === 'not-run') {
+    const analysis = notRunAnalysis({
+      reason: result.selection.reason === 'ignored' ? 'ignored' : 'not-covered',
+      files: result.selection.files ?? [],
+    });
+    const json = { ...setup, pairs: 0, durationMs, ...analysisJson(analysis) };
+    const rawPath = shownPath(args, saveResult(dir, json));
+    const context: CommentContext = {
+      pairs: 0,
+      browser: '',
+      durationMs,
+      rawPath,
+      compared,
+      ...(selection === undefined ? {} : { selection }),
+      ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
+    };
+    return print(args, io, analysis, context, json, dir, result.configFrom);
+  }
 
   if (result.kind === 'pr-failed') {
     const analysis = appFailureAnalysis({ stage: result.stage, message: result.message });
@@ -490,6 +529,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     rawPath,
     compared: { ...compared, ...(medianResetMs === undefined ? {} : { medianResetMs }) },
     blockedHosts: blockedHosts(comparison.runs),
+    ...(selection === undefined ? {} : { selection }),
     ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
   };
   return print(args, io, analysis, context, json, dir, result.configFrom);
@@ -627,6 +667,20 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
     base: base.filter((e) => e !== undefined),
     pr: pr.filter((e) => e !== undefined),
   }));
+}
+
+/** Which flows ran (B6f), as the comment shows it; nothing when selection was off. */
+export function commentSelection(
+  selection: SelectionSummary | undefined,
+): CommentSelection | undefined {
+  if (selection === undefined || selection.reason === 'off') return undefined;
+  return {
+    reason: selection.reason,
+    ...(selection.coverageFrom === undefined ? {} : { coverageFrom: selection.coverageFrom }),
+    ran: selection.ran,
+    notRun: selection.notRun,
+    ...(selection.unknown === undefined ? {} : { unknown: selection.unknown }),
+  };
 }
 
 /** The PR's changed lines, saved in result.json so every cause can be checked (F6). */

@@ -208,7 +208,11 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
     },
   };
   const body = fitComment(formatComment(analysis, context));
-  const worth = problems(analysis).length > 0 || analysis.outcome === 'regression';
+  // "Not covered" (B6e) asks for a flow, so it's worth a comment; "skipped" isn't.
+  const worth =
+    problems(analysis).length > 0 ||
+    analysis.outcome === 'regression' ||
+    analysis.notRun?.reason === 'not-covered';
   const comment =
     config.comment === 'always' || (config.comment === 'changes' && worth)
       ? await comments.write(body, sha)
@@ -536,6 +540,15 @@ export function fitComment(comment: string): string {
 
 /** The `pairrun` status for a result: fails only for a blocking regression with `blocking: on`. */
 export function statusFor(analysis: ComparisonAnalysis, blocking: boolean): CommitStatus {
+  if (analysis.notRun !== undefined) {
+    return {
+      state: 'success',
+      description:
+        analysis.notRun.reason === 'ignored'
+          ? "skipped: this PR only changes files pairrun.yml's ignore lists"
+          : 'not covered: no flow loads the files this PR changed',
+    };
+  }
   const found = problems(analysis);
   const regressions = Math.max(
     found.filter((p) => p.verdict === 'regression').length,

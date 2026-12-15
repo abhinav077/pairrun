@@ -53,6 +53,8 @@ import { machineInfo, type MachineInfo } from './machine.js';
 import { MEMORY_RUNS, type MemoryRunRecord } from './memory-loop.js';
 import { scrubLine } from './processes.js';
 import { shippedSources } from './shipped-sources.js';
+import { baseRunsFitBase, chooseFlows, planFlows, recordCoverage } from './plan-flows.js';
+import type { FlowSelection, UnknownWhy } from './selection.js';
 import {
   DEFAULT_STUDY,
   cpuSplit,
@@ -136,6 +138,31 @@ export interface CompareRefsOptions {
    * Compose builds reuse Docker's build cache instead.
    */
   readonly buildCache?: string;
+  /**
+   * Where coverage files are kept between runs (B6): the Action's cache. Default: a folder in
+   * pairrun's work folder for the repository, so local runs reuse it too.
+   */
+  readonly coverageCache?: string;
+  /** Run every flow, whatever the PR changed (`--all-flows`, B6g). Coverage is still written. */
+  readonly allFlows?: boolean;
+}
+
+/** Which flows ran and why (B6f), for the comment and the result. */
+export interface SelectionSummary {
+  readonly reason: FlowSelection['reason'];
+  /** The commit whose coverage was used. */
+  readonly coverageFrom?: string;
+  readonly ran: readonly string[];
+  readonly notRun: readonly string[];
+  /** For `all-unknown`: the first change pairrun couldn't vouch for, and how many there were. */
+  readonly unknown?: {
+    readonly path: string;
+    readonly why: UnknownWhy;
+    readonly via?: string;
+    readonly count: number;
+  };
+  /** For `not-covered` and `ignored`: the changed files. */
+  readonly files?: readonly string[];
 }
 
 /** The noise study's switches as this comparison applied them. */
@@ -169,6 +196,8 @@ export interface CompareRefsSetup {
   readonly study: AppliedStudy;
   /** G6c: how old the calibration is and whether the setup changed since; missing without one. */
   readonly calibration?: CalibrationStatus;
+  /** B6f: which flows ran and why. */
+  readonly selection?: SelectionSummary;
 }
 
 /** G6c: the calibration a comparison used, against the setup it measured. */
@@ -199,6 +228,11 @@ export type CompareRefsResult =
        * database.
        */
       readonly databaseProbe?: DatabaseProbe;
+    })
+  | (CompareRefsSetup & {
+      /** Nothing to measure (B6e): the PR changes only ignored files, or files no flow loads. */
+      readonly kind: 'not-run';
+      readonly selection: SelectionSummary;
     })
   | (CompareRefsSetup & {
       /** The PR's app failed to build, start, seed or log in, while base did fine. */
@@ -307,9 +341,42 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       machine: machineInfo(env),
     };
 
-    // 2. pairrun's folder for this repository, the lock, and the worktrees.
+    // pairrun's folder for this repository.
     const id = createHash('sha256').update(repo.root).digest('hex').slice(0, 8);
     const workDir = join(cacheRoot(env), `${slug(basename(repo.root))}-${id}`);
+    const coverageDir =
+      options.coverageCache === undefined
+        ? join(workDir, 'coverage')
+        : resolve(options.coverageCache);
+
+    // B6: which flows this PR can reach, decided before anything is checked out.
+    const plan = await planFlows({
+      root: repo.root,
+      base: baseSha,
+      pr: prSha,
+      config,
+      appPath,
+      coverageDir,
+      off: options.allFlows === true || configFrom === 'pr',
+    });
+    if (plan.line !== '') log(`pairrun: ${plan.line}`);
+    const { selection } = plan;
+    if (selection.reason === 'not-covered' || selection.reason === 'ignored') {
+      return {
+        ...setup,
+        buildMs: {},
+        kind: 'not-run',
+        selection: {
+          reason: selection.reason,
+          ...(selection.reason === 'not-covered' ? { coverageFrom: selection.coverageFrom } : {}),
+          ran: [],
+          notRun: [...(plan.coverage?.allFlows ?? [])],
+          files: selection.files,
+        },
+      };
+    }
+
+    // 2. The lock and the worktrees.
     mkdirSync(workDir, { recursive: true });
     cleanup.add('release the lock', takeLock(join(workDir, 'lock')));
     const sides = {} as Record<Side, AppSide>;
@@ -443,7 +510,23 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         new AppStageError('pr', loaded.stage, loaded.message, await sides.pr.tail()),
       );
     }
-    const { flows, setupFlows } = loaded;
+    const { setupFlows } = loaded;
+    const chosen = chooseFlows(selection, loaded.flows);
+    const flows = chosen.run;
+    const selectionSummary: SelectionSummary = {
+      reason: selection.reason,
+      ...('coverageFrom' in selection ? { coverageFrom: selection.coverageFrom } : {}),
+      ran: flows.map((flow) => flow.name),
+      notRun: chosen.notRun.map((flow) => flow.name),
+      ...(selection.reason === 'all-unknown'
+        ? { unknown: { ...selection.unknown, count: selection.unknownCount } }
+        : {}),
+    };
+    if (chosen.notRun.length > 0) {
+      log(
+        `pairrun: running ${String(flows.length)} of ${String(loaded.flows.length)} flows (${selectionSummary.ran.join(', ')}): the others don't load anything this PR changed`,
+      );
+    }
     const memoryFlow =
       options.memory === false || mode === 'quick'
         ? undefined
@@ -534,8 +617,33 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     // For the cause finder (F6), read before the worktrees go.
     const diff = await prDiff(repo.root, baseSha, prSha).catch(() => undefined);
     const shipped = shippedSources(join(workDir, 'pr', appPath));
+    // B6: base's diagnostic runs are the merge base's coverage, for the next PR from it.
+    if (
+      mode === 'full' &&
+      (await baseRunsFitBase(repo.root, baseSha, prSha, config, configPath).catch(() => false))
+    ) {
+      await recordCoverage({
+        root: repo.root,
+        commit: baseSha,
+        appPath,
+        coverageDir,
+        allFlows: loaded.flows.map((flow) => flow.name),
+        runs: comparison.runs,
+        shipped: shippedSources(join(workDir, 'base', appPath)),
+        ...(plan.coverage === undefined ? {} : { earlier: plan.coverage }),
+        now: new Date(),
+      }).then(
+        (file) => {
+          if (file !== undefined) log(`pairrun: saved base's flow coverage to ${file}`);
+        },
+        (error: unknown) => {
+          log(`pairrun: note: couldn't save base's flow coverage: ${errorMessage(error)}`);
+        },
+      );
+    }
     return {
       ...setup,
+      selection: selectionSummary,
       buildMs,
       ...(reusedBaseBuild ? { reusedBaseBuild } : {}),
       kind: 'compared',

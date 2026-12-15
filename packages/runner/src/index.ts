@@ -13,6 +13,7 @@ export {
   type CalibrationStatus,
   type CompareRefsResult,
   type CompareRefsSetup,
+  type SelectionSummary,
 } from './compare-refs.js';
 export {
   createTestFunction,

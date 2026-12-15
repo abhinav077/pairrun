@@ -171,6 +171,11 @@ function options(base: string, pr: string): CompareRefsOptions {
   };
 }
 
+/** What's left in pairrun's folder, apart from the flow coverage it keeps on purpose (B6). */
+function leftovers(): string[] {
+  return readdirSync(workDir()).filter((name) => name !== 'coverage');
+}
+
 /** pairrun's folder for the test repository: the only one in the cache folder. */
 function workDir(): string {
   const [only, ...others] = readdirSync(cache);
@@ -234,6 +239,10 @@ beforeAll(() => {
   branch('calibrated', 'main', {
     'pairrun.yml': `${CONFIG}noise:\n  /:\n    lcp: "6.1%"\n`,
   });
+  // B6e: a PR that only changes docs, and one that only changes a script no flow loads.
+  branch('docs-only', 'main', { 'README.md': 'docs\n' });
+  branch('unused-script', 'main', { 'public/unused.js': 'one\n' });
+  branch('unused-script-pr', 'unused-script', { 'public/unused.js': 'two\n' });
   git('switch', '--quiet', 'main');
 });
 
@@ -265,7 +274,68 @@ describe('compareRefs', () => {
 
     // Nothing left: no worktrees, no lock, no pid files.
     expect(git('worktree', 'list').split('\n')).toHaveLength(1);
-    expect(readdirSync(workDir())).toEqual([]);
+    expect(leftovers()).toEqual([]);
+    // Base's diagnostic runs are the commit's coverage (B6); an A/A run selects nothing.
+    expect(result.selection).toEqual({ reason: 'off', ran: ['/'], notRun: [] });
+    expect(lines.some((line) => line.startsWith("pairrun: saved base's flow coverage"))).toBe(true);
+    const [file] = readdirSync(join(workDir(), 'coverage'));
+    expect(file).toBe(`coverage-${result.base.sha}.json`);
+  }, 120_000);
+
+  it('builds nothing for a PR that only changes ignored files, or files no flow loads (B6e)', async () => {
+    const lines: string[] = [];
+    const docs = await compareRefs({
+      ...options('main', 'docs-only'),
+      log: (line) => lines.push(line),
+    });
+    expect(docs).toMatchObject({
+      kind: 'not-run',
+      selection: { reason: 'ignored', ran: [], files: ['README.md'] },
+      buildMs: {},
+    });
+    expect(lines).toContain(
+      "pairrun: this PR only changes files pairrun.yml's ignore lists (README.md): nothing to measure",
+    );
+
+    // A coverage file that says the script ships but no flow loads it.
+    const coverageCache = join(root, 'coverage-not-covered');
+    const base = git('rev-parse', 'unused-script');
+    mkdirSync(coverageCache, { recursive: true });
+    writeFileSync(
+      join(coverageCache, `coverage-${base}.json`),
+      JSON.stringify({
+        schema: 1,
+        commit: base,
+        created: new Date().toISOString(),
+        allFlows: ['/'],
+        shipped: ['public/unused.js'],
+        flows: { '/': [] },
+      }),
+    );
+    const unused = await compareRefs({
+      ...options('unused-script', 'unused-script-pr'),
+      coverageCache,
+    });
+    expect(unused).toMatchObject({
+      kind: 'not-run',
+      selection: {
+        reason: 'not-covered',
+        coverageFrom: base,
+        ran: [],
+        notRun: ['/'],
+        files: ['public/unused.js'],
+      },
+    });
+    // --all-flows runs it anyway.
+    const all = await compareRefs({
+      ...options('unused-script', 'unused-script-pr'),
+      coverageCache,
+      allFlows: true,
+      mode: 'quick',
+      pairs: 1,
+    });
+    expect(all).toMatchObject({ kind: 'compared', selection: { reason: 'off', ran: ['/'] } });
+    expect(git('worktree', 'list').split('\n')).toHaveLength(1);
   }, 120_000);
 
   it('follows run.mode: quick from pairrun.yml, unless told otherwise (J6)', async () => {
@@ -305,7 +375,7 @@ describe('compareRefs', () => {
     if (result.kind !== 'pr-failed') return;
     expect(result.stage).toBe('start');
     expect(result.message).toMatch(/exited before it was ready/);
-    expect(readdirSync(workDir())).toEqual([]);
+    expect(leftovers()).toEqual([]);
   }, 120_000);
 
   it("throws when base's app doesn't start: that's not the PR's fault", async () => {
@@ -314,7 +384,7 @@ describe('compareRefs', () => {
       side: 'base',
       stage: 'start',
     });
-    expect(readdirSync(workDir())).toEqual([]);
+    expect(leftovers()).toEqual([]);
   }, 120_000);
 
   it('refuses an unknown ref and a pairrun.yml neither commit has', async () => {
@@ -335,7 +405,7 @@ describe('compareRefs', () => {
     writeFileSync(lock, `${String(ended)}\n`);
     const result = await compareRefs(options('main', 'broken'));
     expect(result.kind).toBe('pr-failed');
-    expect(readdirSync(workDir())).toEqual([]);
+    expect(leftovers()).toEqual([]);
   }, 120_000);
 
   it("reports a PR that breaks a flow file as the PR's result, and a flow neither has as a config error", async () => {
@@ -348,7 +418,7 @@ describe('compareRefs', () => {
     await expect(compareRefs(options('missing-flow', 'missing-flow'))).rejects.toThrow(
       /Neither commit's flows can be loaded/,
     );
-    expect(readdirSync(workDir())).toEqual([]);
+    expect(leftovers()).toEqual([]);
   }, 120_000);
 
   it("fails the login on an error auth.setup didn't await, and still cleans up", async () => {
@@ -368,7 +438,7 @@ describe('compareRefs', () => {
       for (const listener of vitest) process.on('unhandledRejection', listener);
     }
     expect(git('worktree', 'list').split('\n')).toHaveLength(1);
-    expect(readdirSync(workDir())).toEqual([]);
+    expect(leftovers()).toEqual([]);
   }, 120_000);
 
   it("keeps the login's IndexedDB for every run, notes OPFS, and uses test_id_attribute", async () => {
@@ -392,7 +462,7 @@ describe('compareRefs', () => {
         `pairrun: note: ${side}: the login left data in the browser's private file system (OPFS), which pairrun can't keep between runs: set that data up in each flow instead`,
       );
     }
-    expect(readdirSync(workDir())).toEqual([]);
+    expect(leftovers()).toEqual([]);
   }, 120_000);
 
   it("uses the base branch's newest noise: block for a PR that branched before it (G6b)", async () => {
@@ -406,7 +476,7 @@ describe('compareRefs', () => {
     expect(lines).toContain(
       "pairrun: noise: from calibrated's newest commit (calibrated after this PR branched); the rest of pairrun.yml from the merge base",
     );
-    expect(readdirSync(workDir())).toEqual([]);
+    expect(leftovers()).toEqual([]);
   }, 120_000);
 
   it('stops on Ctrl-C without calling it a failure, and cleans up once the stage stopped', async () => {
@@ -435,7 +505,7 @@ describe('compareRefs', () => {
       lines.indexOf('pairrun: cleaning up…'),
     );
     expect(git('worktree', 'list').split('\n')).toHaveLength(1);
-    expect(readdirSync(workDir())).toEqual([]);
+    expect(leftovers()).toEqual([]);
   }, 120_000);
 });
 

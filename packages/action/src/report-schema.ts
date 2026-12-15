@@ -164,6 +164,7 @@ export const analysisSchema = z.object({
   ),
   diagnostics: optional(list(diagnostics)),
   notCovered: optional(list(text())),
+  notRun: optional(z.object({ reason: z.enum(['not-covered', 'ignored']), files: list(text()) })),
 });
 
 const commit = z.object({ ref: text(), sha: text(64) });
@@ -193,6 +194,22 @@ export const contextSchema = z.object({
       date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       ageDays: z.number().int().nonnegative(),
       setupChanged: z.boolean(),
+    }),
+  ),
+  selection: optional(
+    z.object({
+      reason: z.enum(['off', 'no-coverage', 'all-unknown', 'selected', 'not-covered', 'ignored']),
+      coverageFrom: optional(text(64)),
+      ran: list(text()),
+      notRun: list(text()),
+      unknown: optional(
+        z.object({
+          path: text(),
+          why: z.enum(['not-in-coverage', 'server-importer', 'too-many-importers']),
+          via: optional(text()),
+          count: count(),
+        }),
+      ),
     }),
   ),
 });

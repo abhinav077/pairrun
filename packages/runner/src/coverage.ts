@@ -23,8 +23,6 @@ export interface CoverageFile {
   readonly commit: string;
   /** When it was written (ISO 8601). */
   readonly created: string;
-  /** The pairrun version that wrote it. */
-  readonly pairrun: string;
   /** Every flow of the commit's flow files, recorded or not. */
   readonly allFlows: readonly string[];
   /** Repository paths of the app's own files the build ships to the browser. */
@@ -35,7 +33,6 @@ export interface CoverageFile {
 
 export interface CoverageInput {
   readonly commit: string;
-  readonly pairrun: string;
   readonly now: Date;
   /** pairrun.yml's folder from the repository's top; `''` at the top. */
   readonly appDir: string;
@@ -72,7 +69,6 @@ export function buildCoverage(input: CoverageInput): CoverageFile {
     schema: COVERAGE_SCHEMA,
     commit: input.commit,
     created: input.now.toISOString(),
-    pairrun: input.pairrun,
     allFlows: [...new Set(input.allFlows)].sort(),
     shipped: [...shipped].sort(),
     flows,
@@ -174,7 +170,6 @@ export function parseCoverage(path: string): CoverageFile | undefined {
     typeof d['commit'] !== 'string' ||
     !/^[0-9a-f]{7,64}$/.test(d['commit']) ||
     typeof d['created'] !== 'string' ||
-    typeof d['pairrun'] !== 'string' ||
     !strings(d['allFlows']) ||
     !strings(d['shipped']) ||
     typeof d['flows'] !== 'object' ||

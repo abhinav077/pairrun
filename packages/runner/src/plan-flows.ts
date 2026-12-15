@@ -1,0 +1,237 @@
+/**
+ * Choosing a comparison's flows before anything is checked out (spec B6b–B6e), and writing the
+ * coverage file of the commit a run measured (B6). The rules are in selection.ts; this file
+ * reads pairrun.yml, git and the coverage folder for them.
+ */
+
+import { posix } from 'node:path';
+
+import type { PairrunConfig } from '@pairrun/config';
+
+import {
+  buildCoverage,
+  mergeCoverage,
+  pickCoverage,
+  readCoverages,
+  writeCoverage,
+  type CoverageFile,
+} from './coverage.js';
+import { matchesAny } from './glob.js';
+import type { RunRecord } from './run-loop.js';
+import { changedFiles, gitImportSource, isAncestor, trackedFiles } from './selection-git.js';
+import { selectFlows, selectionRuns, type FlowSelection, type UnknownWhy } from './selection.js';
+
+export interface PlanInput {
+  readonly root: string;
+  /** The merge base. */
+  readonly base: string;
+  readonly pr: string;
+  readonly config: PairrunConfig;
+  /** pairrun.yml's folder from the repository's top; `.` at the top. */
+  readonly appPath: string;
+  /** Where coverage files are kept. */
+  readonly coverageDir: string;
+  /** `--all-flows`, A/A, or base has no pairrun.yml yet: every flow runs. */
+  readonly off: boolean;
+}
+
+export interface FlowPlan {
+  readonly selection: FlowSelection;
+  /** The coverage file used, if any (to merge into the one this run writes). */
+  readonly coverage?: CoverageFile;
+  /** One line for the log. */
+  readonly line: string;
+}
+
+/** Decides which flows run (B6b–B6e). Never throws: on any failure every flow runs. */
+export async function planFlows(input: PlanInput): Promise<FlowPlan> {
+  if (input.off || input.base === input.pr) {
+    return { selection: { reason: 'off' }, line: '' };
+  }
+  try {
+    const ignore = ignorePatterns(input.config, input.appPath);
+    // `ignore` looks at the PR's own changes: a docs-only PR is skipped even when the
+    // coverage is older than its merge base.
+    const own = await changedFiles(input.root, input.base, input.pr);
+    if (own.length > 0 && own.every((change) => ignoredChange(change, ignore))) {
+      const selection: FlowSelection = {
+        reason: 'ignored',
+        files: own.map((change) => change.path),
+      };
+      return { selection, line: describe(selection) };
+    }
+    const coverage = await pickCoverage(readCoverages(input.coverageDir), input.base, (commit) =>
+      isAncestor(input.root, commit, input.base),
+    );
+    const changes =
+      coverage === undefined || coverage.commit === input.base
+        ? own
+        : await changedFiles(input.root, coverage.commit, input.pr);
+    const selection = await selectFlows({
+      changes,
+      ignore,
+      coverage,
+      flowFiles: flowFiles(input.config, input.appPath),
+      source: gitImportSource(input.root, input.pr),
+    });
+    return {
+      selection,
+      ...(coverage === undefined ? {} : { coverage }),
+      line: describe(selection),
+    };
+  } catch (error) {
+    return {
+      selection: { reason: 'no-coverage' },
+      line: `every flow runs: couldn't work out which flows this PR reaches (${firstLine(error)})`,
+    };
+  }
+}
+
+function firstLine(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.split('\n')[0] ?? text;
+}
+
+/** `ignore`'s patterns as they apply from the top: each also inside pairrun.yml's folder. */
+export function ignorePatterns(config: Pick<PairrunConfig, 'ignore'>, appPath: string): string[] {
+  const inApp =
+    appPath === '.' || appPath === '' ? [] : config.ignore.map((p) => posix.join(appPath, p));
+  return [...config.ignore, ...inApp];
+}
+
+/** Repository paths of the flow files and `auth.setup`. */
+export function flowFiles(
+  config: Pick<PairrunConfig, 'flows' | 'auth'>,
+  appPath: string,
+): string[] {
+  const files = config.flows.flatMap((entry) => (entry.kind === 'file' ? [entry.file] : []));
+  if (config.auth !== undefined) files.push(config.auth.setup);
+  return files.map((file) => posix.normalize(posix.join(appPath, file)));
+}
+
+function ignoredChange(
+  change: { readonly path: string; readonly oldPath?: string },
+  ignore: readonly string[],
+): boolean {
+  return [change.path, change.oldPath ?? change.path].every((path) => matchesAny(path, ignore));
+}
+
+/** The flows to run, of those loaded. All of them when the selection would leave none. */
+export function chooseFlows<T extends { readonly name: string }>(
+  selection: FlowSelection,
+  flows: readonly T[],
+): { readonly run: readonly T[]; readonly notRun: readonly T[] } {
+  const run = flows.filter((flow) => selectionRuns(selection, flow.name));
+  if (run.length === 0) return { run: flows, notRun: [] };
+  return { run, notRun: flows.filter((flow) => !run.includes(flow)) };
+}
+
+const WHY: Record<UnknownWhy, string> = {
+  'not-in-coverage': "isn't in the browser coverage (server code, styles, config or a new file)",
+  'server-importer': 'is also imported by server code',
+  'too-many-importers': "has importers pairrun couldn't follow",
+};
+
+/** Why every flow ran, for the log and the comment's details. */
+export function unknownReason(selection: FlowSelection): string | undefined {
+  if (selection.reason !== 'all-unknown') return undefined;
+  const { path, why, via } = selection.unknown;
+  const more =
+    selection.unknownCount > 1 ? ` (and ${String(selection.unknownCount - 1)} more)` : '';
+  return `\`${path}\` ${WHY[why]}${via === undefined ? '' : ` (\`${via}\`)`}${more}, so every flow ran`;
+}
+
+function describe(selection: FlowSelection): string {
+  const shown = (files: readonly string[]): string =>
+    files.slice(0, 3).join(', ') +
+    (files.length > 3 ? `, and ${String(files.length - 3)} more` : '');
+  switch (selection.reason) {
+    case 'ignored':
+      return `this PR only changes files pairrun.yml's ignore lists (${shown(selection.files)}): nothing to measure`;
+    case 'not-covered':
+      return `no flow loads the files this PR changed (${shown(selection.files)}): not covered, nothing to measure`;
+    case 'all-unknown':
+      return (unknownReason(selection) ?? '').replace(/`/g, '');
+    case 'selected':
+      return `coverage from ${selection.coverageFrom.slice(0, 7)}: the changes reach ${selection.reached.length === 0 ? 'no recorded flow' : selection.reached.join(', ')}`;
+    case 'no-coverage':
+      return 'every flow runs: no coverage yet for this merge base (pairrun warm, or a full run of it, records one)';
+    case 'off':
+      return '';
+  }
+}
+
+export interface RecordInput {
+  readonly root: string;
+  /** The commit base's runs measured. */
+  readonly commit: string;
+  readonly appPath: string;
+  readonly coverageDir: string;
+  /** Every flow loaded, run or not. */
+  readonly allFlows: readonly string[];
+  /** Base's diagnostic runs (and any others; only base's diagnostic runs count). */
+  readonly runs: readonly RunRecord[];
+  /** The build's shipped sources (shippedSources), empty for Compose builds. */
+  readonly shipped: readonly string[];
+  /** The coverage file this run used, merged in when it's of the same commit. */
+  readonly earlier?: CoverageFile;
+  readonly now: Date;
+}
+
+/**
+ * Writes the coverage file of the commit base's runs measured (B6). Only flows whose
+ * diagnostic runs on base all passed and recorded evidence count. Returns the file written,
+ * or undefined when no flow could be recorded.
+ */
+export async function recordCoverage(input: RecordInput): Promise<string | undefined> {
+  const byFlow = new Map<string, { ok: boolean; loaded: Set<string> }>();
+  for (const run of input.runs) {
+    if (run.side !== 'base' || run.kind !== 'diagnostic') continue;
+    let entry = byFlow.get(run.flow);
+    if (entry === undefined) byFlow.set(run.flow, (entry = { ok: true, loaded: new Set() }));
+    if (run.failure !== undefined || run.evidence === undefined) {
+      entry.ok = false;
+      continue;
+    }
+    for (const file of run.evidence.loaded) entry.loaded.add(file);
+  }
+  const loaded = new Map(
+    [...byFlow].filter(([, entry]) => entry.ok).map(([flow, entry]) => [flow, [...entry.loaded]]),
+  );
+  if (loaded.size === 0) return undefined;
+  const fresh = buildCoverage({
+    commit: input.commit,
+    now: input.now,
+    appDir: input.appPath === '.' ? '' : input.appPath,
+    tracked: await trackedFiles(input.root, input.commit),
+    allFlows: input.allFlows,
+    shipped: input.shipped,
+    loaded,
+  });
+  return writeCoverage(input.coverageDir, mergeCoverage(fresh, input.earlier));
+}
+
+/**
+ * Whether a comparison's base runs can stand for the base commit's coverage: the flows came
+ * from the PR (B7), so not when the PR changed pairrun.yml, a flow file, `auth.setup` or
+ * anything else in their folders (helpers they import).
+ */
+export async function baseRunsFitBase(
+  root: string,
+  base: string,
+  pr: string,
+  config: Pick<PairrunConfig, 'flows' | 'auth'>,
+  configPath: string,
+): Promise<boolean> {
+  if (base === pr) return true;
+  const appPath = posix.dirname(configPath);
+  const folders = new Set(flowFiles(config, appPath).map((file) => posix.dirname(file)));
+  const changes = await changedFiles(root, base, pr);
+  return !changes.some((change) =>
+    [change.path, change.oldPath ?? change.path].some(
+      (path) =>
+        path === configPath ||
+        [...folders].some((folder) => folder === '.' || path.startsWith(`${folder}/`)),
+    ),
+  );
+}

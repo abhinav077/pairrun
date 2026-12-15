@@ -9,6 +9,7 @@ export {
   formatValue,
   MAX_VISIBLE_ROWS,
   type CommentContext,
+  type CommentSelection,
   type ComparedCommits,
   type ComparedUrls,
   type GithubContext,

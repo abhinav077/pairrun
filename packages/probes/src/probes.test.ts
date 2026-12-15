@@ -53,6 +53,16 @@ describe('normalizeUrl', () => {
     expect(key('/_next/static/chunks/00-djd4mh0jgh.js')).toBe('/_next/static/chunks/:hash.js');
     // In the chunk folder even a name without a digit is a hash.
     expect(key('/_next/static/chunks/abcdefghijklm.js')).toBe('/_next/static/chunks/:hash.js');
+    // Turbopack names can hold `.` and `~` (found in the M13 replay of umami, Next.js 16).
+    expect(key('/_next/static/chunks/0diix~9.qmbns.js')).toBe('/_next/static/chunks/:hash.js');
+    expect(key('/_next/static/chunks/0c.nh.vd9vd.b.js')).toBe('/_next/static/chunks/:hash.js');
+    expect(key('/_next/static/chunks/0vwfhvspeag7..css')).toBe('/_next/static/chunks/:hash.css');
+    expect(key('/_next/static/chunks/turbopack-13onn346x1t_..js')).toBe(
+      '/_next/static/chunks/:hash.js',
+    );
+    expect(key('/_next/static/chunks/0c.nh.vd9vd.b.js.map')).toBe(
+      '/_next/static/chunks/:hash.js.map',
+    );
     expect(key('/_next/static/idy1PIyO_OvebnhH4TjyX/_buildManifest.js')).toBe(
       '/_next/static/:hash/_buildManifest.js',
     );
@@ -66,6 +76,18 @@ describe('normalizeUrl', () => {
     );
     expect(key('/assets/index-BIJDcSPN.js')).toBe('/assets/:hash.js');
     expect(key('/assets/index-qWERtyUi.css')).toBe('/assets/:hash.css');
+    // Vite hashes holding `-` or `_` (found in the M13 replay of excalidraw).
+    expect(key('/assets/index-DlIy-nGY.js')).toBe('/assets/:hash.js');
+    expect(key('/assets/index-_VvfBPZD.css')).toBe('/assets/:hash.css');
+    expect(key('/assets/index-Cs__IbjT.js')).toBe('/assets/:hash.js');
+    expect(key('/assets/index-B-BNHlGa.js')).toBe('/assets/:hash.js');
+    expect(key('/assets/mermaid-to-excalidraw-D-aVQaad.js')).toBe('/assets/:hash.js');
+    expect(key('/assets/bundler-helpers-CEDABylm.js')).toBe('/assets/:hash.js');
+    // Hashes that only look like camelCase words, and an all-capitals one.
+    expect(key('/assets/index-BcWvOjIx.js')).toBe('/assets/:hash.js');
+    expect(key('/assets/index-BpsfRxuj.js')).toBe('/assets/:hash.js');
+    expect(key('/assets/index-jdYiPokc.js')).toBe('/assets/:hash.js');
+    expect(key('/assets/index-DVBXYQYQ.js')).toBe('/assets/:hash.js');
   });
 
   it('keeps TitleCase and camelCase words of 8 letters', () => {
@@ -74,6 +96,8 @@ describe('normalizeUrl', () => {
     expect(key('/assets/useState.js')).toBe('/assets/useState.js');
     expect(key('/assets/Settings.css')).toBe('/assets/Settings.css');
     expect(key('/assets/settings-PageView.js')).toBe('/assets/settings-PageView.js');
+    expect(key('/assets/vendor-ReactDom.js')).toBe('/assets/vendor-ReactDom.js');
+    expect(key('/fonts/Assistant-SemiBold.woff2')).toBe('/fonts/Assistant-SemiBold.woff2');
   });
 
   it('keeps readable names, even with numbers in them', () => {

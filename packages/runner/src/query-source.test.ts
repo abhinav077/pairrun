@@ -82,6 +82,60 @@ exports.find = (text) => new Pool().query({ text, values: [1], rowMode: 'array' 
     compiled.outputText.replace(/\/\/# sourceMappingURL=.*$/m, '//# sourceMappingURL=db.js.map'),
   );
   write(join(app, 'dist/db.js.map'), JSON.stringify({ ...map, sources: ['../src/db.ts'] }));
+  // A query builder like drizzle's: the app awaits the query object itself, and its
+  // then() runs the query. Its own source map points into node_modules/src/, as a
+  // package's nested maps can.
+  const builder = ts.transpileModule(
+    [
+      "const { Pool } = require('pg');",
+      'export class Query {',
+      '  constructor(public text: string) {}',
+      '  then(ok: (v: unknown) => unknown, bad: (e: unknown) => unknown) {',
+      '    return Promise.resolve(new Pool().query(this.text)).then(ok, bad);',
+      '  }',
+      '}',
+      'export function select(text: string): Query {',
+      '  return new Query(text);',
+      '}',
+      '',
+    ].join('\n'),
+    {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        sourceMap: true,
+        target: ts.ScriptTarget.ES2022,
+      },
+      fileName: 'index.ts',
+    },
+  );
+  const builderMap = JSON.parse(builder.sourceMapText ?? '{}') as Record<string, unknown>;
+  write(
+    join(app, 'node_modules/builder/package.json'),
+    '{"name":"builder","main":"dist/index.js"}',
+  );
+  write(
+    join(app, 'node_modules/builder/dist/index.js'),
+    builder.outputText.replace(/\/\/# sourceMappingURL=.*$/m, '//# sourceMappingURL=index.js.map'),
+  );
+  write(
+    join(app, 'node_modules/builder/dist/index.js.map'),
+    JSON.stringify({ ...builderMap, sources: ['../../src/index.ts'] }),
+  );
+  write(
+    join(app, 'awaited.js'),
+    `const builder = require('builder');
+async function load(i) {
+  // Half the queries run after a nextTick: Node then drains the job queue itself.
+  if (i % 2 === 1) await new Promise((done) => process.nextTick(done));
+  return await builder.select('select ' + i);
+}
+(async () => {
+  const out = [];
+  for (let i = 0; i < 40; i++) out.push(await load(i));
+  process.stdout.write(JSON.stringify(out));
+})();
+`,
+  );
   write(
     join(app, 'main.js'),
     `const pg = require('pg');
@@ -138,6 +192,24 @@ describe('the query-source preload (F1b)', () => {
       file: 'apps/shop/src/db.ts',
       line: 5,
     });
+  });
+
+  it('finds the line that awaited a query object, once the first such query shows it is needed', () => {
+    const sources = (run('awaited.js') as string[]).map((text) => sqlSource(text));
+    // The first query turns the hook on, so it has no line of its own.
+    expect(sources[0]?.frames ?? []).toEqual([]);
+    const found = sources.flatMap((source, index) =>
+      source?.frames.some((frame) => frame.file === 'awaited.js' && frame.line === 5) === true
+        ? [index]
+        : [],
+    );
+    // One promise in four keeps a stack: of 40 queries, several name their line, both those
+    // run straight from the job queue and those Node ran after a nextTick.
+    expect(found.filter((index) => index % 2 === 0).length).toBeGreaterThanOrEqual(2);
+    expect(found.filter((index) => index % 2 === 1).length).toBeGreaterThanOrEqual(2);
+    for (const source of sources) {
+      expect(source?.packages).toEqual(['builder']);
+    }
   });
 
   it('does nothing in an app without pg', () => {

@@ -52,7 +52,12 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
   var PREFIX = '/*pairrun_source=';
   var MAX_FRAMES = 8;
   var MAX_PACKAGES = 8;
-  var path, fs, Module, url;
+  // One promise in SAMPLE keeps a short stack once the hook is on (see lostCaller).
+  var SAMPLE = 4;
+  var AWAIT_FRAMES = 4;
+  // Folder names that a package's own nested source maps leave behind (node_modules/src/…).
+  var NOT_PACKAGES = ['src', 'lib', 'dist', 'build', 'esm', 'cjs', 'es', 'source', 'sources'];
+  var path, fs, Module, url, v8;
   try {
     path = require('path');
     fs = require('fs');
@@ -61,11 +66,22 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
   } catch (e) {
     return;
   }
+  try {
+    v8 = require('v8');
+  } catch (e) {
+    v8 = undefined;
+  }
   var cwd = process.cwd();
   var root = process.env.PAIRRUN_SOURCE_ROOT || '';
   var self = __filename;
   var maps = new Map();
   var frames = new Map();
+  // Stacks kept at the moment a promise was made, and the promise whose job runs now.
+  var awaited = new WeakMap();
+  var current;
+  var hookOn = false;
+  // xorshift32: random, so the kept promises don't fall in step with a loop's rhythm.
+  var seed = 2463534242;
 
   function patch(pg) {
     try {
@@ -126,25 +142,100 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
     return encodeURIComponent(text).replace(/'/g, '%27');
   }
 
+  function structured(holder) {
+    var prepare = Error.prepareStackTrace;
+    try {
+      Error.prepareStackTrace = function (_error, callSites) {
+        return callSites;
+      };
+      return holder.stack;
+    } finally {
+      Error.prepareStackTrace = prepare;
+    }
+  }
+
   function callers() {
     var limit = Error.stackTraceLimit;
-    var prepare = Error.prepareStackTrace;
     var holder = {};
     var sites;
     try {
       Error.stackTraceLimit = 40;
-      Error.prepareStackTrace = function (_error, callSites) {
-        return callSites;
-      };
       Error.captureStackTrace(holder, callers);
-      sites = holder.stack;
     } finally {
       Error.stackTraceLimit = limit;
-      Error.prepareStackTrace = prepare;
     }
+    sites = structured(holder);
     if (!Array.isArray(sites)) return undefined;
     var own = [];
     var packages = [];
+    read(sites, own, packages);
+    if (lostCaller(sites)) {
+      // The query started inside "await <query object>": V8 doesn't know who awaited it,
+      // so add the stack kept when that await made its promise, if this one was kept.
+      var kept = current === undefined ? undefined : awaited.get(current);
+      var more = kept === undefined ? undefined : structured(kept);
+      if (Array.isArray(more)) read(more, own, packages);
+      else startHook();
+    }
+    return { frames: own, packages: packages };
+  }
+
+  // A stack that ends in a then() run straight from the job queue, with no async frames:
+  // what "await <thenable>" leaves (drizzle, knex and other query builders).
+  function lostCaller(sites) {
+    if (sites.length === 0 || sites.length >= 40) return false;
+    for (var i = 0; i < sites.length; i++) {
+      if (sites[i].isAsync && sites[i].isAsync()) return false;
+    }
+    // Node's own frames that drain the job queue (processTicksAndRejections) don't count.
+    var at = sites.length - 1;
+    while (at > 0 && isInternal(sites[at].getFileName && sites[at].getFileName())) at--;
+    var last = sites[at];
+    var name = (last.getFunctionName && last.getFunctionName()) || (last.getMethodName && last.getMethodName()) || '';
+    return name === 'then' || /\.then$/.test(name);
+  }
+
+  function isInternal(file) {
+    return typeof file !== 'string' || file === '' || /^(?:node|internal)[:/]/.test(file);
+  }
+
+  // Keeps a short stack for one promise in SAMPLE, from the first lost caller on. The hook
+  // costs nothing for apps that never await a query object; for those that do, it costs a
+  // little on each promise, so only some promises keep one. A query that runs often still
+  // gets its line from the runs that were kept.
+  function startHook() {
+    if (hookOn) return;
+    hookOn = true;
+    try {
+      if (!v8 || !v8.promiseHooks || typeof v8.promiseHooks.createHook !== 'function') return;
+      v8.promiseHooks.createHook({
+        init: function keep(promise) {
+          seed ^= seed << 13;
+          seed ^= seed >>> 17;
+          seed ^= seed << 5;
+          if ((seed >>> 0) % SAMPLE !== 0) return;
+          var limit = Error.stackTraceLimit;
+          try {
+            Error.stackTraceLimit = AWAIT_FRAMES;
+            var holder = {};
+            Error.captureStackTrace(holder, keep);
+            awaited.set(promise, holder);
+          } catch (e) {
+          } finally {
+            Error.stackTraceLimit = limit;
+          }
+        },
+        before: function (promise) {
+          current = promise;
+        },
+        after: function () {
+          current = undefined;
+        },
+      });
+    } catch (e) {}
+  }
+
+  function read(sites, own, packages) {
     for (var i = 0; i < sites.length; i++) {
       var site = sites[i];
       var file = site.getFileName ? site.getFileName() : undefined;
@@ -160,7 +251,6 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
         if (where !== undefined) own.push(where + ':' + frame.line);
       }
     }
-    return { frames: own, packages: packages };
   }
 
   function addPackage(packages, file) {
@@ -170,7 +260,7 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
     if (at === -1) return;
     var parts = text.slice(at + '/node_modules/'.length).split('/');
     var name = parts[0] && parts[0].charAt(0) === '@' ? parts[0] + '/' + parts[1] : parts[0];
-    if (!name || name === '.pnpm' || name.charAt(0) === '.') return;
+    if (!name || name === '.pnpm' || name.charAt(0) === '.' || NOT_PACKAGES.indexOf(name) !== -1) return;
     if (packages.indexOf(name) === -1) packages.push(name);
   }
 

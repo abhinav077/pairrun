@@ -86,7 +86,7 @@ export async function runDoctor(
   const out = args.out === undefined ? undefined : resolve(cwd, args.out);
   if (out !== undefined && existsSync(out) && readdirSync(out).length > 0) {
     throw new ConfigError(
-      `--out ${args.out} isn't empty: give a new or empty folder, so doctor's files can't mix with others`,
+      `--out ${args.out ?? out} isn't empty: give a new or empty folder, so doctor's files can't mix with others`,
     );
   }
   io.stdout('pairrun doctor\n\n');

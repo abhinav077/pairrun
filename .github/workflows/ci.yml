@@ -455,7 +455,6 @@ jobs:
     timeout-minutes: 30
     env:
       NEXT_TELEMETRY_DISABLED: '1'
-      RESET_LOG_DIR: ${{ runner.temp }}/resets
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -472,6 +471,9 @@ jobs:
       - name: Write the settings and flows on a branch
         working-directory: examples/shop
         run: |
+          # Where the Redis reset writes one line per run (the runner context isn't allowed in env).
+          RESET_LOG_DIR="$RUNNER_TEMP/resets"
+          echo "RESET_LOG_DIR=$RESET_LOG_DIR" >> "$GITHUB_ENV"
           mkdir -p perf/real-app "$RESET_LOG_DIR"
           cat > docker-compose.real-app.yml <<'EOF'
           include:

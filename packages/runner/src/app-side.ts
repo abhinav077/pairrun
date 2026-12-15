@@ -575,6 +575,7 @@ export class AppSide {
         const output = tail.map((line) => `\n  │ ${line}`).join('');
         throw new Error(
           `pairrun: the ${this.side} side's reset of "${service}" (app.reset) failed: ${describe(error)}${output}`,
+          { cause: error },
         );
       }
     }

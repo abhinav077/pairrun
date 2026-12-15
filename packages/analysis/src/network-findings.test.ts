@@ -38,6 +38,90 @@ const thrice = (...steps: StepNetwork[]): RunMetrics[] => [
 const HOME = ['GET /', 'GET /api/cart'];
 
 describe('networkFindings', () => {
+  describe('build files renamed with a hash that looks like a name (1.1.3)', () => {
+    it('counts them as one file, not a new and a removed one', () => {
+      const base = thrice(
+        step('open home', [
+          'GET /',
+          { key: 'GET /assets/UserAvatar-CdetdTyj.js', uncompressed: true },
+          'GET /assets/map-pin-cnnmmabi.js',
+          'GET /assets/mention-view-BRG_Y-83.js',
+          'GET /static/js/columns.BlkWkIxG.chunk.js',
+        ]),
+      );
+      const pr = thrice(
+        step('open home', [
+          'GET /',
+          { key: 'GET /assets/UserAvatar-BbogTimy.js', uncompressed: true },
+          'GET /assets/map-pin-i_wbyicx.js',
+          'GET /assets/mention-view-RaynaAmq.js',
+          'GET /static/js/columns.CpKHLUDj.chunk.js',
+        ]),
+      );
+      expect(networkFindings('home', base, pr)).toEqual([]);
+    });
+
+    it('pairs a word-like hash with one the probe already collapsed', () => {
+      const base = thrice(step('open home', ['GET /assets/:hash.js']));
+      const pr = thrice(step('open home', ['GET /assets/AudioAttachmentItem-DpLQqCkU.js']));
+      expect(networkFindings('home', base, pr)).toEqual([]);
+    });
+
+    it('still reports a new file with no renamed partner, under its own name', () => {
+      const base = thrice(step('open home', ['GET /', 'GET /assets/UserAvatar-CdetdTyj.js']));
+      const pr = thrice(
+        step('open home', [
+          'GET /',
+          'GET /assets/UserAvatar-BbogTimy.js',
+          'GET /fonts/Inter-SemiBold.woff2',
+        ]),
+      );
+      expect(networkFindings('home', base, pr).map((f) => `${f.type} ${f.subject}`)).toEqual([
+        'new-request GET /fonts/Inter-SemiBold.woff2',
+      ]);
+    });
+
+    it('counts an extra renamed chunk as one more hashed file, as the probe does', () => {
+      const base = thrice(step('open home', ['GET /assets/:hash.js']));
+      const pr = thrice(
+        step('open home', ['GET /assets/:hash.js', 'GET /assets/EditSession-FunEhwsq.js']),
+      );
+      expect(networkFindings('home', base, pr).map((f) => `${f.type} ${f.subject}`)).toEqual([
+        'more-requests GET /assets/:hash.js',
+      ]);
+    });
+
+    it('keeps names that are in both builds, and a real name with no partner', () => {
+      const base = thrice(step('open home', ['GET /assets/vendor-ReactDom.js']));
+      const pr = thrice(
+        step('open home', ['GET /assets/vendor-ReactDom.js', 'GET /fonts/Inter-SemiBold.woff2']),
+      );
+      expect(networkFindings('home', base, pr).map((f) => `${f.type} ${f.subject}`)).toEqual([
+        'new-request GET /fonts/Inter-SemiBold.woff2',
+      ]);
+    });
+
+    it('reports a renamed file that lost its compression under the shared name', () => {
+      const base = thrice(step('open home', ['GET /assets/UserAvatar-CdetdTyj.js']));
+      const pr = thrice(
+        step('open home', [{ key: 'GET /assets/UserAvatar-BbogTimy.js', uncompressed: true }]),
+      );
+      expect(networkFindings('home', base, pr).map((f) => `${f.type} ${f.subject}`)).toEqual([
+        'uncompressed GET /assets/:hash.js',
+      ]);
+    });
+
+    it('adds up a file split in two under the shared name', () => {
+      const base = thrice(step('open home', ['GET /assets/index-CdetdTyj.js']));
+      const pr = thrice(
+        step('open home', ['GET /assets/index-BbogTimy.js', 'GET /assets/index-RaynaAmq.js']),
+      );
+      expect(
+        networkFindings('home', base, pr).map((f) => `${f.type} ${f.subject} ${f.pr}`),
+      ).toEqual(['more-requests GET /assets/:hash.js 2×']);
+    });
+  });
+
   it('finds nothing when both sides do the same (A/A)', () => {
     const runs = thrice(step('open shop', HOME), step('open product', ['GET /products/:id']));
     expect(networkFindings('browse', runs, runs)).toEqual([]);
@@ -390,5 +474,20 @@ describe('analyzeComparison in a full run', () => {
     expect(analysis.mode).toBe('full');
     expect(analysis.findings).toMatchObject([{ type: 'n-plus-one', verdict: 'regression' }]);
     expect(analysis.outcome).toBe('regression');
+  });
+});
+
+describe('asHashed', () => {
+  it('gives the key the probe gives a file whose hash it recognises', async () => {
+    const { asHashed } = await import('./renamed-files.js');
+    expect(asHashed('GET /assets/UserAvatar-CdetdTyj.js')).toBe('GET /assets/:hash.js');
+    expect(asHashed('GET /assets/mention-view-BRG_Y-83.js')).toBe('GET /assets/:hash.js');
+    expect(asHashed('GET /assets/MemoViewContext-i_wbyicx.js')).toBe('GET /assets/:hash.js');
+    expect(asHashed('GET /static/js/columns.BlkWkIxG.chunk.js')).toBe(
+      'GET /static/js/columns.:hash.chunk.js',
+    );
+    expect(asHashed('GET /assets/index-CdetdTyj.js.map')).toBe('GET /assets/:hash.js.map');
+    expect(asHashed('GET /api/cart')).toBeUndefined();
+    expect(asHashed('GET /assets/logo.svg')).toBeUndefined();
   });
 });

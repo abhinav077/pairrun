@@ -55,9 +55,22 @@ export type {
   SourceFrame,
   StepEvidence,
 } from './evidence.js';
-export type { QueryCount, QueryMark, RequestWindow, RunQueries, StepQueries } from './queries.js';
+export type {
+  QueryCount,
+  QueryFrame,
+  QueryMark,
+  RequestWindow,
+  RunQueries,
+  StepQueries,
+} from './queries.js';
 export { normalizeMessage } from './normalize-message.js';
-export { isSessionStatement, normalizeSql, sqlRoute } from './normalize-sql.js';
+export {
+  isSessionStatement,
+  normalizeSql,
+  sqlRoute,
+  sqlSource,
+  type SqlSource,
+} from './normalize-sql.js';
 export { normalizeUrl, requestKey } from './normalize-url.js';
 export { isSecretSegment, scrubPath, SECRET_SEGMENT } from './url-secrets.js';
 export { REMOVED, scrubTrace, scrubTraceFile } from './trace-scrub.js';

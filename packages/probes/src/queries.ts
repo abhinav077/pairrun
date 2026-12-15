@@ -18,6 +18,20 @@ export interface QueryCount {
   readonly ms: number;
   /** The request it ran during (`GET /products/:id`), or its sqlcommenter route (spec F1). */
   readonly route?: string;
+  /**
+   * The app's own lines that sent it, innermost first, from the query-source preload (F1b):
+   * the stack seen most often among this shape's queries in the step.
+   */
+  readonly stack?: readonly QueryFrame[];
+  /** npm packages on those queries' stacks (F1b, F10), innermost first. */
+  readonly packages?: readonly string[];
+}
+
+/** One line of a query's stack (F1b). */
+export interface QueryFrame {
+  readonly file: string;
+  /** 1-based. */
+  readonly line: number;
 }
 
 /** The queries of one step. */

@@ -21,6 +21,7 @@ import type {
   LcpElement,
   LineRanges,
   RunEvidence,
+  RunQueries,
   SourceFrame,
   StepEvidence,
 } from '@pairrun/probes';
@@ -60,6 +61,11 @@ export interface FlowEvidence {
   readonly flow: string;
   readonly base: readonly RunEvidence[];
   readonly pr: readonly RunEvidence[];
+  /**
+   * Each run's database queries (any kind of run), with the stacks the query-source preload
+   * gave them (F1b): where a database finding's queries came from.
+   */
+  readonly queries?: { readonly base: readonly RunQueries[]; readonly pr: readonly RunQueries[] };
 }
 
 /** F9 for one flow: what got slower, seen side by side. */
@@ -98,7 +104,11 @@ export function attachCauses(analysis: ComparisonAnalysis, input: CauseInput): C
 
   const findings = analysis.findings.map((finding) => {
     if (finding.verdict === 'info') return finding;
-    const cause = finder.forFinding(finding, evidenceOf(finding.flow));
+    const cause = finder.forFinding(
+      finding,
+      evidenceOf(finding.flow),
+      byFlow.get(finding.flow)?.queries,
+    );
     return cause === undefined ? finding : { ...finding, cause };
   });
   const results = analysis.results.map((result) => {
@@ -171,6 +181,49 @@ function notCoveredFiles(
     .filter((path) => shipped.includes(path) && !ran.includes(path));
 }
 
+/**
+ * The stacks of the PR runs' queries in a step whose shape `wanted` accepts (F1c): one per
+ * run and shape, in the order `wanted`'s shapes appear. Empty without the preload.
+ */
+function queryStacks(
+  queries: FlowEvidence['queries'],
+  step: string,
+  wanted: (sql: string) => boolean,
+): SourceFrame[][] {
+  return (queries?.pr ?? []).flatMap((run) =>
+    stepOfQueries(run, step).flatMap((query) =>
+      wanted(query.sql) && query.stack !== undefined && query.stack.length > 0
+        ? [[...query.stack]]
+        : [],
+    ),
+  );
+}
+
+/**
+ * The shapes the PR ran more of in a step than base ever did (every PR run more than every
+ * base run), the most grown first: what a "more queries" finding is made of.
+ */
+function grownShapes(queries: FlowEvidence['queries'], step: string): string[] {
+  if (queries === undefined || queries.pr.length === 0) return [];
+  const counts = (runs: readonly RunQueries[], sql: string): number[] =>
+    runs.map((run) => stepOfQueries(run, step).find((q) => q.sql === sql)?.count ?? 0);
+  const shapes = new Set(queries.pr.flatMap((run) => stepOfQueries(run, step).map((q) => q.sql)));
+  return [...shapes]
+    .map((sql) => ({
+      sql,
+      grew: Math.min(...counts(queries.pr, sql)) - Math.max(0, ...counts(queries.base, sql)),
+    }))
+    .filter((shape) => shape.grew > 0)
+    .sort((a, b) => b.grew - a.grew || (a.sql < b.sql ? -1 : 1))
+    .map((shape) => shape.sql);
+}
+
+/** A run's queries of one step; the whole flow's when the run couldn't tell its steps apart. */
+function stepOfQueries(run: RunQueries, step: string): RunQueries['steps'][number]['queries'] {
+  if (run.perFlow === true) return run.steps.flatMap((s) => s.queries);
+  return run.steps.find((s) => s.step === step)?.queries ?? [];
+}
+
 /** Merges the runs' evidence of one step (every step when `step` is undefined). */
 function stepsOf(runs: readonly RunEvidence[], step: string | undefined): StepEvidence[] {
   return runs.flatMap((run) => run.steps.filter((s) => step === undefined || s.step === step));
@@ -187,13 +240,22 @@ class CauseFinder {
     this.#files = diff.files.filter((file) => file.status !== 'deleted');
   }
 
-  forFinding(finding: Finding, runs: readonly RunEvidence[]): Cause | undefined {
+  forFinding(
+    finding: Finding,
+    runs: readonly RunEvidence[],
+    queries?: FlowEvidence['queries'],
+  ): Cause | undefined {
     const steps = stepsOf(runs, finding.step);
     switch (finding.type) {
-      case 'query-n-plus-one':
-        return this.fromWords(finding.subject);
-      case 'more-queries':
-        return undefined;
+      case 'query-n-plus-one': {
+        // F1b: the stacks the preload gave the queries, then words, as before.
+        const stacks = queryStacks(queries, finding.step, (sql) => sql === finding.subject);
+        return this.fromStacks(stacks) ?? this.fromWords(finding.subject);
+      }
+      case 'more-queries': {
+        const grown = grownShapes(queries, finding.step);
+        return this.fromStacks(queryStacks(queries, finding.step, (sql) => grown.includes(sql)));
+      }
       case 'new-error': {
         const kind = finding.errorKind ?? 'console';
         if (kind === 'http' || kind === 'failed-request') {

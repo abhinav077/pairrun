@@ -34,6 +34,7 @@ import {
   studyModel,
   unpauseContainers,
   withBuildCache,
+  withQuerySource,
   type ComposeModel,
 } from './compose.js';
 import {
@@ -62,6 +63,7 @@ import {
   withStatementLog,
   type QueryLog,
 } from './query-log.js';
+import { SOURCE_ROOT_ENV, withPreload, writeQuerySourcePreload } from './query-source.js';
 import { onCpus } from './study.js';
 
 /** Where a side failed: building, starting, seeding, logging in (auth.setup), or during the runs. */
@@ -101,6 +103,11 @@ export interface AppSideOptions {
   readonly signal?: AbortSignal;
   /** The noise study's settings for this side (study.ts). Default: none of them. */
   readonly study?: SideStudy;
+  /**
+   * This side's checkout (its worktree's top folder): the query-source preload writes paths
+   * from it (F1b). Without it, paths are from the app's folder.
+   */
+  readonly sourceRoot?: string;
   /** `gha`: Docker builds read and write GitHub Actions' cache (C1; the Action sets it up). */
   readonly dockerCache?: 'gha';
   /**
@@ -171,6 +178,8 @@ export class AppSide {
   #queryLog: QueryLog | undefined;
   /** Why the database probe is off, once that's known. */
   #probeOff: string | undefined;
+  /** The query-source preload's file, once written (F1b). */
+  #preload: string | undefined;
 
   constructor(options: AppSideOptions) {
     this.side = options.side;
@@ -269,7 +278,12 @@ export class AppSide {
     });
     const cached =
       this.#options.dockerCache === 'gha' ? withBuildCache(studied, { side: this.side }) : studied;
-    this.#model = this.#withQueryProbe(cached);
+    const probed = this.#withQueryProbe(cached);
+    const preload = this.#querySourceFile();
+    this.#model =
+      app.mode === 'compose' && preload !== undefined
+        ? withQuerySource(probed, app.service, preload)
+        : probed;
     this.#warnings = isolated.warnings;
     this.#project = new ComposeProject(
       this.#options.project,
@@ -340,7 +354,7 @@ export class AppSide {
     const cpus = this.#options.study?.cpus;
     const child = startProcess(cpus === undefined ? app.start : onCpus(cpus, app.start), {
       cwd: appDir,
-      env: { ...this.#appEnv(), PORT: String(port) },
+      env: { ...this.#appEnv(), ...this.#querySourceEnv(), PORT: String(port) },
     });
     this.#process = child;
     const pidFile = pidFileOf(workDir, this.side);
@@ -737,6 +751,35 @@ export class AppSide {
       'start',
       `${file} isn't in the ${this.side} commit, so its services can't be started.${why}`,
     );
+  }
+
+  /**
+   * The query-source preload (F1b), written into this side's work folder the first time it's
+   * asked for. Undefined when it's off: `app.query_source: off`, or no query probe to read it.
+   */
+  #querySourceFile(): string | undefined {
+    const { app, cleanup, workDir } = this.#options;
+    if (app.querySource === false || app.database?.queries !== true) return undefined;
+    if (this.#preload === undefined) {
+      const dir = join(workDir, `${this.side}-preload`);
+      cleanup.add(`remove the ${this.side} query-source preload`, () => {
+        rmSync(dir, { recursive: true, force: true });
+        return Promise.resolve();
+      });
+      this.#preload = writeQuerySourcePreload(dir);
+    }
+    return this.#preload;
+  }
+
+  /** What `app.start` gets for the preload (plain commands): `NODE_OPTIONS` and the paths' root. */
+  #querySourceEnv(): NodeJS.ProcessEnv {
+    const file = this.#querySourceFile();
+    if (file === undefined) return {};
+    const { sourceRoot } = this.#options;
+    return {
+      NODE_OPTIONS: withPreload(this.#appEnv()['NODE_OPTIONS'], file),
+      ...(sourceRoot === undefined ? {} : { [SOURCE_ROOT_ENV]: sourceRoot }),
+    };
   }
 
   /** The app's environment: pairrun's, plus the database URL under `url_env` (plain commands). */

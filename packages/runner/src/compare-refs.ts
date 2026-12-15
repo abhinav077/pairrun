@@ -437,6 +437,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         side,
         app: config.app,
         appDir: join(worktree, appPath),
+        sourceRoot: worktree,
         project,
         workDir,
         env: secrets.env,

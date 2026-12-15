@@ -24,6 +24,8 @@ import { dirname, posix, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { CONTAINER_PRELOAD, withPreload } from './query-source.js';
+
 /** How many lines of output an error keeps (spec I6: the last 50, scrubbed, go to the run log). */
 const TAIL_LINES = 50;
 
@@ -306,6 +308,32 @@ export function studyModel(model: ComposeModel, rewrite: StudyRewrite): ComposeM
     }),
   );
   return { ...model, services };
+}
+
+/**
+ * The query-source preload in the app's container (spec F1b): the file mounted read-only at
+ * CONTAINER_PRELOAD, and `NODE_OPTIONS` set to require it, after whatever the service sets
+ * itself. A pure function; the model is returned as it is when the service isn't in it.
+ */
+export function withQuerySource(model: ComposeModel, service: string, file: string): ComposeModel {
+  const app = model.services[service];
+  if (app === undefined) return model;
+  const own = app.environment?.['NODE_OPTIONS'];
+  const mount = { type: 'bind', source: file, target: CONTAINER_PRELOAD, read_only: true };
+  return {
+    ...model,
+    services: {
+      ...model.services,
+      [service]: {
+        ...app,
+        environment: {
+          ...app.environment,
+          NODE_OPTIONS: withPreload(own ?? undefined, CONTAINER_PRELOAD),
+        },
+        volumes: [...(app.volumes ?? []), mount],
+      },
+    },
+  };
 }
 
 /**

@@ -1,4 +1,4 @@
-import type { RunEvidence, StepEvidence } from '@pairrun/probes';
+import type { RunEvidence, RunQueries, StepEvidence } from '@pairrun/probes';
 import { describe, expect, it } from 'vitest';
 
 import type { ComparisonAnalysis, TimingResult } from './analyze-comparison.js';
@@ -300,6 +300,92 @@ describe('database findings', () => {
       label: 'likely',
       how: 'words',
     });
+  });
+
+  /** Runs whose step `home` ran `sql` `count` times, sent from `stack`. */
+  function queryRuns(
+    sql: string,
+    count: number,
+    stack?: { file: string; line: number }[],
+  ): RunQueries[] {
+    return [
+      {
+        steps: [
+          {
+            step: 'home',
+            ms: 1,
+            queries: [{ sql, count, ms: 1, ...(stack === undefined ? {} : { stack }) }],
+          },
+        ],
+      },
+    ];
+  }
+
+  function queryCause(f: Finding, diff: PrDiff, queries: FlowEvidence['queries']) {
+    const evidence: FlowEvidence[] = [
+      { flow: 'browse', base: [], pr: [], ...(queries === undefined ? {} : { queries }) },
+    ];
+    return attachCauses(analysis({ findings: [f] }), { diff, appDir: 'examples/shop', evidence })
+      .findings[0]?.cause;
+  }
+
+  const shape = 'select avg("reviews"."rating") from "reviews" where "reviews"."product_id" = ?';
+  // The preload's paths are from the checkout's top folder; the loop's line didn't change,
+  // the line that calls it did.
+  const stack = [
+    { file: catalog, line: 140 },
+    { file: catalog, line: 126 },
+    { file: 'examples/shop/src/app/page.tsx', line: 12 },
+  ];
+  const loopDiff = diffOf(
+    fileDiff(catalog, { 126: 'return ratingsOneByOne(productIds);' }, { 123: 'x', 129: 'y' }),
+  );
+
+  it('called from your diff: the stack the preload gave the queries (F1c)', () => {
+    const f = finding({ type: 'query-n-plus-one', verdict: 'regression', subject: shape });
+    expect(
+      queryCause(f, loopDiff, { base: queryRuns(shape, 1), pr: queryRuns(shape, 24, stack) }),
+    ).toEqual({ file: catalog, line: 126, label: 'called-from-diff', how: 'stack' });
+    // In your diff when the query's own line changed; paths from the app's folder work too.
+    const own = [{ file: 'src/lib/catalog.ts', line: 127 }];
+    expect(
+      queryCause(f, loopDiff, { base: queryRuns(shape, 1), pr: queryRuns(shape, 24, own) }),
+    ).toEqual({
+      file: catalog,
+      line: 126,
+      label: 'in-diff',
+      how: 'stack',
+      seen: { file: catalog, line: 127 },
+    });
+  });
+
+  it('more queries: the stacks of the shapes that grew', () => {
+    const f = finding({ type: 'more-queries', verdict: 'warning', subject: 'Database queries' });
+    const base: RunQueries[] = [
+      { steps: [{ step: 'home', ms: 1, queries: [{ sql: 'select ?', count: 3, ms: 1 }] }] },
+    ];
+    const pr: RunQueries[] = [
+      {
+        steps: [
+          {
+            step: 'home',
+            ms: 1,
+            queries: [
+              { sql: 'select ?', count: 3, ms: 1, stack: [{ file: 'src/lib/other.ts', line: 1 }] },
+              { sql: shape, count: 4, ms: 1, stack },
+            ],
+          },
+        ],
+      },
+    ];
+    expect(queryCause(f, loopDiff, { base, pr })).toEqual({
+      file: catalog,
+      line: 126,
+      label: 'called-from-diff',
+      how: 'stack',
+    });
+    // Without stacks, still none.
+    expect(queryCause(f, loopDiff, undefined)).toBeUndefined();
   });
 
   it('nothing when no hunk shares enough words', () => {

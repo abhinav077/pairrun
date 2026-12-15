@@ -36,6 +36,7 @@ import {
   type TimingMetricName,
 } from '@pairrun/analysis';
 import type { NoiseLevels, NoiseMetric, ThresholdFloors } from '@pairrun/config';
+import type { RunQueries } from '@pairrun/probes';
 import {
   formatComment,
   htmlReport,
@@ -836,17 +837,27 @@ export function analysisJson(analysis: ComparisonAnalysis): Record<string, unkno
 
 /** Each flow's evidence for the cause finder (F2): its runs that recorded some, per side. */
 export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
-  const flows = new Map<string, { base: RunRecord['evidence'][]; pr: RunRecord['evidence'][] }>();
-  for (const run of runs) {
-    if (run.evidence === undefined) continue;
-    let entry = flows.get(run.flow);
-    if (entry === undefined) flows.set(run.flow, (entry = { base: [], pr: [] }));
-    entry[run.side].push(run.evidence);
+  interface Entry {
+    readonly base: NonNullable<RunRecord['evidence']>[];
+    readonly pr: NonNullable<RunRecord['evidence']>[];
+    readonly queries: { readonly base: RunQueries[]; readonly pr: RunQueries[] };
   }
-  return [...flows].map(([flow, { base, pr }]) => ({
+  const flows = new Map<string, Entry>();
+  for (const run of runs) {
+    const queries = run.failure === undefined ? run.metrics?.queries : undefined;
+    if (run.evidence === undefined && queries === undefined) continue;
+    let entry = flows.get(run.flow);
+    if (entry === undefined) {
+      flows.set(run.flow, (entry = { base: [], pr: [], queries: { base: [], pr: [] } }));
+    }
+    if (run.evidence !== undefined) entry[run.side].push(run.evidence);
+    if (queries !== undefined) entry.queries[run.side].push(queries);
+  }
+  return [...flows].map(([flow, { base, pr, queries }]) => ({
     flow,
-    base: base.filter((e) => e !== undefined),
-    pr: pr.filter((e) => e !== undefined),
+    base,
+    pr,
+    ...(queries.pr.length === 0 ? {} : { queries }),
   }));
 }
 

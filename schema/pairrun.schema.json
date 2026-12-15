@@ -91,6 +91,10 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "query_source": {
+          "description": "Whether pairrun loads a small Node preload into the app (NODE_OPTIONS) that tags each node-postgres query with the file and line that sent it, so database findings name their line. Default on.",
+          "enum": ["on", "off", true, false, "true", "false"]
         }
       },
       "oneOf": [

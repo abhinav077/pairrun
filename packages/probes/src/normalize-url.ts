@@ -53,10 +53,17 @@ export function requestKey(method: string, url: string, appOrigin?: string): str
 function hashedName(segment: string, chunk: boolean): string {
   const parts = segment.split('.');
   if (parts.length < 2) return looksLikeHash(segment) ? ':hash' : segment;
+  if (chunk && parts[0] !== '') {
+    // Turbopack's names may hold dots themselves (`0diix~9.qmbns.js`,
+    // `0vwfhvspeag7..css`), so everything before the extension is the hash.
+    const extension =
+      parts.at(-1) === 'map' && parts.length > 2 ? parts.slice(-2) : parts.slice(-1);
+    return [':hash', ...extension].join('.');
+  }
   return parts
     .map((part, index) => {
       if (index === parts.length - 1) return part;
-      return (chunk && index === 0 && part !== '') || looksLikeHash(part) ? ':hash' : part;
+      return looksLikeHash(part) ? ':hash' : part;
     })
     .join('.');
 }
@@ -70,6 +77,7 @@ function hashedName(segment: string, chunk: boolean): string {
  */
 function looksLikeHash(part: string): boolean {
   if (!/^[A-Za-z0-9_-]{8,}$/.test(part)) return false;
+  if (viteNameHash(part)) return true;
   const pieces = part.split(/[-_]/);
   if (pieces.some(shortMixedCaseHash)) return true;
   if (!/\d/.test(part)) return false;
@@ -84,11 +92,34 @@ function looksLikeHash(part: string): boolean {
  */
 function shortMixedCaseHash(piece: string): boolean {
   return (
-    /^[A-Za-z]{8}$/.test(piece) &&
-    /[a-z]/.test(piece) &&
-    /[A-Z]/.test(piece) &&
-    !/^[A-Z]?[a-z]+(?:[A-Z][a-z]+)*$/.test(piece)
+    /^[A-Za-z]{8}$/.test(piece) && /[a-z]/.test(piece) && /[A-Z]/.test(piece) && !readsAsWord(piece)
   );
+}
+
+/**
+ * Vite's `[name]-[hash]`, where the 8-character hash may itself hold `-` or `_`
+ * (`index-DlIy-nGY`, `mermaid-to-excalidraw-D-aVQaad`, `index-_VvfBPZD`), so
+ * splitting at `-` breaks it apart (found in the M13 replay of excalidraw). The
+ * last 8 characters after a `-`, with both cases, and not a TitleCase or camelCase
+ * word unless `-`, `_` or a digit is inside (`settings-PageView` stays).
+ */
+function viteNameHash(part: string): boolean {
+  if (part.length < 10 || part[part.length - 9] !== '-') return false;
+  const tail = part.slice(-8);
+  if (!/[A-Z]/.test(tail)) return false;
+  if (/^[A-Z]{8}$/.test(tail)) return true; // `DVBXYQYQ`
+  return /[a-z]/.test(tail) && (/[-_\d]/.test(tail) || !readsAsWord(tail));
+}
+
+/**
+ * A TitleCase or camelCase word (`PageView`, `useState`, `Settings`): each part at
+ * least 3 letters with a vowel. Hashes that only look camelCase (`BcWvOjIx`,
+ * `BpsfRxuj`, `jdYiPokc`) fail it.
+ */
+function readsAsWord(letters: string): boolean {
+  if (!/^[A-Z]?[a-z]+(?:[A-Z][a-z]+)*$/.test(letters)) return false;
+  const parts = letters.match(/[A-Z]?[a-z]+/g) ?? [];
+  return parts.every((w) => w.length >= 3 && /[aeiouy]/i.test(w));
 }
 
 /** True for Next.js's chunk folder (`/_next/static/chunks/`), where file names are hashes. */

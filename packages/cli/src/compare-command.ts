@@ -650,6 +650,7 @@ export function analysisJson(analysis: ComparisonAnalysis): Record<string, unkno
     notes: analysis.notes,
     ...(analysis.diagnostics === undefined ? {} : { diagnostics: analysis.diagnostics }),
     ...(analysis.notCovered === undefined ? {} : { notCovered: analysis.notCovered }),
+    ...(analysis.notRun === undefined ? {} : { notRun: analysis.notRun }),
   };
 }
 

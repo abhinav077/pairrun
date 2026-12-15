@@ -1,9 +1,19 @@
-import type { ComparisonAnalysis, Finding, TimingResult } from '@pairrun/analysis';
+import {
+  notRunAnalysis,
+  type ComparisonAnalysis,
+  type Finding,
+  type TimingResult,
+} from '@pairrun/analysis';
 import { formatComment } from '@pairrun/report';
 import { DEFAULT_STUDY, type RunRecord } from '@pairrun/runner';
 import { describe, expect, it } from 'vitest';
 
-import { analysisJson, evidenceByFlow, withProbeNote } from './compare-command.js';
+import {
+  analysisJson,
+  commentSelection,
+  evidenceByFlow,
+  withProbeNote,
+} from './compare-command.js';
 import { ConfigError, EXIT, exitCodeFor, main, parseCompareArgs, summaryLine } from './index.js';
 
 const required = ['--base-url', 'http://localhost:3001', '--pr-url', 'http://localhost:3002'];
@@ -452,6 +462,22 @@ describe('outcome and summary', () => {
     expect(summaryLine(both)).toBe(
       '⛔ LCP regression in "home page": +300 ms (+1,200%)\n⚠️ TTFB got slower in "home page": +1,200 ms (+1,200%)',
     );
+  });
+
+  it('says why nothing was run, in the summary and the JSON (B6e)', () => {
+    const analysis = notRunAnalysis({ reason: 'not-covered', files: ['src/Gift.tsx'] });
+    expect(exitCodeFor(analysis.outcome)).toBe(0);
+    expect(summaryLine(analysis)).toBe(
+      '➖ Not covered: no flow loads the files this PR changed (src/Gift.tsx). Nothing was measured; add a flow that visits the page that uses them.',
+    );
+    expect(analysisJson(analysis)).toMatchObject({
+      outcome: 'pass',
+      notRun: { reason: 'not-covered', files: ['src/Gift.tsx'] },
+    });
+    expect(commentSelection({ reason: 'off', ran: ['a'], notRun: [] })).toBeUndefined();
+    expect(
+      commentSelection({ reason: 'selected', coverageFrom: 'abc', ran: ['a'], notRun: ['b'] }),
+    ).toEqual({ reason: 'selected', coverageFrom: 'abc', ran: ['a'], notRun: ['b'] });
   });
 
   it('says no flow could be compared when nothing was measured', () => {

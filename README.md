@@ -243,6 +243,7 @@ It prints `⛔ LCP regression in "browse"`, and lists the swapped image requests
 
 - [Getting started](guide/getting-started.md)
 - [How pairrun measures](guide/how-it-measures.md)
+- [Flows: using your Playwright tests](guide/flows.md)
 - [Error codes and exit codes](guide/errors.md)
 - [pairrun, Lighthouse CI and perfgate](guide/comparison.md)
 - [Dependabot and Renovate](guide/dependabot.md)

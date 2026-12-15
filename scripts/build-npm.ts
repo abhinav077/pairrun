@@ -36,13 +36,14 @@ const external = {
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out);
 await build({
-  // The two action/ scripts are what pairrun's GitHub Action runs besides the CLI
+  // The action/ scripts are what pairrun's GitHub Actions run besides the CLI
   // (it installs this package instead of building pairrun from source).
   entryPoints: {
     bin: 'packages/cli/src/bin.ts',
     index: 'packages/cli/src/index.ts',
     'action/app-mode': 'packages/action/src/app-mode.ts',
     'action/report-main': 'packages/action/src/report-main.ts',
+    'action/calibrate-main': 'packages/action/src/calibrate-main.ts',
   },
   absWorkingDir: root,
   outdir: join(out, 'dist'),

@@ -85,7 +85,7 @@ Merge it. From the next PR on, every PR gets the full comparison: page speed, re
 
 ## 5. Later: let it block merges
 
-pairrun starts warn-only. When you trust its results on your app, follow [Warn-only, then blocking](../README.md#warn-only-then-blocking) in the README: about 20 runs to measure the noise, then `blocking: on`.
+pairrun starts warn-only. The calibration workflow (`pairrun-calibrate.yml`, written by `init`) measures how noisy your app is with 20 comparisons of the default branch with itself, and opens a PR that writes it into `pairrun.yml` and says whether `blocking: on` is safe. See [Warn-only, then blocking](../README.md#warn-only-then-blocking) in the README. What the setup fingerprint covers: `pairrun.yml`'s `app`, `flows`, `auth`, `network`, `test_id_attribute` and `run.profile`, and the flow and login files themselves, but not files the flows import; after changing a shared helper, start the workflow by hand with `force`.
 
 ## Removing it
 

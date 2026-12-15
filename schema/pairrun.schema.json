@@ -227,6 +227,30 @@
         }
       }
     },
+    "calibration": {
+      "description": "When and on what the noise block was measured, as `pairrun calibrate-report --write` writes it: pairrun notes in the PR comment when it is more than 30 days old or the flows and app setup changed after it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["date", "comparisons", "fingerprint"],
+      "properties": {
+        "date": {
+          "description": "The day of the calibration, like \"2026-12-15\".",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "comparisons": {
+          "description": "How many A/A comparisons it came from.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "fingerprint": {
+          "description": "The setup it was measured on (app, flows, login and their files).",
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$"
+        }
+      }
+    },
     "run": {
       "type": "object",
       "additionalProperties": false,

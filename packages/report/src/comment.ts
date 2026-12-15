@@ -39,6 +39,15 @@ export interface CommentContext {
   readonly compared: ComparedUrls | ComparedCommits;
   /** Other sites the pages asked for, answered with an empty 204 on both sides (C12). */
   readonly blockedHosts?: readonly string[];
+  /**
+   * G6c: the repo's calibration (`calibration:` next to `noise:`): its date, age in days, and
+   * whether the flows or the app setup changed after it. Missing without one.
+   */
+  readonly calibration?: {
+    readonly date: string;
+    readonly ageDays: number;
+    readonly setupChanged: boolean;
+  };
   /** Added by the report workflow (G1, G6, I3): how the result is used on the PR. */
   readonly github?: GithubContext;
 }
@@ -148,7 +157,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
       return line === undefined ? [] : [line];
     }),
     ...analysis.notes.map((note) => `ℹ️ ${escape(note)}`),
-    ...calibrationLines(analysis),
+    ...calibrationLines(analysis, context.calibration),
   ];
   for (const remark of remarks) lines.push(remark, '');
 
@@ -748,16 +757,39 @@ export function formatChange(result: TimingResult): string {
 }
 
 /** G6: say when Δ came from the repo's calibration rather than this run's own pairs. */
-function calibrationLines(analysis: ComparisonAnalysis): string[] {
+function calibrationLines(
+  analysis: ComparisonAnalysis,
+  status: CommentContext['calibration'],
+): string[] {
   const timings = analysis.results.filter((r): r is TimingResult => r.kind === 'timing');
   const calibrated = timings.filter((r) => r.deltaFrom === 'calibration').length;
-  if (calibrated === 0) return [];
   const which =
     calibrated === timings.length ? 'every' : `${String(calibrated)} of ${String(timings.length)}`;
-  return [
-    `ℹ️ The smallest change that could be caught comes from this repo's calibration (\`noise\` in pairrun.yml) for ${which} timing result${which === 'every' ? '' : 's'}.`,
-  ];
+  const lines =
+    calibrated === 0
+      ? []
+      : [
+          `ℹ️ The smallest change that could be caught comes from this repo's calibration (\`noise\` in pairrun.yml) for ${which} timing result${which === 'every' ? '' : 's'}.`,
+        ];
+  // G6c: say when the calibration may no longer fit.
+  if (status !== undefined) {
+    const again = 'run the calibration workflow again (or `pairrun calibrate-report --write`).';
+    if (status.setupChanged) {
+      lines.push(
+        `⚠️ The flows or the app setup changed after this repo's calibration (${status.date}), so it may no longer fit: ${again}`,
+      );
+    }
+    if (status.ageDays > OLD_CALIBRATION_DAYS) {
+      lines.push(
+        `⚠️ This repo's calibration is ${String(status.ageDays)} days old (${status.date}), so the app or GitHub's machines may have changed since: ${again}`,
+      );
+    }
+  }
+  return lines;
 }
+
+/** G6c: a calibration older than this many days gets a note in the comment. */
+export const OLD_CALIBRATION_DAYS = 30;
 
 /** Δ in the metric's own terms: "5%" or "0.02". */
 export function formatDelta(result: TimingResult): string {

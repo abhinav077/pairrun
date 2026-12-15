@@ -610,7 +610,7 @@ describe('parseConfig: unknown and missing keys', () => {
 
   it('lists the known keys when nothing is close', () => {
     expect(problems(file(...MINIMAL, 'colour: blue'))).toEqual([
-      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, noise, run, comment, blocking, ignore, artifacts, test_id_attribute)',
+      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, noise, calibration, run, comment, blocking, ignore, artifacts, test_id_attribute)',
     ]);
   });
 

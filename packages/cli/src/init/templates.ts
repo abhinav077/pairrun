@@ -1,8 +1,10 @@
 /**
- * The files `pairrun init` writes (spec A1): pairrun.yml, the two workflow
- * stubs and a starter flow. The default stubs are the ones the README shows,
- * word for word (a test checks).
+ * The files `pairrun init` writes (spec A1): pairrun.yml, the three workflow
+ * stubs (measure, report, calibrate), the badge file and a starter flow. The
+ * default stubs are the ones the README shows, word for word (a test checks).
  */
+
+import { posix } from 'node:path';
 
 /** The ref the stubs call pairrun's reusable workflows at (I10). */
 export const PAIRRUN_REF = 'v1';
@@ -11,6 +13,9 @@ export const SCHEMA_URL =
 
 export const MEASURE_STUB_PATH = '.github/workflows/pairrun-measure.yml';
 export const REPORT_STUB_PATH = '.github/workflows/pairrun-report.yml';
+export const CALIBRATE_STUB_PATH = '.github/workflows/pairrun-calibrate.yml';
+/** G17: the badge file the calibration PR updates. */
+export const BADGE_PATH = '.github/pairrun-badge.json';
 
 /**
  * When pairrun runs (spec A1, J6):
@@ -199,6 +204,58 @@ export function reportStub(): string {
     'jobs:',
     '  report:',
     `    uses: abhinav077/pairrun/.github/workflows/report.yml@${PAIRRUN_REF}`,
+    '',
+  ].join('\n');
+}
+
+/**
+ * G16: the calibration workflow's stub. Weekly it checks whether the calibration still fits;
+ * a push to the default branch that changes pairrun.yml or a flow checks at once. The 20 A/A
+ * comparisons only run when the check says so.
+ */
+export function calibrateStub(configPath = 'pairrun.yml', flows: readonly InitFlow[] = []): string {
+  const folders = [
+    ...new Set(
+      flows.flatMap((flow) => {
+        if (!('file' in flow)) return [];
+        const dir = posix.dirname(posix.join(posix.dirname(configPath), flow.file));
+        return [dir === '.' ? flow.file : `${dir}/**`];
+      }),
+    ),
+  ];
+  const paths = [configPath, ...folders].map((path) => `'${path}'`).join(', ');
+  const config = configPath === 'pairrun.yml' ? [] : [`      config: ${configPath}`];
+  return [
+    '# .github/workflows/pairrun-calibrate.yml',
+    "# Measures how much your app's numbers move when nothing changes, and opens a PR",
+    '# that writes it into pairrun.yml. Runs the 20 comparisons only when needed.',
+    'name: pairrun calibrate',
+    'on:',
+    '  schedule:',
+    "    - cron: '17 3 * * 1' # Mondays: recalibrates only if the calibration is old",
+    '  push:',
+    `    paths: [${paths}]`,
+    '  workflow_dispatch:',
+    '    inputs:',
+    '      force:',
+    '        description: Calibrate even if the current calibration still fits',
+    '        type: boolean',
+    '        default: false',
+    'permissions:',
+    '  contents: write',
+    '  pull-requests: write',
+    '  statuses: write',
+    'concurrency:',
+    '  group: pairrun-calibrate',
+    'jobs:',
+    '  calibrate:',
+    '    # Pushes count only on the default branch.',
+    "    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch",
+    `    uses: abhinav077/pairrun/.github/workflows/calibrate.yml@${PAIRRUN_REF}`,
+    '    with:',
+    '      force: ${{ inputs.force || false }}',
+    ...config,
+    '    secrets: inherit',
     '',
   ].join('\n');
 }

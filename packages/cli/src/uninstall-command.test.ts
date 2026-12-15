@@ -20,6 +20,8 @@ function repoWithPairrun(): string {
   for (const path of [
     '.github/workflows/pairrun-measure.yml',
     '.github/workflows/pairrun-report.yml',
+    '.github/workflows/pairrun-calibrate.yml',
+    '.github/pairrun-badge.json',
     '.github/workflows/ci.yml',
     'pairrun.yml',
   ]) {
@@ -50,6 +52,8 @@ describe('pairrun uninstall', () => {
     expect(code).toBe(0);
     expect(existsSync(join(dir, 'pairrun.yml'))).toBe(false);
     expect(existsSync(join(dir, '.github/workflows/pairrun-measure.yml'))).toBe(false);
+    expect(existsSync(join(dir, '.github/workflows/pairrun-calibrate.yml'))).toBe(false);
+    expect(existsSync(join(dir, '.github/pairrun-badge.json'))).toBe(false);
     expect(existsSync(join(dir, '.github/workflows/ci.yml'))).toBe(true);
     expect(calls.at(-1)).toBe(
       'api --method DELETE repos/me/app/branches/main/protection/required_status_checks/contexts -f contexts[]=pairrun',

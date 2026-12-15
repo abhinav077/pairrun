@@ -2,6 +2,7 @@
 
 import { reportErrorToGithub } from '@pairrun/action';
 
+import { CHECK_USAGE, parseCheckArgs, runCalibrateCheck } from './calibrate-check.js';
 import { CALIBRATE_USAGE, parseCalibrateArgs, runCalibrateReport } from './calibrate-command.js';
 import {
   COMPARE_USAGE,
@@ -29,7 +30,9 @@ Commands:
   uninstall          remove pairrun's files and its required status check
   compare            compare two commits (--base) or two running copies of an app
                      (--base-url, --pr-url)
-  calibrate-report   how noisy each metric is, from A/A comparisons' result.json
+  calibrate-report   how noisy each metric is, from A/A comparisons' result.json;
+                     with --write, puts the calibration into pairrun.yml
+  calibrate-check    whether this repository needs a new calibration
 
 Run "pairrun <command> --help" for a command's options.`;
 
@@ -56,6 +59,14 @@ export async function main(
         return EXIT.pass;
       }
       return runCalibrateReport(args, io);
+    }
+    if (command === 'calibrate-check') {
+      const args = parseCheckArgs(rest);
+      if (args === 'help') {
+        io.stdout(`${CHECK_USAGE}\n`);
+        return EXIT.pass;
+      }
+      return runCalibrateCheck(args, io);
     }
     if (command === 'init') {
       const args = parseInitArgs(rest);
@@ -133,6 +144,7 @@ function isUsageError(error: unknown): error is Error {
 function usageFor(command: string | undefined): string {
   if (command === 'compare') return COMPARE_USAGE;
   if (command === 'calibrate-report') return CALIBRATE_USAGE;
+  if (command === 'calibrate-check') return CHECK_USAGE;
   if (command === 'init') return INIT_USAGE;
   if (command === 'doctor') return DOCTOR_USAGE;
   if (command === 'uninstall') return UNINSTALL_USAGE;

@@ -226,6 +226,81 @@ jobs:
           [ "$OUTCOME" = regression ]
           jq --exit-status '.mode == "urls"' "$DIR/result.json"
 
+  # M17 (G16, E9): the calibration steps without GitHub's PR API. The check step
+  # of ./calibrate on a repo with no calibration, then real A/A comparisons
+  # (two-URL mode, the test page against itself), written into a pairrun.yml
+  # with calibrate-report --write, which calibrate-check then finds up to date
+  # until a flow file changes. Opening the PR is unit-tested with a fake API.
+  calibration:
+    name: calibration (check, A/A, --write)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: A small pairrun.yml for the test page
+        run: |
+          cat > calibration-test.yml <<'YAML'
+          # Only for this job: the test page, with no calibration yet.
+          version: 1
+          app:
+            start: node examples/test-page/server.js
+          flows:
+            - examples/test-page/flow.ts
+          YAML
+      - uses: ./calibrate
+        id: check
+        with:
+          step: check
+          config: calibration-test.yml
+          comparisons: '12'
+          # CI tests this commit's code, not the npm release.
+          pairrun-version: source
+      - name: The check step says a calibration is needed
+        env:
+          NEEDED: ${{ steps.check.outputs.needed }}
+          REASON: ${{ steps.check.outputs.reason }}
+          JOBS: ${{ steps.check.outputs.jobs }}
+        run: |
+          echo "needed=$NEEDED reason=$REASON jobs=$JOBS"
+          [ "$NEEDED" = true ]
+          [ "$REASON" = 'pairrun.yml has no calibration yet' ]
+          [ "$(jq length <<< "$JOBS")" = 12 ]
+      - run: npx playwright install --with-deps chromium
+      - name: 10 A/A comparisons of the test page
+        run: |
+          PORT=3001 node examples/test-page/server.js > /dev/null 2>&1 &
+          for _ in $(seq 30); do curl --silent --fail http://localhost:3001/ > /dev/null && break; sleep 1; done
+          for n in $(seq 10); do
+            node packages/cli/dist/bin.js compare --base-url http://localhost:3001 --pr-url http://localhost:3001 \
+              --flow examples/test-page/flow.ts --pairs 5 --no-memory --out "aa/$n" > /dev/null || [ $? -eq 2 ]
+          done
+          find aa -name result.json | wc -l
+      - name: calibrate-report --write writes the calibration, the badge and the PR text
+        run: |
+          cp calibration-test.yml before.yml
+          node packages/cli/dist/bin.js calibrate-report aa --write --config calibration-test.yml \
+            --badge badge.json --pr pr.json --commit "$GITHUB_SHA" | tee write.txt
+          # The file's own lines are kept; noise: and calibration: are added.
+          head -c "$(wc -c < before.yml)" calibration-test.yml | cmp - before.yml
+          grep --quiet '^noise:$' calibration-test.yml
+          grep --quiet '^  comparisons: 10$' calibration-test.yml
+          # 5 pairs is short of the 20 a PR checks at, so blocking isn't called safe.
+          grep --quiet "No comparison ran 20 pairs" write.txt
+          jq --exit-status '.label == "pairrun" and .color == "yellow" and (.message | startswith("calibrated "))' badge.json
+          jq --exit-status '.safe == false and (.title | startswith("pairrun: calibration from 10 A/A comparisons"))' pr.json
+      - name: calibrate-check finds it up to date, until a flow file changes
+        run: |
+          node packages/cli/dist/bin.js calibrate-check --config calibration-test.yml | tee check.txt
+          grep --quiet '^No calibration needed: ' check.txt
+          echo '// changed' >> examples/test-page/flow.ts
+          node packages/cli/dist/bin.js calibrate-check --config calibration-test.yml | tee check.txt
+          grep --quiet '^Calibrate: the flows or the app setup changed after the calibration of ' check.txt
+
   # pairrun itself (M4): it checks out two commits, builds and starts both,
   # and compares them. The same commit on both sides must not be called a
   # regression, and a commit with the slow image planted must be. Quick mode

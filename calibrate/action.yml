@@ -1,0 +1,201 @@
+# pairrun's calibration steps (spec G16), for the calibration workflow
+# (.github/workflows/calibrate.yml). Two steps:
+#
+#   step: check   says whether a new calibration is needed (none yet, the flows
+#                 or app setup changed, or it's old), and gives the list of A/A
+#                 jobs to run. Read-only.
+#   step: finish  turns the A/A results into pairrun.yml's noise: and
+#                 calibration: blocks and the badge, then opens or updates the
+#                 calibration PR. Needs contents: write, pull-requests: write
+#                 and statuses: write. It never runs the app's code.
+#
+# Both install the matching pairrun release from npm (or build this
+# repository when npm doesn't have it yet).
+name: pairrun calibrate
+description: Decides when to calibrate pairrun's noise, and writes the calibration PR from A/A results.
+author: abhinav077
+branding:
+  icon: activity
+  color: blue
+
+inputs:
+  step:
+    description: 'check or finish.'
+    required: true
+  config:
+    description: pairrun.yml's path, from the repository's top folder.
+    default: pairrun.yml
+  comparisons:
+    description: 'check: how many A/A comparisons to run.'
+    default: '20'
+  max-age-days:
+    description: 'check: a calibration this old is redone.'
+    default: '28'
+  force:
+    description: 'check: calibrate even when the current calibration still fits (true or false).'
+    default: 'false'
+  results:
+    description: "finish: the folder with the A/A comparisons' result.json files."
+    default: ''
+  badge:
+    description: 'finish: the badge file to write, from the repository top folder; empty for none.'
+    default: .github/pairrun-badge.json
+  private:
+    description: 'finish: judge blocking as on a private repository (true or false). Default: from the event.'
+    default: ''
+  pairrun-version:
+    description: "Which pairrun to run: a version from npm like 1.2.3, or source to build this Action's checkout. Default: the npm release matching this Action's version, or the checkout built when npm doesn't have it yet."
+    default: ''
+  github-token:
+    description: 'check: contents: read and pull-requests: read. finish: contents: write, pull-requests: write and statuses: write.'
+    default: ${{ github.token }}
+
+outputs:
+  needed:
+    description: 'check: true when a calibration should run.'
+    value: ${{ steps.check.outputs.needed }}
+  reason:
+    description: 'check: why, in one line.'
+    value: ${{ steps.check.outputs.reason }}
+  jobs:
+    description: 'check: the A/A jobs to run, as a JSON list like [1, 2, …].'
+    value: ${{ steps.check.outputs.jobs }}
+
+runs:
+  using: composite
+  steps:
+    - name: 'pairrun calibrate: check the step'
+      shell: bash
+      env:
+        STEP: ${{ inputs.step }}
+      run: |
+        if [ "$STEP" != check ] && [ "$STEP" != finish ]; then
+          echo "::error title=pairrun calibrate::step must be check or finish, got \"$STEP\"."
+          exit 1
+        fi
+
+    - name: 'pairrun calibrate: check Node'
+      id: node
+      shell: bash
+      run: |
+        if node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)' 2> /dev/null; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: steps.node.outputs.ok != 'true'
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 24
+
+    - name: 'pairrun calibrate: cache key'
+      id: key
+      shell: bash
+      run: echo "lock=$(sha256sum "$GITHUB_ACTION_PATH/../pnpm-lock.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/pairrun-action/pnpm-store
+          ~/.npm
+        key: pairrun-calibrate-deps-${{ runner.os }}-${{ steps.key.outputs.lock }}
+
+    # pairrun's own code: the npm release matching this Action's version, or this
+    # Action's checkout built when npm doesn't have it yet.
+    - name: 'pairrun calibrate: install pairrun'
+      id: install
+      shell: bash
+      working-directory: ${{ github.action_path }}/..
+      env:
+        PNPM: pnpm@11.9.0
+        WANTED: ${{ inputs.pairrun-version }}
+      run: |
+        set -euo pipefail
+        source "$GITHUB_ACTION_PATH/../scripts/action-install.sh"
+        install_pairrun "$WANTED" "$GITHUB_ACTION_PATH/.." ~/.cache/pairrun-action calibrate
+        echo "bin=$PAIRRUN_BIN" >> "$GITHUB_OUTPUT"
+        echo "calibrate-main=$PAIRRUN_CALIBRATE_MAIN" >> "$GITHUB_OUTPUT"
+
+    - name: 'pairrun calibrate: is a calibration needed?'
+      id: check
+      if: inputs.step == 'check'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PAIRRUN_BIN: ${{ steps.install.outputs.bin }}
+        CONFIG: ${{ inputs.config }}
+        AGE: ${{ inputs.max-age-days }}
+        FORCE: ${{ inputs.force }}
+        COMPARISONS: ${{ inputs.comparisons }}
+      run: |
+        set -euo pipefail
+        if ! [[ "$COMPARISONS" =~ ^[0-9]+$ ]] || [ "$COMPARISONS" -lt 10 ] || [ "$COMPARISONS" -gt 100 ]; then
+          echo "::error title=pairrun calibrate::comparisons must be a whole number from 10 to 100, got \"$COMPARISONS\"."
+          exit 1
+        fi
+        args=(calibrate-check --config "$CONFIG" --max-age-days "$AGE")
+        [ "$FORCE" = true ] && args+=(--force)
+        mine="$RUNNER_TEMP/pairrun-check.txt"
+        GITHUB_OUTPUT="$mine" node "$PAIRRUN_BIN" "${args[@]}" --github
+        needed=$(sed -n 's/^needed=//p' "$mine")
+        reason=$(sed -n 's/^reason=//p' "$mine")
+        # An open calibration PR that already fits the setup: wait for it instead of running again.
+        if [ "$needed" = true ] && [ "$FORCE" != true ]; then
+          owner="${GITHUB_REPOSITORY%%/*}"
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$owner:pairrun/calibration&per_page=1" --jq '.[0].number // empty' || true)
+          if [ -n "$pr" ]; then
+            theirs="$RUNNER_TEMP/pairrun-pr.yml"
+            if gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$CONFIG?ref=pairrun/calibration" > "$theirs" 2> /dev/null; then
+              pending="$RUNNER_TEMP/pairrun-check-pr.txt"
+              if GITHUB_OUTPUT="$pending" node "$PAIRRUN_BIN" "${args[@]}" --calibration-from "$theirs" --github > /dev/null 2>&1 &&
+                [ "$(sed -n 's/^needed=//p' "$pending")" = false ]; then
+                needed=false
+                reason="calibration PR #$pr is waiting to be merged: $(sed -n 's/^reason=//p' "$pending")"
+              fi
+            fi
+          fi
+        fi
+        jobs=$(node -e 'console.log(JSON.stringify(Array.from({ length: Number(process.argv[1]) }, (_, i) => i + 1)))' "$COMPARISONS")
+        {
+          echo "needed=$needed"
+          echo "reason=$reason"
+          echo "jobs=$jobs"
+        } >> "$GITHUB_OUTPUT"
+        if [ "$needed" = true ]; then
+          echo "pairrun: calibrating ($COMPARISONS A/A comparisons): $reason."
+          echo "**pairrun:** calibrating with $COMPARISONS A/A comparisons: $reason." >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "pairrun: no calibration needed: $reason."
+          echo "**pairrun:** no calibration needed: $reason." >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: 'pairrun calibrate: write the calibration'
+      if: inputs.step == 'finish'
+      shell: bash
+      env:
+        PAIRRUN_BIN: ${{ steps.install.outputs.bin }}
+        CONFIG: ${{ inputs.config }}
+        RESULTS: ${{ inputs.results }}
+        BADGE: ${{ inputs.badge }}
+        PRIVATE: ${{ inputs.private || github.event.repository.private }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        set -euo pipefail
+        if [ -z "$RESULTS" ] || [ ! -d "$RESULTS" ]; then
+          echo "::error title=pairrun calibrate::results must name the folder with the A/A results; \"$RESULTS\" isn't one."
+          exit 1
+        fi
+        args=(calibrate-report "$RESULTS" --write --config "$CONFIG" --pr "$RUNNER_TEMP/pairrun-calibration-pr.json" --commit "$GITHUB_SHA" --run-url "$RUN_URL")
+        [ -n "$BADGE" ] && args+=(--badge "$BADGE")
+        [ "$PRIVATE" = true ] && args+=(--private)
+        node "$PAIRRUN_BIN" "${args[@]}"
+
+    - name: 'pairrun calibrate: open the PR'
+      if: inputs.step == 'finish'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PAIRRUN_CALIBRATE_MAIN: ${{ steps.install.outputs.calibrate-main }}
+        PAIRRUN_CONFIG: ${{ inputs.config }}
+        PAIRRUN_BADGE: ${{ inputs.badge }}
+        PAIRRUN_PR_FILE: ${{ runner.temp }}/pairrun-calibration-pr.json
+      run: node "$PAIRRUN_CALIBRATE_MAIN"

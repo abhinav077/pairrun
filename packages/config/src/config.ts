@@ -47,6 +47,11 @@ export interface PairrunConfig {
    * Default {}: Δ then comes from each run's own pairs.
    */
   readonly noise: NoiseLevels;
+  /**
+   * When and on what the `noise:` block was measured (E9), as `calibrate-report --write` writes
+   * it. Missing for a hand calibration (or none).
+   */
+  readonly calibration?: CalibrationInfo;
   readonly run: {
     /** Default 'full'. */
     readonly mode: 'full' | 'quick';
@@ -155,6 +160,15 @@ export type NoiseMetric = 'lcp' | 'cls' | 'fcp' | 'ttfb' | 'main_thread_cpu' | '
  */
 export type NoiseLevels = Readonly<Record<string, Readonly<Partial<Record<NoiseMetric, number>>>>>;
 
+/** `calibration:` (E9): the date, how many A/A comparisons, and the setup's fingerprint. */
+export interface CalibrationInfo {
+  /** YYYY-MM-DD. */
+  readonly date: string;
+  readonly comparisons: number;
+  /** 16 lowercase hex characters, from `calibrationFingerprint`. */
+  readonly fingerprint: string;
+}
+
 /** One mistake in the file. */
 export interface ConfigProblem {
   /** Where in the settings, e.g. 'app.port' or 'flows[2].file'. Empty for the file as a whole. */
@@ -219,6 +233,7 @@ const TOP_KEYS = [
   'network',
   'thresholds',
   'noise',
+  'calibration',
   'run',
   'comment',
   'blocking',
@@ -252,6 +267,7 @@ const NOISE_METRICS: readonly NoiseMetric[] = [
   'main_thread_cpu',
   'server_cpu',
 ];
+const CALIBRATION_KEYS = ['date', 'comparisons', 'fingerprint'] as const;
 const RUN_KEYS = ['mode', 'drafts', 'profile'] as const;
 const ARTIFACTS_KEYS = ['retention_days'] as const;
 
@@ -265,6 +281,7 @@ export const CONFIG_KEYS = {
   network: NETWORK_KEYS,
   thresholds: METRICS,
   noise: NOISE_METRICS,
+  calibration: CALIBRATION_KEYS,
   run: RUN_KEYS,
   artifacts: ARTIFACTS_KEYS,
 } as const;
@@ -531,6 +548,7 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
   const allow = readAllowedHosts(r, top.get('network'));
   const thresholds = readThresholds(r, top.get('thresholds'));
   const noise = readNoise(r, top.get('noise'));
+  const calibration = readCalibration(r, top.get('calibration'));
   const run = readRun(r, top.get('run'));
   const comment = r.choice(top.get('comment'), COMMENT_CHOICES) ?? 'changes';
   const blocking = readBlocking(r, top.get('blocking')) ?? false;
@@ -547,6 +565,7 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
     network: { allow },
     thresholds,
     noise,
+    ...(calibration === undefined ? {} : { calibration }),
     run,
     comment,
     blocking,
@@ -934,6 +953,43 @@ function readNoise(r: Reader, entry: Entry | undefined): NoiseLevels {
     levels[flow] = spreads;
   }
   return levels;
+}
+
+/** `calibration:` (E9): written by `calibrate-report --write`; every field is required. */
+function readCalibration(r: Reader, entry: Entry | undefined): CalibrationInfo | undefined {
+  if (entry === undefined || isEmpty(entry.value)) return undefined;
+  const example = 'a mapping like { date: "2026-12-15", comparisons: 20, fingerprint: "…" }';
+  const fields = r.mapping(entry, CALIBRATION_KEYS, example);
+  if (fields === undefined) return undefined;
+  const need = (key: (typeof CALIBRATION_KEYS)[number]): Entry | undefined =>
+    r.required(fields, entry, key, 'is required (calibrate-report --write writes it)');
+  const dateEntry = need('date');
+  const comparisonsEntry = need('comparisons');
+  const fingerprintEntry = need('fingerprint');
+  let date: string | undefined;
+  if (dateEntry !== undefined) {
+    const value = scalarValue(dateEntry.value);
+    if (typeof value === 'string' && isCalendarDate(value)) date = value;
+    else r.wrongValue(dateEntry, 'a date like "2026-12-15"');
+  }
+  const comparisons = r.wholeNumber(comparisonsEntry, 1, 100_000);
+  let fingerprint: string | undefined;
+  if (fingerprintEntry !== undefined) {
+    const value = scalarValue(fingerprintEntry.value);
+    if (typeof value === 'string' && /^[0-9a-f]{16}$/.test(value)) fingerprint = value;
+    else r.wrongValue(fingerprintEntry, '16 hex characters, as calibrate-report --write writes it');
+  }
+  if (date === undefined || comparisons === undefined || fingerprint === undefined) {
+    return undefined;
+  }
+  return { date, comparisons, fingerprint };
+}
+
+/** YYYY-MM-DD naming a real day. */
+function isCalendarDate(text: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+  const day = new Date(`${text}T00:00:00Z`);
+  return !Number.isNaN(day.getTime()) && day.toISOString().slice(0, 10) === text;
 }
 
 /** One metric's `{ floor: … }`. */

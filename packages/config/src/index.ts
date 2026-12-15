@@ -6,6 +6,7 @@ export {
   ConfigFileError,
   parseConfig,
   type AppConfig,
+  type CalibrationInfo,
   type CommandsApp,
   type ComposeApp,
   type ConfigProblem,
@@ -15,3 +16,5 @@ export {
   type PairrunConfig,
   type ThresholdFloors,
 } from './config.js';
+export { calibrationFingerprint, canonicalJson } from './fingerprint.js';
+export { formatCalibrationKey, replaceCalibration } from './rewrite.js';

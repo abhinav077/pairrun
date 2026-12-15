@@ -693,9 +693,9 @@ export function checkpointPlan(
 }
 
 /**
- * The decision at a checkpoint before the last (E7b): the pairs so far, analysed as the final
- * analysis would (same seed, thresholds and calibration, speed checks so far) but with the
- * interim rule, then `checkpointDecision`.
+ * The decision at a checkpoint (E7b): the pairs so far, analysed as the final analysis would
+ * (same seed, thresholds and calibration, speed checks so far), with the interim rule before the
+ * last checkpoint, then `checkpointDecision`.
  */
 export function decideAt(
   soFar: ComparisonResult,
@@ -707,9 +707,11 @@ export function decideAt(
     readonly noise?: AnalyzeComparisonOptions['noise'];
   },
 ): CheckpointChoice {
-  const { analysis } = analyzeRuns(soFar, how.seed, how.runMode, how.floors, how.noise, true);
+  // Interim before the last checkpoint; at the last one the normal rule, as in the final analysis.
+  const interim = soFar.pairs < (at.at(-1) ?? soFar.pairs);
+  const { analysis } = analyzeRuns(soFar, how.seed, how.runMode, how.floors, how.noise, interim);
   const decision = checkpointDecision(analysis, soFar.pairs, at);
-  // The runner asks only before the last checkpoint, which it handles itself.
+  // At the last checkpoint the runner stops anyway and keeps only the undecided metrics.
   if (!decision.stop || decision.reason === 'last-checkpoint') {
     return { stop: false, undecided: decision.undecided };
   }

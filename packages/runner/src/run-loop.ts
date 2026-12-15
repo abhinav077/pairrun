@@ -231,8 +231,9 @@ export interface CheckpointOptions {
   /** Pair counts to stop and look at, ascending. The last one is the most the run will do. */
   readonly at: readonly number[];
   /**
-   * Called at every checkpoint but the last, with the results so far (no diagnostic or memory
-   * runs yet): stop here, or go on to the next checkpoint.
+   * Called at every checkpoint with the results so far (no diagnostic or memory runs yet): stop
+   * here, or go on to the next checkpoint. At the last one the run stops anyway; only the
+   * undecided metrics it names are kept.
    */
   readonly decide: (soFar: ComparisonResult) => CheckpointChoice;
   /** When the whole run must be over, in ms since 1970 (E7d). Left out: no time cap. */
@@ -492,10 +493,6 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
       stop = { reason, checkedAt: [...checkedAt], checkpoints: [...plan], undecided };
       checkpoints.onCheckpoint?.({ pairs: target, reason, undecided });
     };
-    if (next === undefined) {
-      stopHere('last-checkpoint', []);
-      break;
-    }
     const choice = checkpoints.decide({
       flows: flowReports(),
       pairs: target,
@@ -504,6 +501,11 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
       startTime,
     });
     const undecided = choice.undecided ?? [];
+    // At the last checkpoint the run stops whatever `decide` says; it's asked for what's open.
+    if (next === undefined) {
+      stopHere('last-checkpoint', undecided);
+      break;
+    }
     if (choice.stop) {
       stopHere(choice.reason, undecided);
       break;

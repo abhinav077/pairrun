@@ -544,7 +544,7 @@ describe('runComparison', () => {
       expect(result.flows[0]?.runs).toEqual({ base: 4, pr: 4 });
     });
 
-    it('runs to the last checkpoint without asking there', async () => {
+    it('runs to the last checkpoint, keeping only what is still open there', async () => {
       const { browser } = fakeBrowser();
       const asked: number[] = [];
       const result = await runComparison({
@@ -558,13 +558,21 @@ describe('runComparison', () => {
           at: [2, 3, 4],
           decide: (soFar) => {
             asked.push(soFar.pairs);
-            return { stop: false };
+            // At the last one, a stop says nothing: the run ends there anyway.
+            return soFar.pairs === 4
+              ? { stop: true, reason: 'all-decided', undecided: ['home · LCP'] }
+              : { stop: false };
           },
         },
       });
-      expect(asked).toEqual([2, 3]);
+      expect(asked).toEqual([2, 3, 4]);
       expect(result.pairs).toBe(4);
-      expect(result.stop).toMatchObject({ reason: 'last-checkpoint', checkedAt: [2, 3, 4] });
+      expect(result.stop).toEqual({
+        reason: 'last-checkpoint',
+        checkedAt: [2, 3, 4],
+        checkpoints: [2, 3, 4],
+        undecided: ['home · LCP'],
+      });
     });
 
     it('stops when the next checkpoint would end past the deadline', async () => {

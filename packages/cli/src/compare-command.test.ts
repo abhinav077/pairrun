@@ -608,6 +608,12 @@ describe('checkpoints (E7b, E8)', () => {
     });
   });
 
+  it('uses the normal rule at the last checkpoint, and names what is still open there', () => {
+    const how = { seed: 'a b', runMode: 'full' as const };
+    const wavering = soFar(20, (pair) => (pair % 2 === 0 ? 404 : 428));
+    expect(decideAt(wavering, [10, 20], how)).toEqual({ stop: false, undecided: ['home · LCP'] });
+  });
+
   it('knows a run stopped early from its stop reason', () => {
     const at = { checkedAt: [20], checkpoints: [20, 30, 40], undecided: [] };
     expect(stoppedEarly({ stop: { reason: 'all-decided', ...at } })).toBe(true);

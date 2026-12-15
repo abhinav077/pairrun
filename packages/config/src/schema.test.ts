@@ -18,7 +18,16 @@ interface SchemaNode {
   readonly items?: { readonly anyOf: readonly SchemaNode[] };
   readonly additionalProperties?: SchemaNode | boolean;
 }
-type Section = 'app' | 'flows' | 'auth' | 'network' | 'thresholds' | 'noise' | 'run' | 'artifacts';
+type Section =
+  | 'app'
+  | 'flows'
+  | 'auth'
+  | 'network'
+  | 'thresholds'
+  | 'noise'
+  | 'calibration'
+  | 'run'
+  | 'artifacts';
 const schema = JSON.parse(readFileSync(join(ROOT, 'schema/pairrun.schema.json'), 'utf8')) as {
   readonly properties: Record<Section, SchemaNode>;
 };
@@ -58,6 +67,7 @@ describe('pairrun.schema.json', () => {
     expect(
       Object.keys(typeof flowNoise === 'object' ? (flowNoise.properties ?? {}) : {}).toSorted(),
     ).toEqual(CONFIG_KEYS.noise.toSorted());
+    expect(keys(p.calibration)).toEqual(CONFIG_KEYS.calibration.toSorted());
     expect(keys(p.run)).toEqual(CONFIG_KEYS.run.toSorted());
     expect(keys(p.artifacts)).toEqual(CONFIG_KEYS.artifacts.toSorted());
   });

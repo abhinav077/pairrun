@@ -537,6 +537,26 @@ describe('noiseFromTip (G6b)', () => {
     expect(note).toMatch(/^noise: from origin\/main's newest commit/);
   });
 
+  it('takes the tip\'s calibration: with its noise: (E9)', () => {
+    const calibration =
+      'calibration:\n  date: "2026-12-15"\n  comparisons: 20\n  fingerprint: "0123456789abcdef"\n';
+    const { config } = fromTip(`${CONFIG}noise:\n  /:\n    lcp: "7%"\n${calibration}`);
+    expect(config.calibration).toEqual({
+      date: '2026-12-15',
+      comparisons: 20,
+      fingerprint: '0123456789abcdef',
+    });
+    // A tip calibrated by hand (no calibration:) drops the merge base's.
+    const based = noiseFromTip(
+      parseConfig(`${BASE}${calibration}`),
+      `${CONFIG}noise:\n  /:\n    lcp: "7%"\n`,
+      'pairrun.yml',
+      'origin/main',
+    );
+    expect(based.config.calibration).toBeUndefined();
+    expect(based.config.noise).toEqual({ '/': { lcp: 7 } });
+  });
+
   it('changes nothing, quietly, when the tip has the same noise: block', () => {
     expect(fromTip(BASE)).toEqual({ config: parseConfig(BASE) });
   });

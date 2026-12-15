@@ -807,9 +807,20 @@ export function noiseFromTip(
       note: `note: ${path} on ${baseRef}'s newest commit can't be read, so noise: comes from the merge base`,
     };
   }
-  if (isDeepStrictEqual(tip.noise, config.noise)) return { config };
+  // The tip's `calibration:` (E9) describes its `noise:`, so the two move together.
+  if (
+    isDeepStrictEqual(tip.noise, config.noise) &&
+    isDeepStrictEqual(tip.calibration, config.calibration)
+  ) {
+    return { config };
+  }
+  const { calibration: _old, ...rest } = config;
   return {
-    config: { ...config, noise: tip.noise },
+    config: {
+      ...rest,
+      noise: tip.noise,
+      ...(tip.calibration === undefined ? {} : { calibration: tip.calibration }),
+    },
     note: `noise: from ${baseRef}'s newest commit (calibrated after this PR branched); the rest of ${path} from the merge base`,
   };
 }

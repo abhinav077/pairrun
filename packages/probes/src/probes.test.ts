@@ -301,6 +301,21 @@ describe('NetworkRecorder', () => {
     ]);
   });
 
+  it('leaves out the empty first step of steps started together (D2b)', async () => {
+    const { network, emit } = await recorder();
+    network.startStep('promo');
+    network.startStep('promo + settings');
+    request(emit, `${APP}/api/promo`);
+    network.endStep();
+    network.startStep('quiet');
+    network.endStep();
+    const { steps } = await network.result();
+    expect(steps.map((s) => [s.step, s.requests.length])).toEqual([
+      ['promo + settings', 1],
+      ['quiet', 0], // an empty step of its own stays: the other side may make requests there
+    ]);
+  });
+
   it('says which step is in progress', async () => {
     const { network } = await recorder();
     expect(network.currentStep).toBe('');

@@ -45,7 +45,9 @@ import {
   type ThirdPartyBlocker,
 } from './browser-controls.js';
 import { cpuDeltaMs, rendererSnapshot, type CpuSnapshot } from './cpu-time.js';
+import { useTestIdAttribute } from './browser.js';
 import { withStepRecorder, type Flow, type StepTiming, type StorageState } from './flow-api.js';
+import { applyTimeouts, runContextOptions } from './flow-options.js';
 import { createSpeedCheck, readStealMs } from './machine.js';
 import {
   MEMORY_LOOPS,
@@ -643,7 +645,8 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   const stealBefore = readStealMs();
   const started = performance.now();
   const origin = new URL(target.url).origin;
-  const storageState = flow.use.storageState ?? target.storageState;
+  const contextOptions = runContextOptions(flow.use, target.url, target.storageState);
+  const restoreTestId = useTestIdAttribute(flow.use.testIdAttribute);
   const tracing = kind === 'diagnostic' && outDir !== undefined;
   let opened: BrowserContext | undefined;
   // A stray error during the run fails it: it stops the flow if it's still going,
@@ -670,12 +673,9 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   let work: { mainThreadCpu?: number | undefined; serverCpu?: number | undefined } = {};
   let queries: RunQueries | undefined;
   try {
-    const context = await browser.newContext({
-      baseURL: target.url,
-      ...(storageState === undefined ? {} : { storageState }),
-    });
+    const context = await browser.newContext(contextOptions);
     opened = context;
-    context.setDefaultTimeout(ACTION_TIMEOUT_MS);
+    applyTimeouts(context, flow.use, ACTION_TIMEOUT_MS);
     // The fixed date and seeds go first, so they're in place before any other script runs.
     await context.addInitScript({ content: args.controls });
     const blocker = await keepOutOtherSites(context, args.block, origin, args.allow);
@@ -721,7 +721,7 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       const body = async (): Promise<void> => {
         await withStepRecorder(
           steps,
-          () => flow.body({ page, context, browser, baseURL: target.url }),
+          () => flow.body({ page, context, browser, baseURL: target.url, contextOptions }),
           {
             start: (title) => {
               network.startStep(title);
@@ -841,6 +841,7 @@ async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     try {
       await opened?.close();
     } finally {
+      restoreTestId();
       // Once stopped, the app is left running: the cleanup is about to stop it,
       // and freezing it (SIGSTOP, docker pause) would only get in its way.
       if (signal?.aborted !== true) await target.afterRun?.();

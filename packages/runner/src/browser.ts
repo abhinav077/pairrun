@@ -31,8 +31,24 @@ export interface LaunchOptions {
 /** Playwright's default for `getByTestId`. */
 export const DEFAULT_TEST_ID_ATTRIBUTE = 'data-testid';
 
+/** The attribute set at launch, which a flow's own `test.use({ testIdAttribute })` replaces for its runs. */
+let launchTestIdAttribute = DEFAULT_TEST_ID_ATTRIBUTE;
+
+/**
+ * Sets a flow's `testIdAttribute` (B1d) for one run, and returns how to put back the one set
+ * at launch. Runs are one at a time, so the process-wide setting is safe to switch.
+ */
+export function useTestIdAttribute(name: string | undefined): () => void {
+  if (name === undefined || name === launchTestIdAttribute) return () => undefined;
+  selectors.setTestIdAttribute(name);
+  return () => {
+    selectors.setTestIdAttribute(launchTestIdAttribute);
+  };
+}
+
 export async function launchBrowser(options: LaunchOptions = {}): Promise<LaunchedBrowser> {
-  selectors.setTestIdAttribute(options.testIdAttribute ?? DEFAULT_TEST_ID_ATTRIBUTE);
+  launchTestIdAttribute = options.testIdAttribute ?? DEFAULT_TEST_ID_ATTRIBUTE;
+  selectors.setTestIdAttribute(launchTestIdAttribute);
   const signals = options.handleSignals ?? true;
   const launch = {
     handleSIGINT: signals,

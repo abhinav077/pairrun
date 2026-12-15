@@ -22,7 +22,9 @@
 import { measureHeap, NetworkRecorder, type SettleOptions } from '@pairrun/probes';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 
+import { useTestIdAttribute } from './browser.js';
 import type { Flow } from './flow-api.js';
+import { applyTimeouts, runContextOptions } from './flow-options.js';
 import {
   errorMessage,
   keepOutOtherSites,
@@ -146,7 +148,8 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
   const loops = args.loops ?? MEMORY_LOOPS;
   await target.beforeRun?.();
   const started = performance.now();
-  const storageState = flow.use.storageState ?? target.storageState;
+  const contextOptions = runContextOptions(flow.use, target.url, target.storageState);
+  const restoreTestId = useTestIdAttribute(flow.use.testIdAttribute);
   const heapMb: number[] = [];
   let failure: RunFailure | undefined;
   let notLooped: string | undefined;
@@ -169,12 +172,9 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
     `pairrun: the memory run timed out after ${String(args.timeoutMs / 1000)} s`,
   );
   try {
-    const context = await browser.newContext({
-      baseURL: target.url,
-      ...(storageState === undefined ? {} : { storageState }),
-    });
+    const context = await browser.newContext(contextOptions);
     opened = context;
-    context.setDefaultTimeout(30_000);
+    applyTimeouts(context, flow.use, 30_000);
     await context.addInitScript({ content: args.controls });
     await keepOutOtherSites(context, args.block, new URL(target.url).origin, args.allow);
     // Only for the settle wait: the heap is read once the page has stopped loading things.
@@ -202,7 +202,7 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
     const body = async (): Promise<void> => {
       for (let loop = 0; loop < loops; loop++) {
         looping = loop > 0;
-        await flow.body({ page, context, browser, baseURL: target.url });
+        await flow.body({ page, context, browser, baseURL: target.url, contextOptions });
         if (start === undefined) {
           throw new NotLooped(
             'the flow never opens a page with page.goto, so it has no start page',
@@ -231,6 +231,7 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
     try {
       await opened?.close();
     } finally {
+      restoreTestId();
       if (signal?.aborted !== true) await target.afterRun?.();
     }
   }

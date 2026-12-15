@@ -310,6 +310,9 @@ export class NetworkRecorder {
       if (step === '' && this.#steps.length > 1 && requests.length === 0 && errors.length === 0) {
         continue;
       }
+      // The first of steps started together ("a", then "a + b", spec D2b), with nothing of its own.
+      const joined = this.#steps.some((other) => other.startsWith(`${step} + `));
+      if (step !== '' && joined && requests.length === 0 && errors.length === 0) continue;
       steps.push({
         step,
         requests,

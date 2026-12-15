@@ -450,7 +450,7 @@ jobs:
   # fails, must leave the screenshot it names in its --out folder. The files
   # are written here, on a throwaway branch, so the shop itself stays plain.
   real-app-settings:
-    name: real-app settings (reset, seed $PORT, IndexedDB login, test ids, doctor files)
+    name: real-app settings and real test files (reset, seed $PORT, IndexedDB login, test ids, hooks, fixtures, doctor)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -583,6 +583,94 @@ jobs:
             await expect(page.getByText('This text is not on the page')).toBeVisible({ timeout: 2000 });
           });
           EOF
+          # M16: an ordinary Playwright test file as a flow: a device preset and colour scheme,
+          # a custom fixture, hooks, the request fixture, a helper imported without .ts, two
+          # steps started together, and a skipped test. Plus one that uses a refused feature.
+          mkdir -p perf/real-tests
+          cat > pairrun.real-tests.yml <<'EOF'
+          version: 1
+          app:
+            build: npm ci && npm run build
+            start: npm start
+            ready: /healthz
+            services: docker-compose.db.yml
+            seed: npm run seed
+            database:
+              service: db
+          flows:
+            - perf/real-tests/shop.spec.ts
+          EOF
+          cat > pairrun.real-tests-refused.yml <<'EOF'
+          version: 1
+          app:
+            start: npm start
+            services: docker-compose.db.yml
+            database:
+              service: db
+          flows:
+            - perf/real-tests/refused.spec.ts
+          EOF
+          cat > perf/real-tests/helpers.ts <<'EOF'
+          import { expect, type Page } from '@playwright/test';
+
+          export async function openCategory(page: Page, name: string): Promise<void> {
+            await page.getByRole('navigation', { name: 'Categories' }).getByRole('link', { name }).click();
+            await expect(page.getByRole('heading', { level: 1, name })).toBeVisible();
+          }
+          EOF
+          cat > perf/real-tests/shop.spec.ts <<'EOF'
+          import { devices, expect, test as base, type Page } from '@playwright/test';
+          import { openCategory } from './helpers';
+
+          const test = base.extend<{ home: () => Promise<void> }>({
+            home: async ({ page }, use) => {
+              await use(async () => {
+                await page.goto('/');
+              });
+            },
+          });
+
+          test.use({ ...devices['Desktop Chrome'], colorScheme: 'dark' });
+
+          test.beforeAll(async ({ request }) => {
+            expect((await request.get('/healthz')).ok()).toBe(true);
+          });
+
+          test.beforeEach(async ({ home }) => {
+            await home();
+          });
+
+          test.afterEach(async ({ page }) => {
+            await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+          });
+
+          test.describe('shop', () => {
+            test('browse', async ({ page }: { page: Page }) => {
+              await test.step('home', async () => {
+                await expect(page.getByRole('heading', { name: 'Good things for every day' })).toBeVisible();
+              });
+              await Promise.all([
+                test.step('promo', async () => {
+                  await expect(page.getByRole('heading', { name: 'Winter sale' })).toBeVisible();
+                }),
+                test.step('settings', async () => {
+                  expect(page.viewportSize()?.width).toBe(1280);
+                  expect(await page.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches)).toBe(true);
+                }),
+              ]);
+              await test.step('category', async () => {
+                await openCategory(page, 'Outdoors');
+              });
+            });
+
+            test.skip('not ready yet', async () => {});
+          });
+          EOF
+          cat > perf/real-tests/refused.spec.ts <<'EOF'
+          import { test } from '@playwright/test';
+          test.fail();
+          test('expected to fail', async () => {});
+          EOF
           git switch --create real-app-settings
           git add .
           git -c user.name=ci -c user.email=ci@example.invalid commit --quiet --message 'real-app settings'
@@ -605,6 +693,31 @@ jobs:
           [ "$(wc -l < "$RESET_LOG_DIR/log")" -eq 8 ]
           # The OPFS file can't be kept, and pairrun said so for each side.
           [ "$(grep --count 'private file system (OPFS)' real-app.log)" -eq 2 ]
+      - name: A real Playwright test file runs as a flow (M16)
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr HEAD --config examples/shop/pairrun.real-tests.yml \
+            --quick --json > real-tests.json 2> real-tests.log
+          code=$?
+          set -e
+          cat real-tests.log
+          echo "pairrun exited with $code"
+          jq '{outcome, appFailure, flowIssues, findings}' real-tests.json
+          [ "$code" -eq 0 ]
+          jq --exit-status '.appFailure == null and .flowIssues == [] and .findings == []' real-tests.json
+          # One flow (the skipped test is left out), and the steps started together share a joint step.
+          jq --exit-status '[.flows[].name] == ["shop › browse"]' real-tests.json
+          jq --exit-status '[.runs[] | select(.failure == null) | .metrics.steps[]?.step] | unique == ["", "category", "home", "promo + settings"]' real-tests.json
+      - name: doctor names a refused feature with its line (M16)
+        run: |
+          set +e
+          pnpm --silent pairrun doctor --no-run --config examples/shop/pairrun.real-tests-refused.yml > refused.txt 2>&1
+          code=$?
+          set -e
+          cat refused.txt
+          [ "$code" -eq 4 ]
+          grep --quiet "PR042" refused.txt
+          grep --quiet "refused.spec.ts:2: test.fail isn't supported" refused.txt
       - name: doctor keeps the screenshot it names
         run: |
           set +e

@@ -65,6 +65,8 @@ test('checkout', async ({ page }) => {
 
 Record one with `npx playwright codegen http://localhost:3000` while the app runs. List the file under `flows:` in `pairrun.yml`. For a page with nothing to click, `- url: /pricing` is enough.
 
+Your existing e2e tests can be flows too: hooks, `test.use` options, custom fixtures and the `request` fixture work. [Flows: using your Playwright tests](flows.md) lists what's supported and how a flow runs (each run starts from a reset app).
+
 Wait for what the page shows (`toBeVisible()`), not for fixed times: a flow that fails now and then makes results inconclusive.
 
 ## 4. Commit and open a pull request

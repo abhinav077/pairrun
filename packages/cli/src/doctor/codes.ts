@@ -105,6 +105,21 @@ export const CODES = {
     title: 'A flow fails sometimes',
     fix: 'Wait for what the page shows (await expect(…).toBeVisible()) rather than for a fixed time, and avoid depending on data that changes.',
   },
+  PR042: {
+    severity: 'error',
+    title: "A flow uses a Playwright feature pairrun doesn't support",
+    fix: 'Change the line named above, or leave that test out of the flow file. guide/flows.md lists what flows can use and why some features are refused.',
+  },
+  PR043: {
+    severity: 'info',
+    title: 'Part of a flow file is ignored',
+    fix: 'Nothing to fix unless you expected it to run: pairrun leaves out skipped tests and ignores options it handles itself (trace, video, screenshot).',
+  },
+  PR044: {
+    severity: 'warning',
+    title: "A flow file can't be loaded",
+    fix: 'If it imports packages, install them first (doctor loads it from your working tree; the trial run installs in a clean copy). Otherwise import helpers with relative paths, not tsconfig aliases, and keep it to TypeScript Node can strip (no enum, namespace or .tsx).',
+  },
   PR050: {
     severity: 'warning',
     title: "Database queries aren't counted",

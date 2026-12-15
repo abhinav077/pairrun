@@ -149,9 +149,9 @@ export async function inspectFlowFile(file: string): Promise<FlowFile> {
   return { flows, problems: loaded.problems ?? [], notes: loaded.notes ?? [] };
 }
 
-/** "perf/x.spec.ts:12" for a problem's place, relative to the working folder when inside it. */
-export function shortWhere(where: string): string {
-  const shown = relative(process.cwd(), where);
+/** "perf/x.spec.ts:12" for a problem's place, relative to `base` (the working folder) when inside it. */
+export function shortWhere(where: string, base = process.cwd()): string {
+  const shown = relative(base, where);
   return shown.startsWith('..') ? where : shown;
 }
 

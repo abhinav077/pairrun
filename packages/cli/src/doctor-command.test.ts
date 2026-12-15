@@ -140,3 +140,57 @@ describe('snapshotCommit', () => {
     expect(git('status', '--porcelain')).toContain('?? b.txt');
   });
 });
+
+describe('pairrun doctor: flow files (A6c)', () => {
+  const config =
+    'version: 1\napp:\n  start: node server.js\nflows:\n  - perf/a.spec.ts\n  - perf/b.spec.ts\nauth:\n  setup: perf/login.setup.ts\n';
+
+  it('names each refused feature with its line, each ignored part, and a file that won’t load', async () => {
+    const dir = repo({
+      'pairrun.yml': config,
+      'perf/a.spec.ts': '',
+      'perf/b.spec.ts': '',
+      'perf/login.setup.ts': '',
+      '.github/workflows/pairrun-measure.yml': '',
+      '.github/workflows/pairrun-report.yml': '',
+    });
+    const inspected: string[] = [];
+    const lines: string[] = [];
+    const code = await runDoctor(
+      { configFile: 'pairrun.yml', run: false },
+      {
+        ...io,
+        cwd: dir,
+        stdout: (text) => lines.push(text),
+        inspectFlow: (file) => {
+          inspected.push(file.slice(dir.length + 1));
+          if (file.endsWith('b.spec.ts')) {
+            return Promise.reject(new Error("Cannot find package '@/lib/x'\nmore"));
+          }
+          const where = join(dir, 'perf/a.spec.ts:3');
+          return Promise.resolve(
+            file.endsWith('a.spec.ts')
+              ? {
+                  flows: [],
+                  problems: [{ message: "test.fail isn't supported", where }],
+                  notes: [{ message: '"x" is left out: test.skip', where }],
+                }
+              : { flows: [], problems: [], notes: [] },
+          );
+        },
+      },
+    );
+    expect(code).toBe(4);
+    expect(inspected).toEqual(['perf/a.spec.ts', 'perf/b.spec.ts', 'perf/login.setup.ts']);
+    const text = lines.join('');
+    expect(text).toContain(
+      "✗ PR042 A flow uses a Playwright feature pairrun doesn't support\n  perf/a.spec.ts:3: test.fail isn't supported\n",
+    );
+    expect(text).toContain(
+      'ℹ PR043 Part of a flow file is ignored\n  perf/a.spec.ts:3: "x" is left out: test.skip\n',
+    );
+    expect(text).toContain(
+      "⚠ PR044 A flow file can't be loaded\n  perf/b.spec.ts: Cannot find package '@/lib/x'\n",
+    );
+  });
+});

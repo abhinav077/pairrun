@@ -14,7 +14,15 @@ import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { ConfigFileError, parseConfig, type PairrunConfig } from '@pairrun/config';
-import { AppStageError, compareRefs, type CompareRefsResult, type Stage } from '@pairrun/runner';
+import {
+  AppStageError,
+  compareRefs,
+  inspectFlowFile,
+  shortWhere,
+  type CompareRefsResult,
+  type FlowFile,
+  type Stage,
+} from '@pairrun/runner';
 
 import { analyzeRuns, ConfigError, EXIT, hideCredentials } from './compare-command.js';
 import { codeUrl, CODES, type CodeName } from './doctor/codes.js';
@@ -68,6 +76,8 @@ export interface DoctorIo {
   readonly cwd?: string;
   /** Whether Docker answers. Default: runs `docker version`. */
   readonly dockerRunning?: () => boolean;
+  /** Loads a flow file to check it (A6c). Default: the runner's own loader. */
+  readonly inspectFlow?: (file: string) => Promise<FlowFile>;
 }
 
 export interface Problem {
@@ -91,6 +101,9 @@ export async function runDoctor(
   }
   io.stdout('pairrun doctor\n\n');
   const problems = staticChecks(cwd, args.configFile, io);
+  if (!problems.some((problem) => CODES[problem.code].severity === 'error')) {
+    problems.push(...(await flowChecks(cwd, args.configFile, io)));
+  }
   report(io, problems);
   const fatal = problems.some((problem) => CODES[problem.code].severity === 'error');
   if (fatal || !args.run) return finish(io, problems, args.run && fatal);
@@ -190,6 +203,53 @@ export function staticChecks(cwd: string, configFile: string, io: DoctorIo): Pro
     (path) => !existsSync(join(root, path)),
   );
   if (stubs.length > 0) problems.push({ code: 'PR021', detail: `Missing: ${stubs.join(', ')}.` });
+  return problems;
+}
+
+/**
+ * Loads every flow file and auth.setup (A6c): each Playwright feature pairrun
+ * refuses is PR042 with its line, each ignored part PR043, a file that won't
+ * load PR044. Runs nothing in a browser.
+ */
+export async function flowChecks(
+  cwd: string,
+  configFile: string,
+  io: DoctorIo,
+): Promise<Problem[]> {
+  const configPath = resolve(cwd, configFile);
+  let config: PairrunConfig;
+  try {
+    config = parseConfig(readFileSync(configPath, 'utf8'), configFile);
+  } catch {
+    return []; // staticChecks has said so.
+  }
+  const appDir = dirname(configPath);
+  const files = [
+    ...config.flows.flatMap((flow) => (flow.kind === 'file' ? [flow.file] : [])),
+    ...(config.auth === undefined ? [] : [config.auth.setup]),
+  ];
+  const inspect = io.inspectFlow ?? inspectFlowFile;
+  const problems: Problem[] = [];
+  for (const file of files) {
+    const path = join(appDir, file);
+    if (!existsSync(path)) continue; // PR011/PR012 already.
+    const at = (where: string | undefined): string =>
+      where === undefined ? `${file}: ` : `${shortWhere(where, cwd)}: `;
+    try {
+      const found = await inspect(path);
+      for (const issue of found.problems) {
+        problems.push({ code: 'PR042', detail: `${at(issue.where)}${issue.message}` });
+      }
+      for (const note of found.notes) {
+        problems.push({ code: 'PR043', detail: `${at(note.where)}${note.message}` });
+      }
+    } catch (error) {
+      problems.push({
+        code: 'PR044',
+        detail: `${file}: ${error instanceof Error ? (error.message.split('\n')[0] ?? '') : String(error)}`,
+      });
+    }
+  }
   return problems;
 }
 

@@ -125,6 +125,25 @@ Run the flow against your running app with `npx playwright test perf/home.spec.t
 
 Wait for what the page shows (`await expect(page.getByRole('heading')).toBeVisible()`) rather than for a fixed time, and don't depend on data that changes between runs.
 
+## PR042
+
+**A flow uses a Playwright feature pairrun doesn't support** (error). doctor names the file, the line and the reason, for every one it finds. Most of Playwright's test API works in flows; a few features are refused because they would change what's measured or can't work when every run starts from a reset app:
+
+- `test.fail`: a test that is expected to fail can't be measured.
+- Serial mode (`test.describe.serial`, `describe.configure({ mode: 'serial' })`): serial tests depend on the ones before them, and pairrun runs each test on its own, on a freshly reset app. Move the shared setup into a `beforeEach`.
+- `test.use` options that change what's measured or which browser measures it: `javaScriptEnabled`, `offline`, `proxy`, `launchOptions`, `channel`, `browserName` other than `chromium`, `baseURL`.
+- A fixture name that isn't defined (often a typo), or a fixture whose first argument isn't `{ … }`.
+
+[flows.md](flows.md) has the full table.
+
+## PR043
+
+**Part of a flow file is ignored** (info). A test marked `test.skip` or `test.fixme` (or skipped by a condition) isn't a flow, and options pairrun handles itself (`trace`, `video`, `screenshot`, `headless`) are left alone. Nothing to fix unless you expected that part to run.
+
+## PR044
+
+**A flow file can't be loaded** (warning). doctor loads each flow file from your working tree before the trial run, so a flow that imports packages (or your app's code) needs them installed first; the trial run, which installs in a clean copy, tries again either way. pairrun loads flow files with Node (TypeScript through Node's type stripping), not with Playwright's own loader. The usual causes: an import through a TypeScript path alias (`@/lib/x`, from tsconfig `paths`), which Node doesn't know (import the file with a relative path), or syntax Node can't strip (`enum`, `namespace`, parameter properties; `.tsx`). Imports without an extension (`./helpers`) are fine.
+
 ## PR050
 
 **Database queries aren't counted** (warning). pairrun counts queries by adding logging flags to the database service's command and reading Postgres's log. That didn't work here; doctor says why. It works with the official `postgres` images. Set `app.database.queries: false` to switch the query count off and silence this.

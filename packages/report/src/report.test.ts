@@ -321,6 +321,91 @@ describe('calibration note (G6)', () => {
   });
 });
 
+describe('flow selection (B6)', () => {
+  const pass = analysisWith({ results: [lcp({ verdict: 'pass', shift: 0 })] });
+
+  it('says which flows ran and which were left out, with the coverage commit', () => {
+    const body = formatComment(pass, {
+      ...commits,
+      selection: {
+        reason: 'selected',
+        coverageFrom: '0123456789abcdef',
+        ran: ['login'],
+        notRun: ['browse', 'checkout', 'account'],
+      },
+    });
+    expect(body).toContain(
+      "Ran 1 of 4 flows (login): the others (browse, checkout, account) don't load anything this PR changed (browser coverage (from `0123456`)).",
+    );
+  });
+
+  it('says why every flow ran', () => {
+    const body = formatComment(pass, {
+      ...commits,
+      selection: {
+        reason: 'all-unknown',
+        coverageFrom: '0123456789abcdef',
+        ran: ['login', 'browse'],
+        notRun: [],
+        unknown: {
+          path: 'src/lib/money.ts',
+          why: 'server-importer',
+          via: 'src/app/page.tsx',
+          count: 3,
+        },
+      },
+    });
+    expect(body).toContain(
+      'All flows ran: `src/lib/money.ts` is also imported by server code (`src/app/page.tsx`) (and 2 more), so any flow could be affected.',
+    );
+    expect(
+      formatComment(pass, {
+        ...commits,
+        selection: { reason: 'no-coverage', ran: ['login'], notRun: [] },
+      }),
+    ).toContain("All flows ran: there's no flow coverage for this merge base yet");
+    // Selection off (A/A, two URLs): nothing to say.
+    expect(formatComment(pass, commits)).not.toContain('flows ran');
+  });
+
+  it('shows "not covered" and "skipped" without tables or run details', () => {
+    const notCovered = formatComment(
+      analysisWith({ notRun: { reason: 'not-covered', files: ['src/components/SortMenu.tsx'] } }),
+      {
+        ...commits,
+        pairs: 0,
+        browser: '',
+        selection: {
+          reason: 'not-covered',
+          coverageFrom: 'abcdef0123',
+          ran: [],
+          notRun: ['login'],
+        },
+      },
+    );
+    expect(notCovered).toContain('## pairrun · ➖ not covered');
+    expect(notCovered).toContain(
+      "➖ **Not covered:** no flow loads the files this PR changed: `src/components/SortMenu.tsx`. pairrun didn't measure it; add a flow that visits the page that uses it.",
+    );
+    expect(notCovered).toContain(
+      'Nothing was built or run: the browser coverage (from `abcdef0`) shows no flow loading any changed file',
+    );
+    expect(notCovered).not.toContain('alternating');
+    expect(notCovered).not.toContain('paused');
+    expect(notCovered).not.toContain('Wilcoxon');
+    expect(notCovered).not.toContain('Third parties');
+    expect(notCovered).not.toContain('| Flow');
+
+    const many = Array.from({ length: 12 }, (_, i) => `docs/${String(i)}.md`);
+    const skipped = formatComment(analysisWith({ notRun: { reason: 'ignored', files: many } }), {
+      ...commits,
+      pairs: 0,
+    });
+    expect(skipped).toContain('## pairrun · ➖ skipped: only ignored files changed');
+    expect(skipped).toContain('`docs/9.md`, and 2 more), so nothing was built or measured.');
+  });
+});
+
 describe('formatting helpers', () => {
   it('formats CLS changes on the absolute scale', () => {
     const cls = lcp({

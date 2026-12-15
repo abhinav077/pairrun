@@ -70,11 +70,14 @@ const context: CommentContext = {
   },
 };
 
-const resultReport = (a: ComparisonAnalysis = analysis()): unknown => ({
+const resultReport = (
+  a: ComparisonAnalysis = analysis(),
+  c: CommentContext = context,
+): unknown => ({
   schema: REPORT_SCHEMA,
   kind: 'result',
   analysis: a,
-  context,
+  context: c,
 });
 
 const event = (
@@ -374,6 +377,40 @@ describe('the report workflow (M11)', () => {
     never.config = 'version: 1\napp: { start: x, ready: / }\nflows: [a.spec.ts]\ncomment: never\n';
     expect(await runReport(never, settings())).toMatchObject({ comment: 'none' });
     expect(never.statuses()).toHaveLength(1);
+  });
+
+  it('comments on "not covered" but only sets the status for "skipped" (B6e)', async () => {
+    const notCovered = analysis({
+      results: [],
+      notRun: { reason: 'not-covered', files: ['src/components/SortMenu.tsx'] },
+    });
+    const covered = new FakeGithub().withReport(
+      resultReport(notCovered, {
+        ...context,
+        selection: {
+          reason: 'not-covered',
+          coverageFrom: 'b'.repeat(40),
+          ran: [],
+          notRun: ['browse'],
+        },
+      }),
+    );
+    expect(await runReport(covered, settings())).toMatchObject({ comment: 'created' });
+    expect(covered.statuses()[0]).toMatchObject({
+      state: 'success',
+      description: 'not covered: no flow loads the files this PR changed',
+    });
+    expect(covered.comments[0]?.body).toContain('➖ **Not covered:**');
+    expect(covered.comments[0]?.body).toContain('(from `bbbbbbb`)');
+
+    const skipped = new FakeGithub().withReport(
+      resultReport(analysis({ results: [], notRun: { reason: 'ignored', files: ['README.md'] } })),
+    );
+    expect(await runReport(skipped, settings())).toMatchObject({ comment: 'none' });
+    expect(skipped.statuses()[0]).toMatchObject({
+      state: 'success',
+      description: "skipped: this PR only changes files pairrun.yml's ignore lists",
+    });
   });
 
   it('adds the cost on a private repo (I3)', async () => {

@@ -1,6 +1,6 @@
 /**
  * The files `pairrun init` writes (spec A1): pairrun.yml, the three workflow
- * stubs (measure, report, calibrate), the badge file and a starter flow. The
+ * stubs (measure, report, calibrate, warm), the badge file and a starter flow. The
  * default stubs are the ones the README shows, word for word (a test checks).
  */
 
@@ -14,6 +14,7 @@ export const SCHEMA_URL =
 export const MEASURE_STUB_PATH = '.github/workflows/pairrun-measure.yml';
 export const REPORT_STUB_PATH = '.github/workflows/pairrun-report.yml';
 export const CALIBRATE_STUB_PATH = '.github/workflows/pairrun-calibrate.yml';
+export const WARM_STUB_PATH = '.github/workflows/pairrun-warm.yml';
 /** G17: the badge file the calibration PR updates. */
 export const BADGE_PATH = '.github/pairrun-badge.json';
 
@@ -254,6 +255,36 @@ export function calibrateStub(configPath = 'pairrun.yml', flows: readonly InitFl
     `    uses: abhinav077/pairrun/.github/workflows/calibrate.yml@${PAIRRUN_REF}`,
     '    with:',
     '      force: ${{ inputs.force || false }}',
+    ...config,
+    '    secrets: inherit',
+    '',
+  ].join('\n');
+}
+
+/**
+ * C1b: the warm-up workflow's stub. Every push to the default branch builds that commit and
+ * records which files each flow loads, into the caches every PR can read. A newer push waits
+ * for the running warm-up (no cancel: a cancelled one saves nothing).
+ */
+export function warmStub(configPath = 'pairrun.yml'): string {
+  const config = configPath === 'pairrun.yml' ? [] : ['    with:', `      config: ${configPath}`];
+  return [
+    '# .github/workflows/pairrun-warm.yml',
+    '# Gets each new commit of your default branch ready for pairrun: builds it and',
+    '# records which files each flow loads, so PRs build less and run fewer flows.',
+    'name: pairrun warm',
+    'on:',
+    '  push:',
+    '  workflow_dispatch:',
+    'permissions:',
+    '  contents: read',
+    'concurrency:',
+    '  group: pairrun-warm',
+    'jobs:',
+    '  warm:',
+    '    # Only the default branch: its caches are the ones every PR can read.',
+    '    if: github.ref_name == github.event.repository.default_branch',
+    `    uses: abhinav077/pairrun/.github/workflows/warm.yml@${PAIRRUN_REF}`,
     ...config,
     '    secrets: inherit',
     '',

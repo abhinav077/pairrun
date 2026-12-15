@@ -517,6 +517,159 @@ jobs:
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
 
+  # M18: faster PRs on the shop (B6, C1b). A gift-card page no flow visits is
+  # added on a throwaway branch, which is warmed like a default-branch commit.
+  # Then three PRs from it: one changes the login form (only the login flow
+  # runs, and base's build is reused), one changes the styles (every flow runs,
+  # and the comment says why), one changes the gift-card form (no flow loads
+  # it: "not covered", nothing built).
+  faster-prs:
+    name: faster PRs (warm, flow selection, not covered)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CONFIG: examples/shop/pairrun.yml
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      # The runner context isn't available in a job's env, so it's set here.
+      - run: echo "PAIRRUN_CACHE_DIR=$RUNNER_TEMP/pairrun-cache" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: A page no flow visits, and three PRs
+        run: |
+          commit() { git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message "$1"; }
+          git switch --create warmed
+          mkdir -p examples/shop/src/app/gift-cards
+          cat > examples/shop/src/components/GiftCardForm.tsx <<'TSX'
+          'use client';
+
+          import { useState } from 'react';
+
+          export function GiftCardForm() {
+            const [amount, setAmount] = useState(25);
+            return (
+              <form className="form">
+                <label>
+                  Amount
+                  <input type="number" value={amount} onChange={(event) => setAmount(Number(event.target.value))} />
+                </label>
+                <button type="button" className="button">
+                  Buy a gift card
+                </button>
+              </form>
+            );
+          }
+          TSX
+          cat > examples/shop/src/app/gift-cards/page.tsx <<'TSX'
+          import { GiftCardForm } from '@/components/GiftCardForm';
+
+          export default function GiftCardsPage() {
+            return (
+              <div className="narrow">
+                <h1 className="page-title">Gift cards</h1>
+                <GiftCardForm />
+              </div>
+            );
+          }
+          TSX
+          git add examples/shop/src
+          commit 'A gift-card page no flow visits'
+          git switch --quiet --create login-form warmed
+          sed -i 's/<form action={formAction} className="form">/<form action={formAction} className="form login-form">/' \
+            examples/shop/src/components/LoginForm.tsx
+          git diff --quiet && { echo "LoginForm.tsx didn't change"; exit 1; }
+          commit 'Change the login form'
+          git switch --quiet --create styles warmed
+          echo '.page-title { letter-spacing: 0.01em; }' >> examples/shop/src/app/globals.css
+          commit 'Change the styles'
+          git switch --quiet --create gift-card warmed
+          sed -i 's/Buy a gift card/Buy one/' examples/shop/src/components/GiftCardForm.tsx
+          git diff --quiet && { echo "GiftCardForm.tsx didn't change"; exit 1; }
+          commit 'Change the gift-card form'
+          git switch --quiet --detach warmed
+      - name: warm builds the commit and records which files each flow loads
+        run: |
+          pnpm --silent pairrun warm --ref warmed --config "$CONFIG" \
+            --build-cache "$RUNNER_TEMP/builds" --coverage-cache "$RUNNER_TEMP/coverage"
+          node -e '
+            const fs = require("node:fs");
+            const [file] = fs.readdirSync(process.argv[1]);
+            const coverage = JSON.parse(fs.readFileSync(`${process.argv[1]}/${file}`, "utf8"));
+            console.log(JSON.stringify(coverage.flows, null, 2));
+            const login = "examples/shop/src/components/LoginForm.tsx";
+            const gift = "examples/shop/src/components/GiftCardForm.tsx";
+            const loads = Object.entries(coverage.flows).filter(([, files]) => files.includes(login));
+            if (coverage.allFlows.length !== 4) throw new Error(`4 flows expected, got ${coverage.allFlows}`);
+            if (loads.length !== 1 || loads[0][0] !== "login") throw new Error(`only login should load the form: ${loads}`);
+            if (!coverage.shipped.includes(gift)) throw new Error("the gift-card form should ship");
+            if (Object.values(coverage.flows).some((files) => files.includes(gift))) throw new Error("no flow should load the gift-card form");
+          ' "$RUNNER_TEMP/coverage"
+      - name: A PR that changes the login form runs only the login flow, on the saved build
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base warmed --pr login-form --config "$CONFIG" --quick --pairs 2 \
+            --build-cache "$RUNNER_TEMP/builds" --coverage-cache "$RUNNER_TEMP/coverage" --json > login.json
+          echo "exit code $?"
+          node -e '
+            const r = JSON.parse(require("node:fs").readFileSync("login.json", "utf8"));
+            console.log(JSON.stringify(r.selection), "reused base build:", r.reusedBaseBuild);
+            if (r.selection?.reason !== "selected") throw new Error("flows should have been selected");
+            if (JSON.stringify(r.selection.ran) !== JSON.stringify(["login"])) throw new Error(`ran ${r.selection.ran}`);
+            if (r.reusedBaseBuild !== true) throw new Error("base should come from the saved build");
+            const flows = new Set(r.runs.map((run) => run.flow));
+            if (flows.size !== 1 || !flows.has("login")) throw new Error(`runs of ${[...flows]}`);
+          '
+      - name: A PR that changes the styles runs every flow, and says why
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base warmed --pr styles --config "$CONFIG" --quick --pairs 1 \
+            --build-cache "$RUNNER_TEMP/builds" --coverage-cache "$RUNNER_TEMP/coverage" --json > styles.json
+          echo "exit code $?"
+          pnpm --silent pairrun compare --base warmed --pr styles --config "$CONFIG" --quick --pairs 1 \
+            --build-cache "$RUNNER_TEMP/builds" --coverage-cache "$RUNNER_TEMP/coverage" --out "$RUNNER_TEMP/styles" | tee styles.md
+          node -e '
+            const r = JSON.parse(require("node:fs").readFileSync("styles.json", "utf8"));
+            console.log(JSON.stringify(r.selection));
+            if (r.selection?.reason !== "all-unknown") throw new Error("every flow should run");
+            if (r.selection.ran.length !== 4) throw new Error(`ran ${r.selection.ran}`);
+            if (r.selection.unknown?.path !== "examples/shop/src/app/globals.css") throw new Error(`because of ${r.selection.unknown?.path}`);
+          '
+          grep -F 'All flows ran: `examples/shop/src/app/globals.css`' styles.md
+      - name: A PR that changes a form no flow visits is "not covered", and builds nothing
+        run: |
+          set +e
+          start=$(date +%s)
+          pnpm --silent pairrun compare --base warmed --pr gift-card --config "$CONFIG" \
+            --coverage-cache "$RUNNER_TEMP/coverage" --json > gift.json
+          code=$?
+          echo "exit code $code after $(( $(date +%s) - start )) s"
+          [ "$code" -eq 0 ] || exit 1
+          node -e '
+            const r = JSON.parse(require("node:fs").readFileSync("gift.json", "utf8"));
+            console.log(JSON.stringify(r.notRun), JSON.stringify(r.buildMs));
+            if (r.notRun?.reason !== "not-covered") throw new Error("should be not covered");
+            if (JSON.stringify(r.notRun.files) !== JSON.stringify(["examples/shop/src/components/GiftCardForm.tsx"])) throw new Error(`files ${r.notRun.files}`);
+            if (Object.keys(r.buildMs).length !== 0) throw new Error("nothing should be built");
+          '
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          { pgrep --list-full --full '[n]ext start|[n]ext-server' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
   # M14: the settings real apps needed (found by the M13 replays), on the shop.
   # It's compared with itself in quick mode with a Redis service reset before
   # every run (app.reset), a seed that reaches the running app on $PORT, a

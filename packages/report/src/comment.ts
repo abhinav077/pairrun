@@ -17,6 +17,7 @@ import {
   type FlowIssue,
   type MemoryResult,
   type MetricResult,
+  type NotRun,
   type TimingResult,
 } from '@pairrun/analysis';
 import { logShiftToPercent } from '@pairrun/stats';
@@ -48,9 +49,34 @@ export interface CommentContext {
     readonly ageDays: number;
     readonly setupChanged: boolean;
   };
+  /** B6f: which flows ran and why, when pairrun chose them from the PR's changes. */
+  readonly selection?: CommentSelection;
   /** Added by the report workflow (G1, G6, I3): how the result is used on the PR. */
   readonly github?: GithubContext;
 }
+
+/** Which flows ran (B6f). */
+export interface CommentSelection {
+  readonly reason: 'off' | 'no-coverage' | 'all-unknown' | 'selected' | 'not-covered' | 'ignored';
+  /** The commit whose coverage was used. */
+  readonly coverageFrom?: string;
+  readonly ran: readonly string[];
+  readonly notRun: readonly string[];
+  /** For `all-unknown`: the first change pairrun couldn't vouch for, and how many there were. */
+  readonly unknown?: {
+    readonly path: string;
+    readonly why: 'not-in-coverage' | 'server-importer' | 'too-many-importers';
+    /** For `server-importer`: the file that isn't browser code. */
+    readonly via?: string;
+    readonly count: number;
+  };
+}
+
+const UNKNOWN_WORDS: Record<NonNullable<CommentSelection['unknown']>['why'], string> = {
+  'not-in-coverage': "isn't in the browser coverage (server code, styles, config or a new file)",
+  'server-importer': 'is also imported by server code',
+  'too-many-importers': "has importers pairrun couldn't follow",
+};
 
 export interface GithubContext {
   /** pairrun.yml's `blocking` on the default branch (G6). */
@@ -131,6 +157,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   if (analysis.appFailure !== undefined) {
     lines.push(...appFailureLines(analysis.appFailure, context), '');
   }
+  if (analysis.notRun !== undefined) lines.push(notRunLine(analysis.notRun), '');
   if (visible.length > 0) {
     lines.push('| | Flow · step | Metric | Base | PR | Change | Verdict |');
     lines.push('|---|---|---|---|---|---|---|');
@@ -339,7 +366,26 @@ function nothingMeasured(analysis: ComparisonAnalysis): boolean {
   );
 }
 
+/** Shown files, at most 10. */
+function fileList(files: readonly string[]): string {
+  const shown = files.slice(0, 10).map((file) => `\`${escapeCode(file)}\``);
+  const more = files.length > 10 ? `, and ${String(files.length - 10)} more` : '';
+  return `${shown.join(', ')}${more}`;
+}
+
+/** The comparison had nothing to run (B6e). */
+function notRunLine(notRun: NotRun): string {
+  return notRun.reason === 'ignored'
+    ? `➖ **Skipped:** this PR only changes files \`ignore\` lists in pairrun.yml (${fileList(notRun.files)}), so nothing was built or measured.`
+    : `➖ **Not covered:** no flow loads the files this PR changed: ${fileList(notRun.files)}. pairrun didn't measure it; add a flow that visits the page that uses it.`;
+}
+
 function headline(analysis: ComparisonAnalysis): string {
+  if (analysis.notRun !== undefined) {
+    return analysis.notRun.reason === 'ignored'
+      ? 'pairrun · ➖ skipped: only ignored files changed'
+      : 'pairrun · ➖ not covered';
+  }
   if (analysis.appFailure !== undefined) {
     return `pairrun · ⛔ the PR's app ${stageWords(analysis.appFailure.stage)}`;
   }
@@ -656,7 +702,13 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
   const lines: string[] = [];
   const where =
     compared.kind === 'commits' ? ` on one machine (${machineWords(compared.machine)})` : '';
-  if (nothingMeasured(analysis)) {
+  if (analysis.notRun !== undefined) {
+    lines.push(
+      analysis.notRun.reason === 'ignored'
+        ? "Nothing was built or run: every changed file matches pairrun.yml's `ignore`."
+        : `Nothing was built or run: the browser coverage${coverageFrom(context)} shows no flow loading any changed file, and no server code imports them.`,
+    );
+  } else if (nothingMeasured(analysis)) {
     lines.push(
       `Planned: ${String(context.pairs)} ${analysis.mode === 'quick' ? 'runs per side' : 'pairs'}, alternating (base, PR, PR, base…)${where}, but no flow could be compared on both sides. Browser: ${escape(context.browser)}.`,
     );
@@ -669,6 +721,7 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
       `${runs}, alternating (base, PR, PR, base…)${where}, one warm-up per side thrown away, fresh browser context every run. Browser: ${escape(context.browser)}.`,
     );
   }
+  if (analysis.notRun === undefined) lines.push(...selectionLines(context));
   if (compared.kind === 'urls') {
     lines.push(
       `Two URLs: base \`${escapeCode(compared.baseUrl)}\`, PR \`${escapeCode(compared.prUrl)}\`. They may not run on the same machine, so expect more noise than a full run.`,
@@ -679,19 +732,23 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
       compared.medianResetMs === undefined
         ? ''
         : ` Before each run the database was reset from its seeded copy (median ${String(Math.round(compared.medianResetMs))} ms).`;
+    const commits = `Base: \`${escapeCode(compared.base.ref)}\` at merge base \`${escapeCode(compared.base.sha.slice(0, 7))}\`; PR: \`${escapeCode(compared.pr.ref)}\` at \`${escapeCode(compared.pr.sha.slice(0, 7))}\`.`;
     lines.push(
-      `Base: \`${escapeCode(compared.base.ref)}\` at merge base \`${escapeCode(compared.base.sha.slice(0, 7))}\`; PR: \`${escapeCode(compared.pr.ref)}\` at \`${escapeCode(compared.pr.sha.slice(0, 7))}\`. Started with ${start}; the side not being measured was paused.${reset}`,
+      analysis.notRun === undefined
+        ? `${commits} Started with ${start}; the side not being measured was paused.${reset}`
+        : commits,
     );
   }
   const blocked = context.blockedHosts ?? [];
-  if (blocked.length > 0 && analysis.appFailure === undefined) {
+  const ran = analysis.appFailure === undefined && analysis.notRun === undefined;
+  if (blocked.length > 0 && ran) {
     const shown = blocked.slice(0, 5).map((host) => `\`${escapeCode(host)}\``);
     const more = blocked.length > 5 ? `, and ${String(blocked.length - 5)} more` : '';
     lines.push(
       `Third parties blocked on both sides: ${plural(blocked.length, 'domain')} (${shown.join(', ')}${more}).`,
     );
   }
-  if (analysis.appFailure === undefined && !nothingMeasured(analysis)) {
+  if (ran && !nothingMeasured(analysis)) {
     if (analysis.mode !== 'quick') {
       lines.push(
         'Paired Wilcoxon + Hodges-Lehmann with a bootstrap interval; Holm-corrected for LCP and CLS, Benjamini-Hochberg for the rest.',
@@ -731,6 +788,42 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
   }
   lines.push(took.join(' · '));
   return lines;
+}
+
+/** " (from `a1b2c3d`)" when the context says which commit's coverage was used. */
+function coverageFrom(context: CommentContext): string {
+  const commit = context.selection?.coverageFrom;
+  return commit === undefined ? '' : ` (from \`${escapeCode(commit.slice(0, 7))}\`)`;
+}
+
+/**
+ * Which flows ran (B6f): "Ran 1 of 4 flows (login): …" when some were left out, or why every
+ * flow ran when a change could reach any of them.
+ */
+function selectionLines(context: CommentContext): string[] {
+  const selection = context.selection;
+  if (selection === undefined) return [];
+  if (selection.notRun.length > 0) {
+    const total = selection.ran.length + selection.notRun.length;
+    const names = selection.ran.map((name) => escape(name)).join(', ');
+    return [
+      `Ran ${String(selection.ran.length)} of ${plural(total, 'flow')} (${names}): the others (${selection.notRun.map((name) => escape(name)).join(', ')}) don't load anything this PR changed (browser coverage${coverageFrom(context)}).`,
+    ];
+  }
+  const unknown = selection.unknown;
+  if (unknown !== undefined) {
+    const via = unknown.via === undefined ? '' : ` (\`${escapeCode(unknown.via)}\`)`;
+    const more = unknown.count > 1 ? ` (and ${String(unknown.count - 1)} more)` : '';
+    return [
+      `All flows ran: \`${escapeCode(unknown.path)}\` ${UNKNOWN_WORDS[unknown.why]}${via}${more}, so any flow could be affected.`,
+    ];
+  }
+  if (selection.reason === 'no-coverage') {
+    return [
+      "All flows ran: there's no flow coverage for this merge base yet (the warm workflow on the default branch records it).",
+    ];
+  }
+  return [];
 }
 
 /** "this machine, 8 vCPUs, AMD Ryzen 7 5800H". */

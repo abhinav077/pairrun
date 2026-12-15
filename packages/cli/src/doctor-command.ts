@@ -410,6 +410,8 @@ async function trialRunIn(
       pairs: 1,
       defaultPairs: 1,
       memory: false,
+      // The trial run checks every flow.
+      allFlows: true,
       outDir,
       log: (line) => {
         io.stderr(`${line}\n`);
@@ -433,6 +435,10 @@ async function trialRunIn(
   }
   if (result.kind === 'pr-failed') {
     return { problems: [{ code: STAGE_CODES[result.stage], detail: result.message }], passed: [] };
+  }
+  if (result.kind === 'not-run') {
+    // Can't happen: allFlows is on and both sides are one commit.
+    throw new Error('pairrun doctor: the trial run ran no flow');
   }
 
   const problems: Problem[] = [];

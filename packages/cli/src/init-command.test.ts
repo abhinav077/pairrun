@@ -7,7 +7,7 @@ import { parseConfig } from '@pairrun/config';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { detectProject, isDevServer } from './init/detect.js';
-import { calibrateStub, measureStub, reportStub } from './init/templates.js';
+import { calibrateStub, measureStub, reportStub, warmStub } from './init/templates.js';
 import { badgeLine, parseInitArgs, runInit, type InitIo } from './init-command.js';
 
 const ROOT = join(import.meta.dirname, '../../..');
@@ -73,6 +73,7 @@ describe('pairrun init', () => {
     expect(readme).toContain(
       `\`\`\`yaml\n${calibrateStub('pairrun.yml', [{ file: 'perf/home.spec.ts' }])}\`\`\``,
     );
+    expect(readme).toContain(`\`\`\`yaml\n${warmStub()}\`\`\``);
   });
 
   it('sets up a Next.js app with a Postgres service file, without asking', async () => {
@@ -97,6 +98,9 @@ describe('pairrun init', () => {
     expect(read(dir, '.github/workflows/pairrun-calibrate.yml')).toBe(
       calibrateStub('pairrun.yml', [{ file: 'perf/home.spec.ts' }]),
     );
+    // C1b: the warm-up workflow, on pushes to the default branch.
+    expect(read(dir, '.github/workflows/pairrun-warm.yml')).toBe(warmStub());
+    expect(warmStub('app/pairrun.yml')).toContain('    with:\n      config: app/pairrun.yml\n');
     expect(JSON.parse(read(dir, '.github/pairrun-badge.json'))).toMatchObject({
       message: 'not calibrated',
       color: 'lightgrey',

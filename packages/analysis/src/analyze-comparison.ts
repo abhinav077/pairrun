@@ -194,6 +194,17 @@ export interface ComparisonAnalysis {
   readonly diagnostics?: readonly FlowDiagnostics[];
   /** Changed front-end files that no flow loaded: a note, not a verdict (spec 7). */
   readonly notCovered?: readonly string[];
+  /**
+   * Set when nothing was built or run (B6e): the PR changes only files `ignore` lists, or only
+   * files no flow loads ("not covered"). The outcome is then `pass`.
+   */
+  readonly notRun?: NotRun;
+}
+
+/** Why a comparison measured nothing on purpose (B6e), and the files the PR changed. */
+export interface NotRun {
+  readonly reason: 'not-covered' | 'ignored';
+  readonly files: readonly string[];
 }
 
 /**
@@ -264,6 +275,21 @@ export function appFailureAnalysis(failure: AppFailure): ComparisonAnalysis {
     skipped: [],
     notes: [],
     appFailure: failure,
+  };
+}
+
+/** The analysis of a comparison that had nothing to run (B6e). */
+export function notRunAnalysis(notRun: NotRun): ComparisonAnalysis {
+  return {
+    mode: 'full',
+    results: [],
+    findings: [],
+    links: [],
+    flowIssues: [],
+    outcome: 'pass',
+    skipped: [],
+    notes: [],
+    notRun,
   };
 }
 

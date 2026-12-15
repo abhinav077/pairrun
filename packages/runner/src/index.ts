@@ -13,6 +13,7 @@ export {
   type CalibrationStatus,
   type CompareRefsResult,
   type CompareRefsSetup,
+  type SelectionSummary,
 } from './compare-refs.js';
 export {
   createTestFunction,
@@ -29,6 +30,7 @@ export {
   type TestFunction,
 } from './flow-api.js';
 export { prDiff } from './git.js';
+export { warm, WARM_RUNS, type WarmOptions, type WarmResult } from './warm.js';
 export { SECRETS_VARIABLE, takeSecrets, withSecrets } from './secrets.js';
 export { shippedSources } from './shipped-sources.js';
 export {

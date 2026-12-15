@@ -490,7 +490,7 @@ export function flowStatus(basePasses: boolean, prPasses: boolean): FlowStatus {
   return prPasses ? 'new-ui' : 'broken';
 }
 
-interface RunOnceArgs {
+export interface RunOnceArgs {
   readonly browser: Browser;
   readonly flow: Flow;
   readonly side: Side;
@@ -638,7 +638,7 @@ function seconds(ms: number): string {
 }
 
 /** One run of one flow on one side. Only errors from the flow itself are caught. */
-async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
+export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   const { browser, flow, side, target, kind, outDir } = args;
   const { signal } = args;
   const { resetMs } = (await args.target.beforeRun?.()) ?? {};

@@ -96,6 +96,15 @@ export function problemIcon(problem: Problem): string {
 
 /** One plain line for the terminal, e.g. `⛔ LCP regression in "home page": +302 ms (+1,078%)`. */
 export function summaryLine(analysis: ComparisonAnalysis): string {
+  if (analysis.notRun !== undefined) {
+    const files = analysis.notRun.files;
+    const shown =
+      files.slice(0, 5).join(', ') +
+      (files.length > 5 ? `, and ${String(files.length - 5)} more` : '');
+    return analysis.notRun.reason === 'ignored'
+      ? `➖ Skipped: this PR only changes files pairrun.yml's ignore lists (${shown}).`
+      : `➖ Not covered: no flow loads the files this PR changed (${shown}). Nothing was measured; add a flow that visits the page that uses them.`;
+  }
   const all = problems(analysis);
   const lines = all.map((p) => `${problemIcon(p)} ${p.text}`);
   if (analysis.appFailure !== undefined || all.some((p) => p.verdict === 'regression')) {

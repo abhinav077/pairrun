@@ -25,7 +25,7 @@
 #
 # Every value reaches a script through an environment variable, never pasted
 # into it (I6).
-name: pairrun
+name: pairrun PR check
 description: Runs your app's real user flows on the base commit and the PR, alternating on one machine, and shows what got slower and which changed line caused it.
 author: abhinav077
 branding:

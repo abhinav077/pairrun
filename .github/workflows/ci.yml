@@ -519,7 +519,15 @@ jobs:
               and (.subject | test("from \"reviews\"")) and (.pr | startswith("24×")))
             and all(.findings[]; .type == "query-n-plus-one" or .type == "more-queries")
             and all(.findings[] | select(.type == "query-n-plus-one");
-              .cause.file == "examples/shop/src/lib/catalog.ts" and .cause.label == "likely")
+              .cause.file == "examples/shop/src/lib/catalog.ts")
+          ' quick-n-plus-one.json
+          # M19 (F1b): the cause comes from the stacks the query-source preload gave the
+          # queries, not from words. The changed line (the call that starts the loop) is
+          # only on the loop's first query, so it's "called from your diff" when a kept
+          # stack holds that one, else "likely" from the same stacks.
+          jq --exit-status '
+            all(.findings[] | select(.type == "query-n-plus-one"); .cause.how == "stack"
+              and (.cause.label == "called-from-diff" or .cause.label == "likely"))
           ' quick-n-plus-one.json
       - name: Nothing is left behind
         if: always()
@@ -689,6 +697,100 @@ jobs:
         run: |
           set -o pipefail
           docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          { pgrep --list-full --full '[n]ext start|[n]ext-server' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # M19: sharper causes on the shop (F10, D2.6). shop-widget, a tiny package
+  # packed into tarballs outside the repository, is used on every page; a
+  # Dependabot-style PR bumps it from 1.0.0 to 1.1.0 (package.json and the
+  # lockfile, nothing else), and 1.1.0 logs a console error and fetches the
+  # promo 5 times: both findings must name the bump. Another PR adds a 150 KB
+  # stylesheet to the layout: a large render-blocking file. Plain commands
+  # only: a Compose build can't see a tarball outside its folder.
+  sharper-causes:
+    name: causes from dependency bumps, render-blocking files
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CONFIG: examples/shop/pairrun.yml
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Plant the widget, its bump, and a big stylesheet on branches
+        run: |
+          commit() { git -c user.name=ci -c user.email=ci@example.invalid commit --quiet --message "$1"; }
+          here=$(git rev-parse HEAD)
+          git switch --quiet --create widget-1.0.0
+          (cd examples/shop && node scripts/ci-plants.ts widget "$RUNNER_TEMP/widget" 1.0.0)
+          git add examples/shop
+          commit 'Use shop-widget 1.0.0'
+          git switch --quiet --create widget-1.1.0
+          (cd examples/shop && node scripts/ci-plants.ts widget "$RUNNER_TEMP/widget" 1.1.0)
+          git add examples/shop
+          commit 'Bump shop-widget from 1.0.0 to 1.1.0'
+          # Like Dependabot's: only package.json and the lockfile.
+          git diff --name-only widget-1.0.0 widget-1.1.0 | tee bump-files
+          [ "$(sort bump-files | tr '\n' ' ')" = "examples/shop/package-lock.json examples/shop/package.json " ]
+          git switch --quiet --detach "$here"
+          git switch --quiet --create big-stylesheet
+          (cd examples/shop && node scripts/ci-plants.ts big-stylesheet)
+          git add examples/shop
+          commit 'Add a big stylesheet'
+          git switch --quiet --detach "$here"
+      - name: Both findings of the bump name it (F10)
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base widget-1.0.0 --pr widget-1.1.0 --config "$CONFIG" --quick --json > bump.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          jq '{outcome, appFailure, flowIssues, findings: [.findings[] | {type, errorKind, flow, step, verdict, subject, base, pr, cause}]}' bump.json
+          # The 5 fetches are N+1 API calls, which block.
+          [ "$code" -eq 1 ]
+          jq --exit-status '
+            def bump: .cause.file == "examples/shop/package.json" and .cause.how == "package"
+              and .cause.package.name == "shop-widget"
+              and .cause.package.from == ["1.0.0"] and .cause.package.to == ["1.1.0"];
+            .appFailure == null
+            and any(.findings[]; .type == "n-plus-one" and (.subject | startswith("GET /api/promo")))
+            and any(.findings[]; .type == "new-error" and .errorKind == "console"
+              and (.subject | contains("shop-widget: legacy mode is on")))
+            and all(.findings[] | select(.type == "n-plus-one" or .type == "new-error"); bump)
+          ' bump.json
+      - name: The big stylesheet is a large render-blocking file (D2.6)
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr big-stylesheet --config "$CONFIG" --quick --json > css.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          jq '{outcome, appFailure, flowIssues, findings: [.findings[] | {type, flow, step, verdict, subject, base, pr, cause}]}' css.json
+          # A warning never blocks.
+          [ "$code" -eq 0 ]
+          jq --exit-status '
+            .appFailure == null
+            and any(.findings[]; .type == "render-blocking" and .verdict == "warning"
+              and (.subject | startswith("GET /_next/static/chunks/")))
+            and all(.findings[] | select(.type == "render-blocking");
+              .cause.file == "examples/shop/src/app/layout.tsx" and .cause.how == "url")
+          ' css.json
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          docker volume ls --quiet --filter name=pairrun- | tee --append leftovers
           { pgrep --list-full --full '[n]ext start|[n]ext-server' || [ $? -eq 1 ]; } | tee --append leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

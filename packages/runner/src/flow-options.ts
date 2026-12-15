@@ -5,7 +5,7 @@
  * measures it.
  */
 
-import type { BrowserContextOptions } from '@playwright/test';
+import type { BrowserContext, BrowserContextOptions } from '@playwright/test';
 
 /** Saved browser state: cookies and local storage, as Playwright's `storageState()` returns it. */
 export type StorageState = Exclude<BrowserContextOptions['storageState'], string | undefined>;
@@ -243,3 +243,30 @@ export const OPTION_FIXTURES: readonly string[] = [
   'trace',
   'screenshot',
 ];
+
+/**
+ * The options a run opens its browser context with: the flow's context options,
+ * the side's address, and its own storage state or else the saved login (B3).
+ */
+export function runContextOptions(
+  use: FlowUse,
+  baseURL: string,
+  savedLogin: StorageState | undefined,
+): BrowserContextOptions {
+  const storageState = use.storageState ?? savedLogin;
+  return {
+    ...use.contextOptions,
+    baseURL,
+    ...(storageState === undefined ? {} : { storageState }),
+  };
+}
+
+/** The flow's own timeouts (B1d) where it set them, else pairrun's `actionMs`. */
+export function applyTimeouts(context: BrowserContext, use: FlowUse, actionMs: number): void {
+  context.setDefaultTimeout(
+    use.actionTimeout === undefined || use.actionTimeout === 0 ? actionMs : use.actionTimeout,
+  );
+  if (use.navigationTimeout !== undefined && use.navigationTimeout > 0) {
+    context.setDefaultNavigationTimeout(use.navigationTimeout);
+  }
+}

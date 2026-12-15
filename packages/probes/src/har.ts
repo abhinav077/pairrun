@@ -29,6 +29,8 @@ const URL_HEADERS = new Set(['referer', 'location', 'content-location']);
 const LINK_TARGET = /<([^>]*)>/g;
 /** `url=…` in a `Refresh` header. */
 const REFRESH_TARGET = /(url=)(\S+)/i;
+/** An absolute URL anywhere in a piece of text. */
+const URL_IN_TEXT = /https?:\/\/[^\s"'`<>)\]]+/gi;
 /** A made-up origin, to scrub a path written without one as a whole URL. */
 const PATH_ORIGIN = 'http://path.invalid';
 
@@ -122,7 +124,7 @@ function nestedUrl(value: string, depth: number): string | undefined {
   for (const text of [value, safeDecode(value)]) {
     if (/^https?:\/\//i.test(text)) return scrubUrl(text, depth + 1);
     if (/^\/(?!\/)/.test(text)) return scrubPathUrl(text, depth + 1);
-    if (/^\/\//.test(text)) return scrubUrl(`http:${text}`, depth + 1).slice('http:'.length);
+    if (text.startsWith('//')) return scrubUrl(`http:${text}`, depth + 1).slice('http:'.length);
   }
   return undefined;
 }
@@ -133,8 +135,26 @@ function scrubPathUrl(path: string, depth = 0): string {
   return scrubbed.startsWith(PATH_ORIGIN) ? scrubbed.slice(PATH_ORIGIN.length) : scrubbed;
 }
 
+/** A path written without its host, after a space, a quote, `=`, `(` or `<`: `"/reset/abc"`. */
+const PATH_IN_TEXT = /(^|[\s"'`=(<])(\/[^/\s"'`<>()\\][^\s"'`<>()\\]*)/g;
+
+/**
+ * Any text: every absolute URL and every path written without its host scrubbed, and the
+ * values of secret parameters removed.
+ */
+export function scrubText(text: string): string {
+  return scrubValue(
+    text
+      .replace(URL_IN_TEXT, (url) => scrubUrl(url))
+      .replace(
+        PATH_IN_TEXT,
+        (_match, before: string, path: string) => `${before}${scrubPathUrl(path)}`,
+      ),
+  );
+}
+
 /** An absolute URL or a path, scrubbed; other text only loses secret parameter values. */
-function scrubUrlLike(text: string): string {
+export function scrubUrlLike(text: string): string {
   if (/^https?:\/\//i.test(text)) return scrubUrl(text);
   if (text.startsWith('/') && !text.startsWith('//')) return scrubPathUrl(text);
   return scrubValue(text);

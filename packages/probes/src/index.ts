@@ -60,6 +60,8 @@ export { normalizeMessage } from './normalize-message.js';
 export { isSessionStatement, normalizeSql, sqlRoute } from './normalize-sql.js';
 export { normalizeUrl, requestKey } from './normalize-url.js';
 export { isSecretSegment, scrubPath, SECRET_SEGMENT } from './url-secrets.js';
+export { REMOVED, scrubTrace, scrubTraceFile } from './trace-scrub.js';
+export { readZip, writeZip, type ZipEntry } from './zip-file.js';
 export {
   LOG_LINE_PREFIX,
   markerSql,

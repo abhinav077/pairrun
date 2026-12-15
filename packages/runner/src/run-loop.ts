@@ -27,6 +27,7 @@ import { join } from 'node:path';
 import {
   EvidenceRecorder,
   harDocument,
+  scrubTraceFile,
   RunCollector,
   SourceMaps,
   type RunEvidence,
@@ -972,6 +973,8 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       mkdirSync(dir, { recursive: true });
       trace = join(dir, fileName(args, 'zip'));
       await context.tracing.stop({ path: trace });
+      // Playwright keeps every cookie, header and body in it (I6c): cleaned at once, or deleted.
+      if (!scrubTraceFile(trace)) trace = undefined;
     }
     const stealAfter = readStealMs();
     if (failure === undefined) {

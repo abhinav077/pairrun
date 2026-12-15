@@ -16,6 +16,7 @@ import {
 import { DOCTOR_USAGE, parseDoctorArgs, runDoctor } from './doctor-command.js';
 import { parseUninstallArgs, runUninstall, UNINSTALL_USAGE } from './uninstall-command.js';
 import { INIT_USAGE, parseInitArgs, runInit, type InitIo } from './init-command.js';
+import { parseWarmArgs, runWarm, WARM_USAGE } from './warm-command.js';
 
 /** What the commands need from the outside world. `ask` is missing when nobody can answer. */
 export type MainIo = CompareIo & Pick<InitIo, 'ask' | 'cwd'>;
@@ -33,6 +34,9 @@ Commands:
   calibrate-report   how noisy each metric is, from A/A comparisons' result.json;
                      with --write, puts the calibration into pairrun.yml
   calibrate-check    whether this repository needs a new calibration
+  warm               build a default-branch commit and record which files each
+                     flow loads, so PRs reuse the build and run only the flows
+                     they reach
 
 Run "pairrun <command> --help" for a command's options.`;
 
@@ -86,6 +90,14 @@ export async function main(
         return EXIT.pass;
       }
       return await runUninstall(args, io);
+    }
+    if (command === 'warm') {
+      const args = parseWarmArgs(rest);
+      if (args === 'help') {
+        io.stdout(`${WARM_USAGE}\n`);
+        return EXIT.pass;
+      }
+      return await runWarm(args, io, signal);
     }
     if (command === 'doctor') {
       const args = parseDoctorArgs(rest);
@@ -148,5 +160,6 @@ function usageFor(command: string | undefined): string {
   if (command === 'init') return INIT_USAGE;
   if (command === 'doctor') return DOCTOR_USAGE;
   if (command === 'uninstall') return UNINSTALL_USAGE;
+  if (command === 'warm') return WARM_USAGE;
   return USAGE;
 }

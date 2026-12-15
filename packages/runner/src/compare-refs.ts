@@ -720,7 +720,7 @@ async function bothSides(
   throw pr.reason;
 }
 
-interface LogInArgs {
+export interface LogInArgs {
   readonly browser: Browser;
   readonly setupFlows: readonly Flow[];
   readonly url: string;
@@ -738,7 +738,7 @@ interface LogInArgs {
  * flow has a time limit, and an error from a call it didn't await fails it
  * instead of ending the process.
  */
-async function logIn(args: LogInArgs): Promise<StorageState> {
+export async function logIn(args: LogInArgs): Promise<StorageState> {
   const { browser, setupFlows, url, signal } = args;
   let interrupt: (error: unknown) => void = () => undefined;
   const interrupted = new Promise<never>((_, reject) => {
@@ -853,7 +853,7 @@ export function pickMemoryFlow(
 }
 
 /** Loads the flows and `auth.setup` from one checkout's app folder. */
-async function loadFromDir(
+export async function loadFromDir(
   config: PairrunConfig,
   configPath: string,
   appDir: string,
@@ -987,7 +987,7 @@ export async function calibrationStatus(
 }
 
 /** Reads pairrun.yml from base, or from the PR when base doesn't have one yet (G15). */
-async function readConfig(
+export async function readConfig(
   root: string,
   path: string,
   baseSha: string,
@@ -1003,7 +1003,7 @@ async function readConfig(
   throw new UsageError(`Neither commit has ${path}.${local}`);
 }
 
-async function resolveRef(root: string, ref: string): Promise<string> {
+export async function resolveRef(root: string, ref: string): Promise<string> {
   try {
     return await resolveCommit(root, ref);
   } catch (error) {
@@ -1016,7 +1016,7 @@ async function resolveRef(root: string, ref: string): Promise<string> {
  * pid file, and the side's containers and volumes, which are found by the
  * project name (the same every time).
  */
-async function removeLeftovers(
+export async function removeLeftovers(
   workDir: string,
   side: Side,
   worktree: string,
@@ -1126,14 +1126,14 @@ function isRunning(pid: number): boolean {
 }
 
 /** `$PAIRRUN_CACHE_DIR`, else `$XDG_CACHE_HOME/pairrun`, else `~/.cache/pairrun`. */
-function cacheRoot(env: NodeJS.ProcessEnv): string {
+export function cacheRoot(env: NodeJS.ProcessEnv): string {
   const own = env['PAIRRUN_CACHE_DIR'];
   if (own !== undefined && own !== '') return resolve(own);
   const xdg = env['XDG_CACHE_HOME'];
   return join(xdg !== undefined && xdg !== '' ? xdg : join(homedir(), '.cache'), 'pairrun');
 }
 
-function slug(name: string): string {
+export function slug(name: string): string {
   return (
     name
       .toLowerCase()
@@ -1146,7 +1146,7 @@ function toPosix(path: string): string {
   return path.replaceAll('\\', '/');
 }
 
-function seconds(ms: number | undefined): string {
+export function seconds(ms: number | undefined): string {
   return `${String(Math.round((ms ?? 0) / 1000))} s`;
 }
 
@@ -1157,7 +1157,7 @@ function printTail(log: (line: string) => void, tail: readonly string[]): void {
   for (const line of tail) log(`  │ ${scrubLine(line)}`);
 }
 
-function withTail(error: AppStageError, log: (line: string) => void): AppStageError {
+export function withTail(error: AppStageError, log: (line: string) => void): AppStageError {
   log(`pairrun: the base app failed (${error.stage}): ${error.message}`);
   printTail(log, error.tail);
   return error;

@@ -83,6 +83,8 @@ GitHub only runs the report workflow once it's on the default branch, so this fi
 
 Merge it. From the next PR on, every PR gets the full comparison: page speed, requests, errors, database queries and memory, with the changed line behind each problem.
 
+The merge also starts the warm workflow (`pairrun-warm.yml`), which builds each new commit of the default branch and records which files each flow loads. PRs then reuse that build and run only the flows their changes reach. See [Faster PRs](../README.md#faster-prs).
+
 ## 5. Later: let it block merges
 
 pairrun starts warn-only. The calibration workflow (`pairrun-calibrate.yml`, written by `init`) measures how noisy your app is with 20 comparisons of the default branch with itself, and opens a PR that writes it into `pairrun.yml` and says whether `blocking: on` is safe. See [Warn-only, then blocking](../README.md#warn-only-then-blocking) in the README. What the setup fingerprint covers: `pairrun.yml`'s `app`, `flows`, `auth`, `network`, `test_id_attribute` and `run.profile`, and the flow and login files themselves, but not files the flows import; after changing a shared helper, start the workflow by hand with `force`.

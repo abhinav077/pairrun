@@ -39,6 +39,19 @@ After a full run, pairrun checks whether the PR keeps more JavaScript memory tha
 
 It only warns (⚠️), and only when the PR grows more than base in every pair, by at least 0.5 MB per loop. A PR growing less than 0.1 MB per loop always passes. If the flow can't stay in one page (no link back to where it starts, or a reload), the check is skipped with a note. `--no-memory` turns it off; quick mode skips it.
 
+## Which flows run
+
+Each full comparison records which of the app's own source files each flow loaded in the browser on base (the "coverage", from the source maps), and saves it for the merge base's commit; the warm workflow does the same for every new default-branch commit. A later PR is compared only on the flows that load a file it changed. pairrun reads the coverage before it checks anything out, from the merge base's own commit or else the newest one before it; then the changes it checks are everything between that commit and the PR, so changes on the default branch since then count too.
+
+Every flow runs when a changed file:
+
+- isn't in the browser coverage: server code, styles, config, a new or renamed file (the reason line in the comment names it);
+- is imported by a file that isn't (pairrun follows the imports with `git grep` and stops at `'use client'` files, which only run in the browser; it gives up after 200 files);
+
+and when there's no coverage yet, the comparison is an A/A one, base has no `pairrun.yml` yet, or `--all-flows` is set. If every changed file is in the coverage and no flow loads any of them, pairrun builds nothing and says **not covered**. Files in `pairrun.yml`'s `ignore` list don't count, and a PR that only changes those is **skipped**.
+
+Only base's runs are recorded, and only for flows that passed every run: a flow that fails is left out, so the next PR runs it.
+
 ## Finding the cause
 
 For each problem pairrun looks for the changed line behind it: the stack of a new error or request, mapped through the build's source maps; which changed files each step loaded (coverage); and, for N+1 queries, the words a query shares with a changed hunk ("likely"). A line counts as "in your diff" within 3 lines of a line the PR added or changed. Changed front-end files that no flow loaded are listed as "not covered".

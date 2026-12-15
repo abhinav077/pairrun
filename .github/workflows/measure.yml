@@ -52,6 +52,10 @@ on:
         description: Run the memory check after a full run.
         type: boolean
         default: true
+      all-flows:
+        description: Run every flow, even those the PR's changes can't reach (B6).
+        type: boolean
+        default: false
       fail-on-regression:
         description: Fail the measure job too on a blocking regression (the pairrun status already does with blocking on).
         type: boolean
@@ -93,6 +97,7 @@ jobs:
           pr: ${{ inputs.mode == 'aa' && github.sha || '' }}
           pairs: ${{ inputs.pairs }}
           memory: ${{ inputs.memory }}
+          all-flows: ${{ inputs.all-flows }}
           fail-on-regression: ${{ inputs.fail-on-regression }}
           retention-days: ${{ inputs.retention-days }}
           cache: ${{ inputs.cache }}

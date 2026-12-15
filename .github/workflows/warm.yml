@@ -1,0 +1,69 @@
+# pairrun's warm-up workflow (spec C1b), to call from a short stub in your
+# repository. On every push to your default branch it builds that commit the
+# way a PR's base is built, saves the build, and runs each flow twice to
+# record which of your files each one loads. Both land in GitHub's cache on
+# the default branch, where every PR can read them, so a PR then builds only
+# its own side and runs only the flows its changes can reach (B6). One job of
+# a few minutes per push: free on public repositories, from your free minutes
+# on private ones.
+#
+# Stub (.github/workflows/pairrun-warm.yml), as `pairrun init` writes it:
+#
+#   # .github/workflows/pairrun-warm.yml
+#   # Gets each new commit of your default branch ready for pairrun: builds it and
+#   # records which files each flow loads, so PRs build less and run fewer flows.
+#   name: pairrun warm
+#   on:
+#     push:
+#     workflow_dispatch:
+#   permissions:
+#     contents: read
+#   concurrency:
+#     group: pairrun-warm
+#   jobs:
+#     warm:
+#       # Only the default branch: its caches are the ones every PR can read.
+#       if: github.ref_name == github.event.repository.default_branch
+#       uses: abhinav077/pairrun/.github/workflows/warm.yml@v1
+#       secrets: inherit
+name: pairrun warm (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: pairrun.yml's path, from the repository's top folder.
+        type: string
+        default: pairrun.yml
+      runs-on:
+        description: The runner label. Warm on the machines your PRs run on, so the build fits them.
+        type: string
+        default: ubuntu-latest
+      timeout-minutes:
+        description: The job's time limit.
+        type: number
+        default: 30
+      pairrun-version:
+        description: "Which pairrun to run: a version from npm like 1.2.3, or source. Default: the release matching this workflow's version."
+        type: string
+        default: ''
+
+jobs:
+  warm:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A reusable workflow can't name its own ref here: this follows pairrun's v1 tag.
+      - uses: abhinav077/pairrun@v1
+        with:
+          config: ${{ inputs.config }}
+          mode: warm
+          pairrun-version: ${{ inputs.pairrun-version }}
+          # I5: pairrun passes on only the names pairrun.yml's app.secrets lists.
+          secrets: ${{ toJSON(secrets) }}

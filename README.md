@@ -80,13 +80,14 @@ test_id_attribute: data-test
 
 ## On GitHub
 
-pairrun runs as two workflows on pull requests, plus one that keeps its calibration fresh:
+pairrun runs as two workflows on pull requests, plus two on your default branch:
 
 - **measure** (on every pull request) runs your flows on the PR's merge base and on the PR, alternating on one GitHub machine. It writes the full result to the run's summary page, puts a note on each changed line that caused a problem, and uploads the raw files (samples, traces, network files, screenshots) as the `pairrun-results` artifact. It runs the PR's code, so on fork PRs it only gets a read-only token.
 - **report** (when measure finishes) runs from your default branch and never runs the PR's code. It writes one comment on the PR and sets the `pairrun` commit status. It works for fork PRs too.
 - **calibrate** (weekly, and when `pairrun.yml` or a flow changes on the default branch) measures how noisy your app is and opens a PR that writes it into `pairrun.yml`. See [Warn-only, then blocking](#warn-only-then-blocking).
+- **warm** (on every push to the default branch) builds that commit and records which of your files each flow loads, so PRs build only their own side and run only the flows they reach. See [Faster PRs](#faster-prs).
 
-`pairrun init` writes the three files into `.github/workflows/`. They call pairrun's own reusable workflows:
+`pairrun init` writes the four files into `.github/workflows/`. They call pairrun's own reusable workflows:
 
 ```yaml
 # .github/workflows/pairrun-measure.yml
@@ -167,11 +168,49 @@ jobs:
     secrets: inherit
 ```
 
+```yaml
+# .github/workflows/pairrun-warm.yml
+# Gets each new commit of your default branch ready for pairrun: builds it and
+# records which files each flow loads, so PRs build less and run fewer flows.
+name: pairrun warm
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pairrun-warm
+jobs:
+  warm:
+    # Only the default branch: its caches are the ones every PR can read.
+    if: github.ref_name == github.event.repository.default_branch
+    uses: abhinav077/pairrun/.github/workflows/warm.yml@v1
+    secrets: inherit
+```
+
 `@v1` is a tag that moves with every 1.x release, so fixes arrive without editing these files; pin a commit SHA instead if you'd rather update by hand.
 
-Measure's inputs are `config`, `mode` (`quick`, `full` or `aa`), `pairs`, `memory`, `fail-on-regression`, `retention-days`, `cache`, `runs-on` and `timeout-minutes`. With `cache` on (the default) it keeps package downloads, Playwright's browser and base's build between runs, so a new push to the same PR doesn't build base again; Compose apps use Docker's build cache in GitHub's cache. Both workflows install the pairrun release that matches the `@v1` tag from npm, rather than building pairrun on every run.
+Measure's inputs are `config`, `mode` (`quick`, `full` or `aa`), `pairs`, `memory`, `all-flows`, `fail-on-regression`, `retention-days`, `cache`, `runs-on` and `timeout-minutes`. With `cache` on (the default) it keeps package downloads, Playwright's browser and base's build between runs, so a new push to the same PR doesn't build base again; Compose apps use Docker's build cache in GitHub's cache. Both workflows install the pairrun release that matches the `@v1` tag from npm, rather than building pairrun on every run.
 
 [pairrun-playground](https://github.com/abhinav077/pairrun-playground) runs both on real pull requests.
+
+### Faster PRs
+
+**Only the flows a PR reaches.** Every full comparison, and every warm-up, records which of your own source files each flow's pages load in the browser (from the source maps), and keeps it in GitHub's cache as the commit's _coverage_. The next PR then runs only the flows that load a file it changed: a PR that changes `LoginForm.tsx` runs the login flow and leaves the checkout flow alone. The comment says which flows ran and why the others didn't.
+
+pairrun runs **every** flow when it can't be sure:
+
+- a changed file isn't in the browser coverage: server code, styles (`globals.css`), config, a new file, a rename;
+- a changed file is imported by server code (pairrun follows the imports up to a `'use client'` file);
+- there's no coverage yet (the first PRs), or `all-flows: true` is set.
+
+Server code is only covered by browser coverage when the browser loads it, so a change to a server component or an API route always runs every flow (for now).
+
+**Not covered.** When every changed file is known and no flow loads any of them, pairrun builds and runs nothing: the status passes with "not covered", and the comment lists the files no flow tests, so you can see where a flow is missing. A PR that only changes files in `pairrun.yml`'s `ignore` list (docs, tests by default) is **skipped**: status only, no comment.
+
+**Warm-up.** GitHub's cache is per branch: a PR can read what its own runs saved and what the default branch saved, not other PRs' caches. So the warm workflow builds each new default-branch commit, saves the build, and runs each flow twice to record its coverage. A PR that branches from it then builds only its own side, about half the build time. It's one job of a few minutes per push: free on public repositories, from your free minutes on private ones. Without it, pairrun still works, and each PR records the coverage of its own merge base for the next push. The warm workflow's inputs are `config`, `runs-on` (the machines your PRs run on), `timeout-minutes` (30) and `pairrun-version`.
+
+On your laptop: `pairrun warm` does the same for a commit (`--ref main`), and `pairrun compare --all-flows` runs every flow.
 
 ### The comment and the status
 

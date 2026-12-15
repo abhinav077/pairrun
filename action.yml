@@ -19,6 +19,10 @@
 #           with: { fetch-depth: 0, persist-credentials: false }
 #         - uses: abhinav077/pairrun@<sha>
 #
+# With mode: warm (C1b), on a push to the default branch, it builds that commit
+# instead and records which files each flow loads, into the caches PRs read
+# (.github/workflows/warm.yml calls it so).
+#
 # Every value reaches a script through an environment variable, never pasted
 # into it (I6).
 name: pairrun
@@ -51,7 +55,7 @@ inputs:
     description: 'Two-URL mode: third-party hosts not to block, separated by spaces or commas (pairrun.yml network.allow in commit mode).'
     default: ''
   mode:
-    description: "quick (counts only, a few minutes) or full. Default: pairrun.yml's run.mode; quick on the PR that adds pairrun."
+    description: "quick (counts only, a few minutes) or full. Default: pairrun.yml's run.mode; quick on the PR that adds pairrun. warm (C1b): on the default branch, build the pr commit (default: this run's commit) and record which files each flow loads, into the caches every PR reads."
     default: ''
   pairs:
     description: 'Base/PR pairs (in quick mode: runs per side). Default: pairrun chooses.'
@@ -59,6 +63,9 @@ inputs:
   memory:
     description: Run the memory check after a full run (true or false).
     default: 'true'
+  all-flows:
+    description: 'Run every flow, even those the PR''s changes can''t reach (true or false). Default false: pairrun runs only the flows a PR reaches, and says "not covered" when it reaches none (B6).'
+    default: 'false'
   fail-on-regression:
     description: "Fail this job when pairrun finds a blocking regression. Default false: warn-only, the result is on the summary page and the changed lines. pairrun's own errors never fail the job."
     default: 'false'
@@ -111,15 +118,34 @@ runs:
         CONFIG: ${{ inputs.config }}
         PR_BASE_REF: ${{ github.base_ref }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        RUN_SHA: ${{ github.sha }}
         BASE_URL: ${{ inputs.base-url }}
         PR_URL: ${{ inputs.pr-url }}
         FLOW: ${{ inputs.flow }}
       run: |
         set -euo pipefail
         case "$INPUT_MODE" in
-          ''|quick|full) ;;
-          *) echo "::error title=pairrun::The mode input must be quick or full, got \"$INPUT_MODE\"."; exit 1 ;;
+          ''|quick|full|warm) ;;
+          *) echo "::error title=pairrun::The mode input must be quick, full or warm, got \"$INPUT_MODE\"."; exit 1 ;;
         esac
+        echo "pairrun-lock=$(sha256sum "$GITHUB_ACTION_PATH/pnpm-lock.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        mkdir -p ~/.cache/pairrun-action/builds ~/.cache/pairrun-action/coverage
+        # C1b: one commit, built as base would be, so its caches fit the PRs that branch from it.
+        if [ "$INPUT_MODE" = warm ]; then
+          if [ -n "$BASE_URL$PR_URL" ]; then
+            echo "::error title=pairrun::mode: warm builds a commit; it can't be used with base-url and pr-url."
+            exit 1
+          fi
+          commit=$(git rev-parse --verify "${INPUT_PR:-$RUN_SHA}^{commit}")
+          {
+            echo "base=$commit"
+            echo "pr=$commit"
+            echo "merge-base=$commit"
+            echo "mode=warm"
+            echo "first-pr=false"
+          } >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         # J4: two running apps (preview deploys, say). Nothing to check out or build.
         if [ -n "$BASE_URL$PR_URL" ]; then
           if [ -z "$BASE_URL" ] || [ -z "$PR_URL" ] || [ -z "$FLOW" ]; then
@@ -127,7 +153,6 @@ runs:
             exit 1
           fi
           { echo "urls=true"; echo "mode=$INPUT_MODE"; echo "first-pr=false"; } >> "$GITHUB_OUTPUT"
-          echo "pairrun-lock=$(sha256sum "$GITHUB_ACTION_PATH/pnpm-lock.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
           exit 0
         fi
         if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" != false ]; then
@@ -160,9 +185,6 @@ runs:
           echo "mode=$mode"
           echo "first-pr=$first_pr"
         } >> "$GITHUB_OUTPUT"
-        mkdir -p ~/.cache/pairrun-action/builds
-        # For the download cache's key. (github.action_ref would be actions/cache's own ref there.)
-        echo "pairrun-lock=$(sha256sum "$GITHUB_ACTION_PATH/pnpm-lock.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
     # pairrun needs Node 22.18 or newer; the app's own Node is left alone when it's new enough.
     - name: 'pairrun: check Node'
@@ -198,6 +220,15 @@ runs:
       with:
         path: ~/.cache/pairrun-action/builds
         key: pairrun-base-build-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}-${{ hashFiles(inputs.config) }}
+    # B6: which files each flow loads, per commit. The merge base's own, or else the newest
+    # (pairrun uses it only if its commit is an ancestor of the merge base).
+    - if: inputs.cache == 'true' && steps.refs.outputs.urls != 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/pairrun-action/coverage
+        key: pairrun-coverage-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}
+        restore-keys: |
+          pairrun-coverage-${{ runner.os }}-
 
     # pairrun itself: the npm release that matches this Action's version (about a
     # minute faster than building), or this checkout built from source when that
@@ -245,11 +276,24 @@ runs:
         PR_URL: ${{ inputs.pr-url }}
         FLOW: ${{ inputs.flow }}
         ALLOW: ${{ inputs.allow }}
+        ALL_FLOWS: ${{ inputs.all-flows }}
         # I5: pairrun takes this out of its own environment and passes on only app.secrets' names.
         PAIRRUN_SECRETS_JSON: ${{ inputs.secrets }}
       run: |
         # GitHub runs bash with -e; pairrun's exit code is decided by the verdict step below.
         set +e -u
+        if [ "$MODE" = warm ]; then
+          args=(warm --ref "$PR" --config "$CONFIG")
+          if [ "$CACHE" = true ]; then
+            args+=(--build-cache ~/.cache/pairrun-action/builds --coverage-cache ~/.cache/pairrun-action/coverage)
+            if [ "$APP_MODE" = compose ]; then export PAIRRUN_DOCKER_CACHE=gha; fi
+          fi
+          node "$PAIRRUN_BIN" "${args[@]}"
+          code=$?
+          echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+          echo "pairrun exited with $code"
+          exit 0
+        fi
         if [ "${URLS:-}" = true ]; then
           args=(compare --base-url "$BASE_URL" --pr-url "$PR_URL" --flow "$GITHUB_WORKSPACE/$FLOW" --github --out "$RUNNER_TEMP/pairrun-results")
           # Split on spaces and commas without globbing (*.example.com stays as it is).
@@ -261,8 +305,9 @@ runs:
         if [ -n "$MODE" ]; then args+=("--$MODE"); fi
         if [ -n "$PAIRS" ]; then args+=(--pairs "$PAIRS"); fi
         if [ "$MEMORY" = false ]; then args+=(--no-memory); fi
+        if [ "$ALL_FLOWS" = true ] && [ "${URLS:-}" != true ]; then args+=(--all-flows); fi
         if [ "$CACHE" = true ] && [ "${URLS:-}" != true ]; then
-          args+=(--build-cache ~/.cache/pairrun-action/builds)
+          args+=(--build-cache ~/.cache/pairrun-action/builds --coverage-cache ~/.cache/pairrun-action/coverage)
           if [ "$APP_MODE" = compose ]; then export PAIRRUN_DOCKER_CACHE=gha; fi
         fi
         node "$PAIRRUN_BIN" "${args[@]}"
@@ -310,7 +355,14 @@ runs:
       env:
         CODE: ${{ steps.compare.outputs.exit-code }}
         FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+        MODE: ${{ steps.refs.outputs.mode }}
       run: |
+        # C1b: a commit that can't be warmed fails the job, so a broken warm-up is seen.
+        if [ "$MODE" = warm ]; then
+          if [ "$CODE" = 0 ]; then exit 0; fi
+          echo "::error title=pairrun::Warming this commit failed (exit code ${CODE:-none}); the step's log says why. PRs still work, but build base themselves and run every flow."
+          exit 1
+        fi
         case "$CODE" in
           0|2) exit 0 ;;
           1)

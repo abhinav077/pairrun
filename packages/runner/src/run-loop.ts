@@ -225,7 +225,12 @@ export interface ComparisonOptions {
  * StopReason, which decides most of them.
  */
 export type StopReason =
-  'all-decided' | 'noise-too-high' | 'last-checkpoint' | 'time-cap' | 'nothing-to-decide';
+  | 'all-decided'
+  | 'regression-found'
+  | 'noise-too-high'
+  | 'last-checkpoint'
+  | 'time-cap'
+  | 'nothing-to-decide';
 
 export interface CheckpointOptions {
   /** Pair counts to stop and look at, ascending. The last one is the most the run will do. */

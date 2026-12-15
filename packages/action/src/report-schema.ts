@@ -175,6 +175,7 @@ export const contextSchema = z.object({
     z.object({
       reason: z.enum([
         'all-decided',
+        'regression-found',
         'noise-too-high',
         'last-checkpoint',
         'time-cap',

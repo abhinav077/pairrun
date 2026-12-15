@@ -83,7 +83,12 @@ const UNKNOWN_WORDS: Record<NonNullable<CommentSelection['unknown']>['why'], str
 /** The runner's StopInfo (E7b), as the comment needs it. */
 export interface RunStop {
   readonly reason:
-    'all-decided' | 'noise-too-high' | 'last-checkpoint' | 'time-cap' | 'nothing-to-decide';
+    | 'all-decided'
+    | 'regression-found'
+    | 'noise-too-high'
+    | 'last-checkpoint'
+    | 'time-cap'
+    | 'nothing-to-decide';
   readonly checkedAt: readonly number[];
   readonly checkpoints: readonly number[];
   readonly undecided: readonly string[];
@@ -870,6 +875,7 @@ export function stopWords(stop: RunStop | undefined, durationMs: number): string
   const earlier = stop.checkedAt.slice(0, -1).map(String);
   const why = {
     'all-decided': 'every blocking metric decided',
+    'regression-found': 'a blocking regression found, so more pairs could only add detail',
     'noise-too-high': "too noisy today, more pairs wouldn't decide",
     'last-checkpoint':
       earlier.length === 0 ? 'the most pairs it runs' : `still unclear at ${joinList(earlier)}`,

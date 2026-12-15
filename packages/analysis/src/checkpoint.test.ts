@@ -99,6 +99,36 @@ describe('checkpointDecision (E7b)', () => {
     expect(checkpointDecision(analysisOf([floored]), 20, PUBLIC).stop).toBe(false);
   });
 
+  it('stops once a blocking regression is found, even with other metrics still open', () => {
+    const open = lcp({
+      flow: 'cart',
+      verdict: 'inconclusive',
+      interval: { low: -0.06, high: 0.06 },
+    });
+    // A timing regression elsewhere…
+    const slower = lcp({ verdict: 'regression', shift: 0.3, interval: { low: 0.2, high: 0.4 } });
+    expect(
+      checkpointDecision({ ...analysisOf([slower, open]), outcome: 'regression' }, 20, PUBLIC),
+    ).toEqual({ stop: true, reason: 'regression-found', undecided: ['cart · LCP'] });
+    // …or a blocking finding, like an N+1, that makes the outcome a regression.
+    expect(
+      checkpointDecision({ ...analysisOf([lcp({}), open]), outcome: 'regression' }, 30, PUBLIC),
+    ).toEqual({ stop: true, reason: 'regression-found', undecided: ['cart · LCP'] });
+    // A noisy metric with a regression found: the regression is why it stops.
+    const noisy = lcp({
+      flow: 'cart',
+      verdict: 'inconclusive',
+      interval: { low: -0.3, high: 0.3 },
+    });
+    expect(
+      checkpointDecision({ ...analysisOf([slower, noisy]), outcome: 'regression' }, 20, PUBLIC),
+    ).toMatchObject({ reason: 'regression-found' });
+    // At the last checkpoint it's just the last checkpoint.
+    expect(
+      checkpointDecision({ ...analysisOf([slower, open]), outcome: 'regression' }, 40, PUBLIC),
+    ).toMatchObject({ reason: 'last-checkpoint' });
+  });
+
   it('ignores warnings, counts and metrics that never block', () => {
     const fcp = lcp({ metric: 'FCP', blocking: false, verdict: 'inconclusive' });
     expect(checkpointDecision(analysisOf([lcp({}), fcp]), 20, PUBLIC)).toMatchObject({

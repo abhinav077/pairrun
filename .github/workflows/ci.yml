@@ -424,7 +424,7 @@ jobs:
             (.pairs == 16 or .pairs == 24)
             and .stop.checkpoints == [16, 24]
             and .stop.checkedAt[-1] == .pairs
-            and (.stop.reason | IN("all-decided", "last-checkpoint", "time-cap"))
+            and (.stop.reason | IN("all-decided", "regression-found", "last-checkpoint", "time-cap"))
           ' slow.json
           # The PR's app ran, and the regression found is the slow image: LCP on the browse flow.
           jq '[.results[] | select(.cause) | {flow, metric, cause}]' slow.json

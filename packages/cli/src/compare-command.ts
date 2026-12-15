@@ -769,6 +769,7 @@ function checkpointProgress(
     } else {
       line = {
         'all-decided': 'every blocking metric decided, stopping',
+        'regression-found': `a blocking regression found (${still}), stopping`,
         'noise-too-high': `${still}, too noisy to decide even with more pairs, stopping`,
         'last-checkpoint': 'last checkpoint, stopping',
         'time-cap': `${still}, but more pairs wouldn't fit in the time budget, stopping`,

@@ -11,13 +11,20 @@ import type { ComparisonAnalysis, TimingResult } from './analyze-comparison.js';
 /**
  * Why a run stopped where it did (E7b, E7d):
  * - `all-decided`: every blocking metric is a regression or a pass;
+ * - `regression-found`: a blocking regression is already found (a timing regression at
+ *   p < 0.001, an N+1, an uncaught error…): the PR fails whatever more pairs would show;
  * - `noise-too-high`: at the first checkpoint, no undecided blocking metric could still pass;
  * - `last-checkpoint`: it ran to the last checkpoint;
  * - `time-cap`: the next checkpoint wouldn't fit in the time budget;
  * - `nothing-to-decide`: no flow has a blocking metric to decide (none measured on both sides).
  */
 export type StopReason =
-  'all-decided' | 'noise-too-high' | 'last-checkpoint' | 'time-cap' | 'nothing-to-decide';
+  | 'all-decided'
+  | 'regression-found'
+  | 'noise-too-high'
+  | 'last-checkpoint'
+  | 'time-cap'
+  | 'nothing-to-decide';
 
 export type CheckpointDecision =
   | { readonly stop: false; readonly undecided: readonly string[] }
@@ -35,9 +42,10 @@ export function metricName(result: Pick<TimingResult, 'flow' | 'metric'>): strin
 
 /**
  * Stop or go on after `pairs` pairs. `analysis` must be the analysis of those pairs, made with
- * `interim: true` unless `pairs` is the last checkpoint. Only blocking timing metrics count:
- * warnings, counts and findings never keep a run going, and nor does a metric skipped for too
- * few usable pairs (more pairs rarely fix that, and it's reported as skipped anyway).
+ * `interim: true` unless `pairs` is the last checkpoint. Stops when a blocking regression of any
+ * kind is already found. Otherwise only blocking timing metrics count: warnings, counts and
+ * findings never keep a run going, and nor does a metric skipped for too few usable pairs (more
+ * pairs rarely fix that, and it's reported as skipped anyway).
  */
 export function checkpointDecision(
   analysis: ComparisonAnalysis,
@@ -59,10 +67,22 @@ export function checkpointDecision(
     .filter((s) => s.verdict !== 'regression' && s.verdict !== 'pass')
     .map((s) => s.id);
   const decision = earlyStop(pairs, checkpoints, states);
-  if (!decision.stop) return { stop: false, undecided };
-  if (decision.reason === 'all-decided' && states.length === 0) {
-    return { stop: true, reason: 'nothing-to-decide', undecided };
+  if (decision.stop && decision.reason === 'last-checkpoint') {
+    return { stop: true, reason: 'last-checkpoint', undecided };
   }
+  if (decision.stop && decision.reason === 'all-decided') {
+    return {
+      stop: true,
+      reason: states.length === 0 ? 'nothing-to-decide' : 'all-decided',
+      undecided,
+    };
+  }
+  // A blocking regression (timing or finding) already fails the PR: more pairs would only
+  // settle other metrics (user's choice, 15 Dec 2026, from the zoo re-run).
+  if (analysis.outcome === 'regression') {
+    return { stop: true, reason: 'regression-found', undecided };
+  }
+  if (!decision.stop) return { stop: false, undecided };
   return { stop: true, reason: decision.reason, undecided };
 }
 

@@ -846,6 +846,9 @@ describe('how many pairs ran, and why (G2b)', () => {
     expect(stopWords(stop('last-checkpoint', [20, 30, 40]), 0)).toBe(
       ' (checked at 20, 30 and 40: still unclear at 20 and 30)',
     );
+    expect(stopWords(stop('regression-found', [20]), 0)).toBe(
+      ' (checked at 20: a blocking regression found, so more pairs could only add detail)',
+    );
     expect(stopWords(stop('noise-too-high', [20]), 0)).toBe(
       " (checked at 20: too noisy today, more pairs wouldn't decide)",
     );

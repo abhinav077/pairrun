@@ -53,7 +53,8 @@ export async function planFlows(input: PlanInput): Promise<FlowPlan> {
     // `ignore` looks at the PR's own changes: a docs-only PR is skipped even when the
     // coverage is older than its merge base.
     const own = await changedFiles(input.root, input.base, input.pr);
-    if (own.length > 0 && own.every((change) => ignoredChange(change, ignore))) {
+    const flows = flowFiles(input.config, input.appPath);
+    if (own.length > 0 && own.every((change) => ignoredChange(change, ignore, flows))) {
       const selection: FlowSelection = {
         reason: 'ignored',
         files: own.map((change) => change.path),
@@ -71,7 +72,7 @@ export async function planFlows(input: PlanInput): Promise<FlowPlan> {
       changes,
       ignore,
       coverage,
-      flowFiles: flowFiles(input.config, input.appPath),
+      flowFiles: flows,
       source: gitImportSource(input.root, input.pr),
     });
     return {
@@ -109,11 +110,15 @@ export function flowFiles(
   return files.map((file) => posix.normalize(posix.join(appPath, file)));
 }
 
+/** Whether every path of a change matches `ignore`; a flow file never does (see selectFlows). */
 function ignoredChange(
   change: { readonly path: string; readonly oldPath?: string },
   ignore: readonly string[],
+  flows: readonly string[],
 ): boolean {
-  return [change.path, change.oldPath ?? change.path].every((path) => matchesAny(path, ignore));
+  return [change.path, change.oldPath ?? change.path].every(
+    (path) => !flows.includes(path) && matchesAny(path, ignore),
+  );
 }
 
 /** The flows to run, of those loaded. All of them when the selection would leave none. */

@@ -337,6 +337,35 @@ export function withQuerySource(model: ComposeModel, service: string, file: stri
 }
 
 /**
+ * The preload after the image's own `NODE_OPTIONS` (spec F1b, "after any value already there").
+ * A value in the Compose file's `environment` replaces the image's `ENV`, so when the service
+ * sets no `NODE_OPTIONS` itself, withQuerySource() alone would drop one the image bakes in (say
+ * `--max-old-space-size=4096`). `imageEnv` is the image's `ENV` list (`NAME=value`); the model
+ * is returned as it is when the image sets no `NODE_OPTIONS` or the service isn't in it.
+ */
+export function withImageNodeOptions(
+  model: ComposeModel,
+  service: string,
+  imageEnv: readonly string[],
+): ComposeModel {
+  const app = model.services[service];
+  if (app === undefined) return model;
+  const entry = imageEnv.find((line) => line.startsWith('NODE_OPTIONS='));
+  const own = entry?.slice('NODE_OPTIONS='.length);
+  if (own === undefined || own.trim() === '') return model;
+  return {
+    ...model,
+    services: {
+      ...model.services,
+      [service]: {
+        ...app,
+        environment: { ...app.environment, NODE_OPTIONS: withPreload(own, CONTAINER_PRELOAD) },
+      },
+    },
+  };
+}
+
+/**
  * Docker's build cache in GitHub Actions' cache (spec C1): every service that builds an image
  * reads the cache both sides saved and writes its own side's (`type=gha`, one scope per service
  * and side, so base's build doesn't overwrite the PR's). Needs a buildx builder that can export
@@ -1303,6 +1332,25 @@ export async function imageCommand(
     timeoutMs: QUERY_TIMEOUT_MS,
     keepStdout: true,
   });
+  return succeeded(result) ? parseImageCommand(result.stdout) : undefined;
+}
+
+/**
+ * The environment baked into an image on this machine (its `ENV`, read with `docker image
+ * inspect`) as `NAME=value` lines; undefined when the image isn't here or docker can't say.
+ * Only reads; never downloads anything.
+ */
+export async function imageEnvironment(
+  image: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<readonly string[] | undefined> {
+  const result = await runDocker(['image', 'inspect', '--format', '{{json .Config.Env}}', image], {
+    env,
+    scrub: unchanged,
+    timeoutMs: QUERY_TIMEOUT_MS,
+    keepStdout: true,
+  });
+  // The same shape as a CMD: a JSON list of strings, or null for none.
   return succeeded(result) ? parseImageCommand(result.stdout) : undefined;
 }
 

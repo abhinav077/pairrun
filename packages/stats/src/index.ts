@@ -20,6 +20,7 @@ export {
 export {
   CHECKPOINTS,
   checkpointsFor,
+  isDecided,
   earlyStop,
   isFinalCheckpoint,
   type BlockingMetricState,

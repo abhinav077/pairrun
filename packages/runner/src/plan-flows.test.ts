@@ -34,7 +34,16 @@ auth:
 
 let dir = '';
 let repo = '';
-const commits = { main: '', login: '', docs: '', css: '', unused: '', later: '', flowEdit: '' };
+const commits = {
+  main: '',
+  login: '',
+  docs: '',
+  css: '',
+  unused: '',
+  later: '',
+  flowEdit: '',
+  testFlow: '',
+};
 
 async function commit(
   branch: string,
@@ -98,6 +107,7 @@ beforeAll(async () => {
   // main moves on: a server file changes after the coverage's commit.
   commits.later = await commit('later', commits.main, { 'src/page.tsx': '// changed\n' });
   commits.flowEdit = await commit('flow-edit', commits.main, { 'perf/helpers.ts': 'help\n' });
+  commits.testFlow = await commit('test-flow', commits.main, { 'perf/cart.test.ts': 'cart\n' });
 });
 
 afterAll(() => {
@@ -133,6 +143,28 @@ describe('planFlows', () => {
     expect(result.line).toMatch(
       /only changes files pairrun.yml's ignore lists .*nothing to measure/,
     );
+  });
+
+  it('never skips a changed flow file as ignored, even one named *.test.ts', async () => {
+    // A real test file used as a flow (M16) often matches the default ignore's **/*.test.*.
+    const withTestFlow = config(
+      CONFIG.replace('  - perf/shop.spec.ts', '  - perf/shop.spec.ts\n  - perf/cart.test.ts'),
+    );
+    const result = await planFlows({
+      root: repo,
+      base: commits.main,
+      pr: commits.testFlow,
+      config: withTestFlow,
+      appPath: '.',
+      coverageDir: coverageDir(coverage(commits.main)),
+      off: false,
+    });
+    expect(result.selection.reason).not.toBe('ignored');
+    // The same file, not a flow, is ignored as before.
+    expect((await plan(commits.main, commits.testFlow, coverageDir())).selection).toEqual({
+      reason: 'ignored',
+      files: ['perf/cart.test.ts'],
+    });
   });
 
   it('says "not covered" for a file no flow loads', async () => {

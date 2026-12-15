@@ -28,12 +28,14 @@ import {
   ComposeProject,
   containerPid,
   imageCommand,
+  imageEnvironment,
   isolateModel,
   loadComposeModel,
   pauseContainers,
   studyModel,
   unpauseContainers,
   withBuildCache,
+  withImageNodeOptions,
   withQuerySource,
   type ComposeModel,
 } from './compose.js';
@@ -174,6 +176,11 @@ export class AppSide {
    * a command gets them only once pairrun has seen what its image runs (#decideFromImage).
    */
   #imagePending = false;
+  /**
+   * True while the query-source preload waits for the app image's own `NODE_OPTIONS`: the
+   * Compose file sets none, so the image may bake one in, which must come first (F1b).
+   */
+  #preloadImagePending = false;
   /** Reads the database's log during runs (D3). Only set when the probe is on. */
   #queryLog: QueryLog | undefined;
   /** Why the database probe is off, once that's known. */
@@ -280,10 +287,10 @@ export class AppSide {
       this.#options.dockerCache === 'gha' ? withBuildCache(studied, { side: this.side }) : studied;
     const probed = this.#withQueryProbe(cached);
     const preload = this.#querySourceFile();
-    this.#model =
-      app.mode === 'compose' && preload !== undefined
-        ? withQuerySource(probed, app.service, preload)
-        : probed;
+    const withPreloadFile = app.mode === 'compose' && preload !== undefined;
+    this.#preloadImagePending =
+      withPreloadFile && probed.services[app.service]?.environment?.['NODE_OPTIONS'] == null;
+    this.#model = withPreloadFile ? withQuerySource(probed, app.service, preload) : probed;
     this.#warnings = isolated.warnings;
     this.#project = new ComposeProject(
       this.#options.project,
@@ -464,6 +471,31 @@ export class AppSide {
    * Whatever goes wrong, the service stays as the Compose file has it and the probe is off
    * with a reason: the database probe must never keep a side from starting.
    */
+  /**
+   * Puts the query-source preload after the app image's own `NODE_OPTIONS` (F1b), once the
+   * image is built. Only reads the image: one that isn't on this machine yet (pulled by `up`)
+   * keeps the preload alone, as does any docker failure.
+   */
+  async #preloadAfterImageOptions(project: ComposeProject): Promise<void> {
+    if (!this.#preloadImagePending) return;
+    this.#preloadImagePending = false;
+    const { app } = this.#options;
+    if (app.mode !== 'compose') return;
+    const model = this.#modelOrThrow();
+    const image = model.services[app.service]?.image;
+    if (image === undefined) return;
+    const imageEnv = await imageEnvironment(image, this.#options.env).catch(() => undefined);
+    if (imageEnv === undefined) return;
+    const next = withImageNodeOptions(model, app.service, imageEnv);
+    if (next === model) return;
+    try {
+      await project.write(next);
+      this.#model = next;
+    } catch {
+      await project.write(model).catch(() => undefined);
+    }
+  }
+
   async #decideFromImage(project: ComposeProject): Promise<void> {
     const database = this.#options.app.database;
     if (!this.#imagePending || database === undefined) return;
@@ -671,6 +703,7 @@ export class AppSide {
     const project = this.#compose();
     const { app } = this.#options;
     await this.#decideFromImage(project);
+    await this.#preloadAfterImageOptions(project);
     try {
       await project.up({ timeoutSec: UP_TIMEOUT_SEC });
     } catch (error) {

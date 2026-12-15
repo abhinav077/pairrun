@@ -4,7 +4,7 @@
  * its answer into what the runner and the comment need.
  */
 
-import { earlyStop, type BlockingMetricState } from '@pairrun/stats';
+import { earlyStop, isDecided, type BlockingMetricState } from '@pairrun/stats';
 
 import type { ComparisonAnalysis, TimingResult } from './analyze-comparison.js';
 
@@ -63,19 +63,16 @@ export function checkpointDecision(
     // Results saved before M15 have no floor: then Δ is the floor too, and never shrinks.
     threshold: { delta: r.delta, floor: r.floor ?? r.delta },
   }));
-  const undecided = states
-    .filter((s) => s.verdict !== 'regression' && s.verdict !== 'pass')
-    .map((s) => s.id);
+  const undecided = states.filter((s) => !isDecided(s.verdict)).map((s) => s.id);
   const decision = earlyStop(pairs, checkpoints, states);
   if (decision.stop && decision.reason === 'last-checkpoint') {
     return { stop: true, reason: 'last-checkpoint', undecided };
   }
   if (decision.stop && decision.reason === 'all-decided') {
-    return {
-      stop: true,
-      reason: states.length === 0 ? 'nothing-to-decide' : 'all-decided',
-      undecided,
-    };
+    if (states.length > 0) return { stop: true, reason: 'all-decided', undecided };
+    // No blocking timing metric, but a blocking finding (an N+1, an uncaught error) says why.
+    const reason = analysis.outcome === 'regression' ? 'regression-found' : 'nothing-to-decide';
+    return { stop: true, reason, undecided };
   }
   // A blocking regression (timing or finding) already fails the PR: more pairs would only
   // settle other metrics (user's choice, 15 Dec 2026, from the zoo re-run).

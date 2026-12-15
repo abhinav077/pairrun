@@ -92,9 +92,11 @@ export interface SelectionInput {
 
 /** Decides which flows run (B6c–B6e). Never throws: a failure reading the PR means unknown. */
 export async function selectFlows(input: SelectionInput): Promise<FlowSelection> {
-  const relevant = input.changes.filter(
-    (change) => !pathsOf(change).every((path) => matchesAny(path, input.ignore)),
-  );
+  // A flow file never counts as ignored: the default `ignore` has `**/*.test.*`, the name of
+  // many real test files used as flows (M16), and a changed flow changes what's measured.
+  const ignored = (path: string): boolean =>
+    !input.flowFiles.includes(path) && matchesAny(path, input.ignore);
+  const relevant = input.changes.filter((change) => !pathsOf(change).every(ignored));
   if (input.changes.length > 0 && relevant.length === 0) {
     return { reason: 'ignored', files: input.changes.map((change) => change.path) };
   }
@@ -104,16 +106,14 @@ export async function selectFlows(input: SelectionInput): Promise<FlowSelection>
 
   const shipped = new Set(coverage.shipped);
   const notImporter = (path: string): boolean =>
-    input.flowFiles.includes(path) ||
-    matchesAny(path, input.ignore) ||
-    matchesAny(path, NOT_APP_CODE);
+    input.flowFiles.includes(path) || ignored(path) || matchesAny(path, NOT_APP_CODE);
   const walker = new ImporterWalk(input.source, shipped, notImporter);
 
   const unknown: UnknownChange[] = [];
   const reachedFiles = new Set<string>();
   for (const change of relevant) {
     for (const path of pathsOf(change)) {
-      if (matchesAny(path, input.ignore)) continue;
+      if (ignored(path)) continue;
       if (!shipped.has(path) || change.status === 'added') {
         unknown.push({ path, why: 'not-in-coverage' });
         continue;

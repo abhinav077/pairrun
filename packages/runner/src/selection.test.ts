@@ -266,6 +266,13 @@ describe('selectFlows', () => {
     expect(mixed.reason).toBe('selected');
   });
 
+  it('never counts a flow file as ignored, even one named *.test.ts', async () => {
+    const flowFiles = ['perf/login.spec.ts', 'e2e/cart.test.ts'];
+    const selection = await selectFlows(input([modified('e2e/cart.test.ts')], { flowFiles }));
+    expect(selection.reason).not.toBe('ignored');
+    expect(selectionRuns(selection, 'login')).toBe(true);
+  });
+
   it('runs everything without coverage, and when nothing changed', async () => {
     expect(
       await selectFlows(input([modified('src/components/LoginForm.tsx')], { coverage: undefined })),

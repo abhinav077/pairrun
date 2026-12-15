@@ -262,7 +262,9 @@ export function sourcePath(source: string): string {
   }
   rest = rest.split(/[?#]/)[0] ?? '';
   const parts: string[] = [];
-  for (const part of rest.split('/')) {
+  for (const raw of rest.split('/')) {
+    // Some maps write a path's brackets and spaces escaped: `category/%5Bslug%5D/page.tsx`.
+    const part = decodeSegment(raw);
     if (part === '' || part === '.') continue;
     if (part === '..') {
       parts.pop();
@@ -274,6 +276,17 @@ export function sourcePath(source: string): string {
   const path = parts.join('/');
   // An inline script the bundler named after its data: address is no file.
   return /(^|\/)data:/.test(path) ? '' : path;
+}
+
+/** `%5Bslug%5D` → `[slug]`; left as it is when it isn't valid, or would hold a `/`. */
+function decodeSegment(segment: string): string {
+  if (!segment.includes('%')) return segment;
+  try {
+    const decoded = decodeURIComponent(segment);
+    return decoded.includes('/') || decoded.includes('\\') ? segment : decoded;
+  } catch {
+    return segment;
+  }
 }
 
 /** A dependency's file, or the bundler's own code. */

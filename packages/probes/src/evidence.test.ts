@@ -121,6 +121,12 @@ describe('source maps', () => {
     );
     expect(sourcePath('http://localhost:3001/_next/../src/a.ts')).toBe('src/a.ts');
     expect(sourcePath('../../src/a.ts')).toBe('src/a.ts');
+    expect(sourcePath('src/app/category/%5Bslug%5D/page.tsx')).toBe(
+      'src/app/category/[slug]/page.tsx',
+    );
+    expect(sourcePath('turbopack:///%5Bproject%5D/src/a.ts')).toBe('src/a.ts');
+    expect(sourcePath('src/a%2Fb.ts')).toBe('src/a%2Fb.ts');
+    expect(sourcePath('src/100%.ts')).toBe('src/100%.ts');
     expect(sourcePath('turbopack:///[project]/src/app/login/data:750774 <text/javascript>')).toBe(
       '',
     );

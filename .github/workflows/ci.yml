@@ -239,7 +239,7 @@ jobs:
             const parsed = parseReport(readFileSync(process.env.REPORT));
             if (!parsed.ok) { console.error(parsed.detail); process.exit(1); }
             if (parsed.report.context?.stop?.reason !== "all-decided") process.exit(1);
-          '"
+          '
 
   # M17 (G16, E9): the calibration steps without GitHub's PR API. The check step
   # of ./calibrate on a repo with no calibration, then real A/A comparisons

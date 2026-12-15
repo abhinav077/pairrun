@@ -33,7 +33,7 @@ The result is a PR comment and a `pairrun` status, plus the run's summary page, 
 | `pairrun doctor`                                   | Checks the setup and tries a run of your working tree. Every problem has a [code and a fix](guide/errors.md).                                                   |
 | `pairrun compare --base main`                      | Builds and compares two commits here, like the GitHub run. `--quick` for counts only, `--json` for scripts.                                                     |
 | `pairrun compare --base-url … --pr-url … --flow …` | Compares two running copies of an app, like two preview deploys.                                                                                                |
-| `pairrun calibrate-report <folder>`                | How noisy each metric is, from A/A runs.                                                                                                                        |
+| `pairrun calibrate-report <folder>`                | How noisy each metric is, from A/A runs. `--write` puts the calibration into `pairrun.yml`; `calibrate-check` says when it needs redoing.                       |
 | `pairrun uninstall`                                | Removes the files and the required `pairrun` check.                                                                                                             |
 
 Exit codes: 0 pass or warnings, 1 blocking regression, 2 inconclusive, 3 pairrun error, 4 setup problem, 130 stopped. Local runs need Node 22.18+, Chrome, and Docker when the app or its database runs in Compose.
@@ -80,12 +80,13 @@ test_id_attribute: data-test
 
 ## On GitHub
 
-pairrun runs as two workflows:
+pairrun runs as two workflows on pull requests, plus one that keeps its calibration fresh:
 
 - **measure** (on every pull request) runs your flows on the PR's merge base and on the PR, alternating on one GitHub machine. It writes the full result to the run's summary page, puts a note on each changed line that caused a problem, and uploads the raw files (samples, traces, network files, screenshots) as the `pairrun-results` artifact. It runs the PR's code, so on fork PRs it only gets a read-only token.
 - **report** (when measure finishes) runs from your default branch and never runs the PR's code. It writes one comment on the PR and sets the `pairrun` commit status. It works for fork PRs too.
+- **calibrate** (weekly, and when `pairrun.yml` or a flow changes on the default branch) measures how noisy your app is and opens a PR that writes it into `pairrun.yml`. See [Warn-only, then blocking](#warn-only-then-blocking).
 
-`pairrun init` writes both files into `.github/workflows/`. They call pairrun's own reusable workflows:
+`pairrun init` writes the three files into `.github/workflows/`. They call pairrun's own reusable workflows:
 
 ```yaml
 # .github/workflows/pairrun-measure.yml
@@ -134,6 +135,38 @@ jobs:
     uses: abhinav077/pairrun/.github/workflows/report.yml@v1
 ```
 
+```yaml
+# .github/workflows/pairrun-calibrate.yml
+# Measures how much your app's numbers move when nothing changes, and opens a PR
+# that writes it into pairrun.yml. Runs the 20 comparisons only when needed.
+name: pairrun calibrate
+on:
+  schedule:
+    - cron: '17 3 * * 1' # Mondays: recalibrates only if the calibration is old
+  push:
+    paths: ['pairrun.yml', 'perf/**']
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Calibrate even if the current calibration still fits
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  pull-requests: write
+  statuses: write
+concurrency:
+  group: pairrun-calibrate
+jobs:
+  calibrate:
+    # Pushes count only on the default branch.
+    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
+    uses: abhinav077/pairrun/.github/workflows/calibrate.yml@v1
+    with:
+      force: ${{ inputs.force || false }}
+    secrets: inherit
+```
+
 `@v1` is a tag that moves with every 1.x release, so fixes arrive without editing these files; pin a commit SHA instead if you'd rather update by hand.
 
 Measure's inputs are `config`, `mode` (`quick`, `full` or `aa`), `pairs`, `memory`, `fail-on-regression`, `retention-days`, `cache`, `runs-on` and `timeout-minutes`. With `cache` on (the default) it keeps package downloads, Playwright's browser and base's build between runs, so a new push to the same PR doesn't build base again; Compose apps use Docker's build cache in GitHub's cache. Both workflows install the pairrun release that matches the `@v1` tag from npm, rather than building pairrun on every run.
@@ -152,37 +185,27 @@ The `pairrun` status is set on every PR, skipped runs and pairrun's own errors i
 
 ### Warn-only, then blocking
 
-pairrun starts warn-only: a regression (⛔) shows in the comment and the status description, but the status passes. To let it block:
+pairrun starts warn-only: a regression (⛔) shows in the comment and the status description, but the status passes. Before it may block, pairrun needs to know how much your app's numbers move when nothing changes, measured on GitHub's machines: its **calibration**.
 
-1. **Measure the noise.** Actions tab → pairrun measure → Run workflow → `aa`, 20 times. Each run compares the same commit with itself, so anything it calls a regression is a false alarm. From a terminal:
+**The calibration workflow does it for you.** Once `pairrun-calibrate.yml` is on the default branch, it compares the default branch with itself 20 times (A/A), each on its own GitHub machine, 5 at a time (about 20 jobs of 12 to 15 minutes; free on public repositories, from your free minutes on private ones). Then it opens a PR, **pairrun: calibration from 20 A/A comparisons**, that:
 
-   ```bash
-   for i in $(seq 20); do gh workflow run pairrun-measure.yml -f mode=aa; done
-   ```
+- writes a `noise:` block (how much each flow's numbers spread) and a `calibration:` block (the date and a fingerprint of the setup it measured) into `pairrun.yml`;
+- says whether `blocking: on` is safe: 20 comparisons finished, none of them got a false ⛔, every flow has a calibrated LCP, and on private repositories (2-CPU machines) LCP moves 10% or less from run to run. 20 runs measure the noise; they can't prove a false-alarm rate: 0 false alarms in 20 only shows it's below about 14%;
+- updates the badge file `.github/pairrun-badge.json`.
 
-2. **Read it.** Download the 20 results and run `calibrate-report` on them. It prints how much each metric moves from run to run, the smallest change a run could catch, and how many verdicts were wrong:
+The merge that adds pairrun starts the first calibration (it adds `pairrun.yml`); you can also start one by hand: Actions tab → pairrun calibrate → Run workflow (or `gh workflow run pairrun-calibrate.yml`). After that it checks every Monday and whenever `pairrun.yml` or a flow changes on the default branch, and only runs the 20 comparisons when the calibration is missing, 28 days old, or was made on other flows or another app setup. If a calibration PR is already open and still fits, it waits for you to merge it. PRs opened by Actions start no workflows, so the calibration PR sets the `pairrun` status itself. The repository must let Actions open PRs (Settings → Actions → General → Allow GitHub Actions to create and approve pull requests); if it doesn't, the workflow pushes the branch `pairrun/calibration` and gives the link to open the PR yourself.
 
-   ```bash
-   gh run list --workflow pairrun-measure.yml --event workflow_dispatch --limit 20 \
-     --json databaseId --jq '.[].databaseId' |
-     while read -r id; do gh run download "$id" --name pairrun-results --dir "aa/$id"; done
-   pnpm pairrun calibrate-report aa
-   ```
+**Merge the PR, then decide.** pairrun then sets the smallest change it reports from the calibration, the same in every run, instead of from each run's own pairs, which wobble more; the comment says when it did, and adds a ⚠️ line when the calibration is more than 30 days old or the flows or app setup changed after it. The `noise:` block is read from the default branch's newest commit, so open PRs use it straight away; the rest of `pairrun.yml` comes from where each PR branched. If the PR says blocking is safe and you're happy with it, set `blocking: on` in `pairrun.yml` and require the `pairrun` status in Settings → Branches (or rulesets). A blocking regression in LCP, CLS, a new uncaught exception or N+1 queries then fails the status. pairrun never turns blocking on by itself.
 
-   20 runs measure the noise; they can't prove a false-alarm rate. 0 false regressions in 20 runs only shows the rate is below about 14%.
+The workflow's inputs are `config`, `comparisons` (20), `parallel` (5), `pairs` (20), `max-age-days` (28), `force`, `badge`, `runs-on` (calibrate on the machines your PRs run on), `timeout-minutes` and `pairrun-version`.
 
-3. **Save the calibration.** The report ends with a `noise:` block. Paste it into `pairrun.yml` on the default branch:
+**The badge.** For public repositories, this README line shows "pairrun: calibrated <date>", green when blocking is safe and yellow when not (`pairrun init` prints it with your repository's name filled in):
 
-   ```yaml
-   noise:
-     'home page':
-       lcp: '6.2%' # how much one pair's difference spreads
-       cls: 0.004
-   ```
+```markdown
+![pairrun](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2F<owner>%2F<repo>%2Fmain%2F.github%2Fpairrun-badge.json)
+```
 
-   pairrun then sets the smallest change it reports from this calibration, the same in every run, instead of from each run's own pairs, which wobble more. The comment says when it did. Flows and metrics the block leaves out keep using their own pairs. Run the calibration again when the app or its flows change a lot. The `noise:` block is read from the default branch's newest commit, so open PRs use it straight away; the rest of `pairrun.yml` comes from where each PR branched.
-
-4. **Decide.** If you're happy with it, set `blocking: on` in `pairrun.yml` on the default branch, and require the `pairrun` status in Settings → Branches (or rulesets). A blocking regression in LCP, CLS, a new uncaught exception or N+1 queries then fails the status.
+**By hand** (without the workflow, or to check it): run pairrun measure with `mode: aa` 20 times (`for i in $(seq 20); do gh workflow run pairrun-measure.yml -f mode=aa; done`), download the 20 `pairrun-results` artifacts into a folder, and run `pairrun calibrate-report <folder>`. It prints how much each metric moves from run to run, the smallest change a run could catch, and how many verdicts were wrong. With `--write` it also writes `noise:` and `calibration:` into `pairrun.yml` (`--badge` and `--pr` write the badge and the PR text too); without it, it ends with a `noise:` block to paste. `pairrun calibrate-check` says whether the calibration still fits.
 
 If the report workflow itself fails, no status is set, and a required `pairrun` check would wait forever. Remove the requirement if you remove pairrun.
 

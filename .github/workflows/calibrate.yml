@@ -1,0 +1,174 @@
+# pairrun's calibration workflow (spec G16), to call from a short stub in your
+# repository. It measures how much your app's numbers move when nothing
+# changes: 20 comparisons of your default branch with itself (A/A), each on
+# its own GitHub machine, 5 at a time. Then it opens a PR that writes the
+# result into pairrun.yml (`noise:` and `calibration:`), says whether
+# `blocking: on` is safe, and updates the badge.
+#
+# It only runs the comparisons when they're needed: no calibration yet, the
+# flows or app setup changed after it, or it's older than max-age-days (and
+# no calibration PR is already waiting). Otherwise the first job ends in
+# about a minute. A calibration is about 20 jobs of 12 to 15 minutes each:
+# free on public repositories, from your free minutes on private ones.
+#
+# Stub (.github/workflows/pairrun-calibrate.yml), as `pairrun init` writes it:
+#
+#   # .github/workflows/pairrun-calibrate.yml
+#   # Measures how much your app's numbers move when nothing changes, and opens a PR
+#   # that writes it into pairrun.yml. Runs the 20 comparisons only when needed.
+#   name: pairrun calibrate
+#   on:
+#     schedule:
+#       - cron: '17 3 * * 1' # Mondays: recalibrates only if the calibration is old
+#     push:
+#       paths: ['pairrun.yml', 'perf/**']
+#     workflow_dispatch:
+#       inputs:
+#         force:
+#           description: Calibrate even if the current calibration still fits
+#           type: boolean
+#           default: false
+#   permissions:
+#     contents: write
+#     pull-requests: write
+#     statuses: write
+#   concurrency:
+#     group: pairrun-calibrate
+#   jobs:
+#     calibrate:
+#       # Pushes count only on the default branch.
+#       if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
+#       uses: abhinav077/pairrun/.github/workflows/calibrate.yml@v1
+#       with:
+#         force: ${{ inputs.force || false }}
+#       secrets: inherit
+name: pairrun calibrate (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: pairrun.yml's path, from the repository's top folder.
+        type: string
+        default: pairrun.yml
+      comparisons:
+        description: How many A/A comparisons (10 to 100). 20 is what pairrun's checks expect.
+        type: number
+        default: 20
+      parallel:
+        description: How many run at a time.
+        type: number
+        default: 5
+      pairs:
+        description: Pairs in each comparison (fixed, so every comparison has the same).
+        type: number
+        default: 20
+      max-age-days:
+        description: A calibration this old is redone.
+        type: number
+        default: 28
+      force:
+        description: Calibrate even when the current calibration still fits.
+        type: boolean
+        default: false
+      badge:
+        description: The badge file to write, from the repository's top folder; empty for none.
+        type: string
+        default: .github/pairrun-badge.json
+      runs-on:
+        description: The runner label. Calibrate on the machines your PRs run on.
+        type: string
+        default: ubuntu-latest
+      timeout-minutes:
+        description: Each A/A job's time limit.
+        type: number
+        default: 60
+      pairrun-version:
+        description: "Which pairrun to run: a version from npm like 1.2.3, or source. Default: the release matching this workflow's version."
+        type: string
+        default: ''
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+      jobs: ${{ steps.check.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A reusable workflow can't name its own ref here: this follows pairrun's v1 tag.
+      - id: check
+        uses: abhinav077/pairrun/calibrate@v1
+        with:
+          step: check
+          config: ${{ inputs.config }}
+          comparisons: ${{ inputs.comparisons }}
+          max-age-days: ${{ inputs.max-age-days }}
+          force: ${{ inputs.force }}
+          pairrun-version: ${{ inputs.pairrun-version }}
+
+  aa:
+    name: A/A ${{ matrix.n }}
+    needs: check
+    if: needs.check.outputs.needed == 'true'
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.parallel }}
+      matrix:
+        n: ${{ fromJSON(needs.check.outputs.jobs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # This commit against itself: any difference is noise.
+      - uses: abhinav077/pairrun@v1
+        with:
+          config: ${{ inputs.config }}
+          mode: full
+          base: ${{ github.sha }}
+          pr: ${{ github.sha }}
+          pairs: ${{ inputs.pairs }}
+          memory: false
+          artifact-suffix: -calibration-${{ matrix.n }}
+          retention-days: '3'
+          pairrun-version: ${{ inputs.pairrun-version }}
+          # I5: pairrun passes on only the names pairrun.yml's app.secrets lists.
+          secrets: ${{ toJSON(secrets) }}
+
+  finish:
+    needs: [check, aa]
+    # Also when some A/A jobs failed: the calibration needs at least 10 of them.
+    if: ${{ !cancelled() && needs.check.outputs.needed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    steps:
+      # Only to read pairrun.yml and the flow files: nothing from the app runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pairrun-results-calibration-*
+          path: ${{ runner.temp }}/pairrun-calibration
+      - uses: abhinav077/pairrun/calibrate@v1
+        with:
+          step: finish
+          config: ${{ inputs.config }}
+          results: ${{ runner.temp }}/pairrun-calibration
+          badge: ${{ inputs.badge }}
+          pairrun-version: ${{ inputs.pairrun-version }}

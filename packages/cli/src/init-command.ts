@@ -9,9 +9,13 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
+import { badgeJson } from './calibration-pr.js';
 import { ConfigError, EXIT } from './compare-command.js';
 import { detectProject, isDevServer, readLhci, type Detection } from './init/detect.js';
 import {
+  BADGE_PATH,
+  CALIBRATE_STUB_PATH,
+  calibrateStub,
   DB_COMPOSE_PATH,
   databaseCompose,
   MEASURE_STUB_PATH,
@@ -139,6 +143,8 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
     [join(cwd, 'pairrun.yml'), renderConfig(answers)],
     [join(root, MEASURE_STUB_PATH), measureStub(schedule, configPath)],
     [join(root, REPORT_STUB_PATH), reportStub()],
+    [join(root, CALIBRATE_STUB_PATH), calibrateStub(configPath, flows)],
+    [join(root, BADGE_PATH), badgeJson({})],
   ];
   if (app.mode === 'commands' && app.services === DB_COMPOSE_PATH) {
     files.push([join(cwd, DB_COMPOSE_PATH), databaseCompose()]);
@@ -166,6 +172,9 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
   for (const note of detection.notes) io.stdout(`\nNote: ${note}.\n`);
   if (lhci?.problem !== undefined) io.stdout(`\nNote: ${lhci.problem}.\n`);
   io.stdout(nextSteps(app, schedule, written.length > 0, detection.health, detection.envExample));
+  if (written.some((path) => path.endsWith('pairrun-badge.json'))) {
+    io.stdout(badgeLine(root));
+  }
 
   if (interactive && io.runDoctor !== undefined) {
     const doctor = await prompt.yesNo(
@@ -388,6 +397,35 @@ function privateRepoFromGh(): boolean | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** G17: the README line for the badge, with this repository's GitHub name when git knows it. */
+export function badgeLine(root: string): string {
+  const git = (...args: string[]): string | undefined => {
+    try {
+      return execFileSync('git', args, {
+        cwd: root,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {
+      return undefined;
+    }
+  };
+  const remote = git('config', '--get', 'remote.origin.url') ?? '';
+  const name =
+    /github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?$/.exec(remote)?.[1] ?? '<owner>/<repo>';
+  const branch =
+    git('symbolic-ref', '--short', 'refs/remotes/origin/HEAD')?.replace(/^origin\//, '') ?? 'main';
+  const url = `https://raw.githubusercontent.com/${name}/${branch}/${BADGE_PATH}`;
+  return [
+    'The calibration workflow measures how noisy your app is (20 comparisons of the',
+    'default branch with itself) and opens a PR that writes it into pairrun.yml; the',
+    'PR says when blocking: on is safe. For a badge in your README (public repositories):',
+    '',
+    `  ![pairrun](https://img.shields.io/endpoint?url=${encodeURIComponent(url)})`,
+    '',
+  ].join('\n');
 }
 
 function gitRoot(cwd: string): string | undefined {

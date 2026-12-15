@@ -1,8 +1,9 @@
-# Installs pairrun for its GitHub Actions (action.yml and report/action.yml).
-# Sourced, not run: it sets PAIRRUN_BIN, PAIRRUN_APP_MODE, PAIRRUN_REPORT_MAIN
-# and PAIRRUN_ROOT for the steps after it.
+# Installs pairrun for its GitHub Actions (action.yml, report/action.yml and
+# calibrate/action.yml). Sourced, not run: it sets PAIRRUN_BIN, PAIRRUN_APP_MODE,
+# PAIRRUN_REPORT_MAIN, PAIRRUN_CALIBRATE_MAIN and PAIRRUN_ROOT for the steps
+# after it.
 #
-#   install_pairrun <wanted> <action checkout> <cache folder> [report]
+#   install_pairrun <wanted> <action checkout> <cache folder> [report|calibrate]
 #
 # <wanted> is the pairrun-version input:
 #   ''        the npm release whose version this checkout's packages/cli/package.json
@@ -11,6 +12,7 @@
 #   1.2.3     exactly that npm release; failing to install it is an error
 #   source    this checkout built from source (pairrun's own CI, testing a change)
 # `report` builds only what the report step needs when building from source.
+# `calibrate` needs a release with action/calibrate-main.js (1.2.0 and newer).
 #
 # npm runs no install scripts (--ignore-scripts): nothing pairrun depends on
 # needs them, and the report step has a write token.
@@ -31,17 +33,23 @@ install_pairrun() {
     if [ -f "$home/package.json" ] ||
       npm install --prefix "$prefix" --no-save --no-package-lock --no-audit --no-fund \
         --ignore-scripts --loglevel=error "pairrun@$target" > /dev/null; then
-      # 1.0.x has no action/ scripts.
-      if [ -f "$home/dist/action/app-mode.js" ]; then
+      # 1.0.x has no action/ scripts; before 1.2.0 there's no calibrate-main.
+      local needs="$home/dist/action/app-mode.js" oldest=1.1.0
+      if [ "$what" = calibrate ]; then
+        needs="$home/dist/action/calibrate-main.js"
+        oldest=1.2.0
+      fi
+      if [ -f "$needs" ]; then
         PAIRRUN_ROOT="$prefix"
         PAIRRUN_BIN="$home/dist/bin.js"
         PAIRRUN_APP_MODE="$home/dist/action/app-mode.js"
         PAIRRUN_REPORT_MAIN="$home/dist/action/report-main.js"
+        PAIRRUN_CALIBRATE_MAIN="$home/dist/action/calibrate-main.js"
         echo "pairrun: using pairrun $target from npm."
         return 0
       fi
       if [ -n "$wanted" ]; then
-        echo "::error title=pairrun::pairrun $target is too old for this Action (it needs 1.1.0 or newer)."
+        echo "::error title=pairrun::pairrun $target is too old for this Action (it needs $oldest or newer)."
         return 1
       fi
     elif [ -n "$wanted" ]; then
@@ -64,6 +72,7 @@ install_pairrun() {
   PAIRRUN_BIN="$checkout/packages/cli/dist/bin.js"
   PAIRRUN_APP_MODE="$checkout/packages/action/dist/app-mode.js"
   PAIRRUN_REPORT_MAIN="$checkout/packages/action/dist/report-main.js"
+  PAIRRUN_CALIBRATE_MAIN="$checkout/packages/action/dist/calibrate-main.js"
   echo "pairrun: built pairrun $version from source."
 }
 

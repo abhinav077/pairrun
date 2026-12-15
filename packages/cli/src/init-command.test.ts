@@ -7,8 +7,8 @@ import { parseConfig } from '@pairrun/config';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { detectProject, isDevServer } from './init/detect.js';
-import { measureStub, reportStub } from './init/templates.js';
-import { parseInitArgs, runInit, type InitIo } from './init-command.js';
+import { calibrateStub, measureStub, reportStub } from './init/templates.js';
+import { badgeLine, parseInitArgs, runInit, type InitIo } from './init-command.js';
 
 const ROOT = join(import.meta.dirname, '../../..');
 const dirs: string[] = [];
@@ -70,6 +70,9 @@ describe('pairrun init', () => {
     const readme = read(ROOT, 'README.md');
     expect(readme).toContain(`\`\`\`yaml\n${measureStub()}\`\`\``);
     expect(readme).toContain(`\`\`\`yaml\n${reportStub()}\`\`\``);
+    expect(readme).toContain(
+      `\`\`\`yaml\n${calibrateStub('pairrun.yml', [{ file: 'perf/home.spec.ts' }])}\`\`\``,
+    );
   });
 
   it('sets up a Next.js app with a Postgres service file, without asking', async () => {
@@ -89,6 +92,16 @@ describe('pairrun init', () => {
     expect(config.blocking).toBe(false);
     expect(read(dir, '.github/workflows/pairrun-measure.yml')).toBe(measureStub());
     expect(read(dir, '.github/workflows/pairrun-report.yml')).toBe(reportStub());
+    // G16, G17: the calibration workflow watches pairrun.yml and the flows' folder; the badge
+    // starts as "not calibrated".
+    expect(read(dir, '.github/workflows/pairrun-calibrate.yml')).toBe(
+      calibrateStub('pairrun.yml', [{ file: 'perf/home.spec.ts' }]),
+    );
+    expect(JSON.parse(read(dir, '.github/pairrun-badge.json'))).toMatchObject({
+      message: 'not calibrated',
+      color: 'lightgrey',
+    });
+    expect(out).toContain('![pairrun](https://img.shields.io/endpoint?url=');
     expect(read(dir, 'perf/home.spec.ts')).toContain("test.step('open home'");
     expect(out).toContain('Next.js');
   });
@@ -291,5 +304,29 @@ describe('pairrun init', () => {
     const detection = detectProject(dir);
     expect(detection.start).toBe('npx vite preview --port $PORT --strictPort');
     expect(detection.notes.join()).toMatch(/dev server/);
+  });
+});
+
+describe('calibrateStub (G16)', () => {
+  it('watches pairrun.yml and each flow folder, from where pairrun.yml is', () => {
+    const stub = calibrateStub('app/pairrun.yml', [
+      { file: 'perf/a.spec.ts' },
+      { file: 'perf/b.spec.ts' },
+      { file: 'home.spec.ts' },
+      { url: '/' },
+    ]);
+    expect(stub).toContain("    paths: ['app/pairrun.yml', 'app/perf/**', 'app/**']");
+    expect(stub).toContain('      config: app/pairrun.yml');
+    expect(calibrateStub()).toContain("    paths: ['pairrun.yml']");
+  });
+});
+
+describe('badgeLine (G17)', () => {
+  it("fills in the repository's GitHub name and default branch", () => {
+    const dir = repo({ 'package.json': '{}' });
+    execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:acme/shop.git'], { cwd: dir });
+    expect(badgeLine(dir)).toContain(
+      `https://img.shields.io/endpoint?url=${encodeURIComponent('https://raw.githubusercontent.com/acme/shop/main/.github/pairrun-badge.json')}`,
+    );
   });
 });

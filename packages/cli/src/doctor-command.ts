@@ -8,7 +8,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -31,11 +31,16 @@ flow once. Each problem gets a code and a fix; guide/errors.md explains them.
 Options:
   --config <file>   pairrun.yml's path (default: pairrun.yml)
   --no-run          only the quick checks: don't build or start anything
+  --out <dir>       keep the trial run's files (screenshots, logs, results) in
+                    <dir>, a new or empty folder. Without it, they're kept in a
+                    temporary folder only when the trial run finds a problem
   -h, --help        show this help`;
 
 export interface DoctorArgs {
   readonly configFile: string;
   readonly run: boolean;
+  /** `--out`: where the trial run's files go, and stay (A6b). */
+  readonly out?: string;
 }
 
 export function parseDoctorArgs(argv: readonly string[]): DoctorArgs | 'help' {
@@ -44,12 +49,17 @@ export function parseDoctorArgs(argv: readonly string[]): DoctorArgs | 'help' {
     options: {
       config: { type: 'string' },
       'no-run': { type: 'boolean' },
+      out: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
     strict: true,
   });
   if (v.help === true) return 'help';
-  return { configFile: v.config ?? 'pairrun.yml', run: v['no-run'] !== true };
+  return {
+    configFile: v.config ?? 'pairrun.yml',
+    run: v['no-run'] !== true,
+    ...(v.out === undefined ? {} : { out: v.out }),
+  };
 }
 
 export interface DoctorIo {
@@ -73,6 +83,12 @@ export async function runDoctor(
   signal?: AbortSignal,
 ): Promise<number> {
   const cwd = resolve(io.cwd ?? process.cwd());
+  const out = args.out === undefined ? undefined : resolve(cwd, args.out);
+  if (out !== undefined && existsSync(out) && readdirSync(out).length > 0) {
+    throw new ConfigError(
+      `--out ${args.out} isn't empty: give a new or empty folder, so doctor's files can't mix with others`,
+    );
+  }
   io.stdout('pairrun doctor\n\n');
   const problems = staticChecks(cwd, args.configFile, io);
   report(io, problems);
@@ -83,10 +99,13 @@ export async function runDoctor(
     '\nTrying a run: building and starting the app twice (the working tree against itself)\n' +
       'and running each flow once. This takes about as long as two builds.\n\n',
   );
-  const live = await trialRun(cwd, args.configFile, io, signal);
+  const live = await trialRun(cwd, args.configFile, io, signal, out);
   io.stdout('\n');
   report(io, live.problems);
   for (const line of live.passed) io.stdout(`✓ ${line}\n`);
+  if (live.kept !== undefined) {
+    io.stdout(`\nFiles from the trial run (screenshots, logs, results): ${live.kept}\n`);
+  }
   return finish(io, [...problems, ...live.problems], false);
 }
 
@@ -190,6 +209,7 @@ function composeChecks(config: PairrunConfig, appDir: string): Problem[] {
     ...(app.database === undefined
       ? []
       : [['app.database.service', app.database.service] as const]),
+    ...Object.keys(app.reset ?? {}).map((name) => [`app.reset.${name}`, name] as const),
   ];
   for (const [setting, name] of named) {
     if (!services.has(name)) {
@@ -206,6 +226,8 @@ function composeChecks(config: PairrunConfig, appDir: string): Problem[] {
     problems.push({ code: 'PR015', detail: `The database service uses ${image ?? ''}.` });
   }
   for (const [name, service] of services) {
+    // C5b: a service with a reset command is reset before every run.
+    if (app.reset?.[name] !== undefined) continue;
     const text = typeof service.image === 'string' ? service.image : '';
     if (
       /\b(redis|valkey|memcached|rabbitmq|kafka|mongo|elasticsearch|opensearch|minio)\b/.test(text)
@@ -274,14 +296,49 @@ function tailText(tail: readonly string[]): string {
   return lines.length === 0 ? '' : `\n  The app's last lines:\n${lines.join('\n')}`;
 }
 
+interface TrialOutcome {
+  readonly problems: Problem[];
+  readonly passed: string[];
+  /** The folder with the trial run's files, when it was kept (A6b). */
+  readonly kept?: string;
+}
+
+/**
+ * The trial run, in `out` (kept) or in a temporary folder, which is kept only when the run
+ * found a problem: the screenshot a failing flow's message names must still be there (A6b).
+ */
 async function trialRun(
   cwd: string,
   configFile: string,
   io: DoctorIo,
   signal: AbortSignal | undefined,
-): Promise<{ problems: Problem[]; passed: string[] }> {
+  out: string | undefined,
+): Promise<TrialOutcome> {
+  if (out !== undefined) mkdirSync(out, { recursive: true });
+  const outDir = out ?? mkdtempSync(join(tmpdir(), 'pairrun-doctor-'));
+  const remove = (): void => {
+    if (out === undefined) rmSync(outDir, { recursive: true, force: true });
+  };
+  // Stopped (Ctrl-C) or a config error: nothing worth keeping, unless asked for.
+  const outcome = await trialRunIn(cwd, configFile, io, signal, outDir).catch((error: unknown) => {
+    remove();
+    throw error;
+  });
+  if (out === undefined && outcome.problems.length === 0) {
+    remove();
+    return outcome;
+  }
+  return { ...outcome, kept: outDir };
+}
+
+async function trialRunIn(
+  cwd: string,
+  configFile: string,
+  io: DoctorIo,
+  signal: AbortSignal | undefined,
+  outDir: string,
+): Promise<TrialOutcome> {
   const sha = snapshotCommit(cwd);
-  const outDir = mkdtempSync(join(tmpdir(), 'pairrun-doctor-'));
   let result: CompareRefsResult;
   try {
     result = await compareRefs({
@@ -313,8 +370,6 @@ async function trialRun(
     }
     const message = hideCredentials(error instanceof Error ? error.message : String(error));
     return { problems: [{ code: 'PR034', detail: message }], passed: [] };
-  } finally {
-    rmSync(outDir, { recursive: true, force: true });
   }
   if (result.kind === 'pr-failed') {
     return { problems: [{ code: STAGE_CODES[result.stage], detail: result.message }], passed: [] };

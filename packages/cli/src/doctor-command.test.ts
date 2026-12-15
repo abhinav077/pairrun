@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { snapshotCommit, staticChecks } from './doctor-command.js';
+import { parseDoctorArgs, runDoctor, snapshotCommit, staticChecks } from './doctor-command.js';
 import { CODES } from './doctor/codes.js';
 
 const dirs: string[] = [];
@@ -53,6 +53,30 @@ describe('pairrun doctor: quick checks', () => {
     expect(codes(dir)).toEqual(['PR015', 'PR016']);
   });
 
+  it('stays quiet about a stateful service app.reset resets, and checks its name (C5b)', () => {
+    const dir = repo({
+      '.github/workflows/pairrun-measure.yml': 'x',
+      '.github/workflows/pairrun-report.yml': 'x',
+      'perf/a.spec.ts': '',
+      'services.yml': 'services:\n  cache:\n    image: redis:7\n  queue:\n    image: rabbitmq:4\n',
+      'pairrun.yml':
+        'version: 1\napp:\n  start: node server.js\n  services: services.yml\n  reset: { cache: redis-cli FLUSHALL }\nflows: [perf/a.spec.ts]\n',
+    });
+    const problems = staticChecks(dir, 'pairrun.yml', io);
+    expect(problems.map((p) => [p.code, p.detail])).toEqual([
+      ['PR016', 'services.yml runs queue (rabbitmq:4).'],
+    ]);
+    writeFileSync(
+      join(dir, 'pairrun.yml'),
+      'version: 1\napp:\n  start: node server.js\n  services: services.yml\n  reset: { redis: redis-cli FLUSHALL }\nflows: [perf/a.spec.ts]\n',
+    );
+    expect(staticChecks(dir, 'pairrun.yml', io).map((p) => [p.code, p.detail])).toEqual([
+      ['PR014', 'app.reset.redis is redis, but services.yml (app.services) has cache, queue.'],
+      ['PR016', 'services.yml runs cache (redis:7).'],
+      ['PR016', 'services.yml runs queue (rabbitmq:4).'],
+    ]);
+  });
+
   it('reports a config that does not parse, and stops there', () => {
     const dir = repo({ 'pairrun.yml': 'version: 2\n' });
     const problems = staticChecks(dir, 'pairrun.yml', io);
@@ -74,6 +98,27 @@ describe('pairrun doctor: quick checks', () => {
     const { readFileSync } = await import('node:fs');
     const guide = readFileSync(join(import.meta.dirname, '../../../guide/errors.md'), 'utf8');
     for (const code of Object.keys(CODES)) expect(guide).toContain(`## ${code}`);
+  });
+});
+
+describe('pairrun doctor --out (A6b)', () => {
+  it('reads --out', () => {
+    expect(parseDoctorArgs(['--out', 'doctor-files'])).toEqual({
+      configFile: 'pairrun.yml',
+      run: true,
+      out: 'doctor-files',
+    });
+    expect(parseDoctorArgs([])).toEqual({ configFile: 'pairrun.yml', run: true });
+  });
+
+  it('refuses a folder that already has files, before checking anything', async () => {
+    const dir = repo({ 'pairrun.yml': 'version: 1\n', 'old/result.json': '{}' });
+    const printed: string[] = [];
+    const quiet = { ...io, stdout: (text: string) => printed.push(text), cwd: dir };
+    await expect(
+      runDoctor({ configFile: 'pairrun.yml', run: true, out: 'old' }, quiet),
+    ).rejects.toThrow("--out old isn't empty: give a new or empty folder");
+    expect(printed).toEqual([]);
   });
 });
 

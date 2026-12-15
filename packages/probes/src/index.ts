@@ -59,6 +59,7 @@ export type { QueryCount, QueryMark, RequestWindow, RunQueries, StepQueries } fr
 export { normalizeMessage } from './normalize-message.js';
 export { isSessionStatement, normalizeSql, sqlRoute } from './normalize-sql.js';
 export { normalizeUrl, requestKey } from './normalize-url.js';
+export { isSecretSegment, scrubPath, SECRET_SEGMENT } from './url-secrets.js';
 export {
   LOG_LINE_PREFIX,
   markerSql,

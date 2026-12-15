@@ -610,6 +610,39 @@ describe('a tampered report.json is refused safely (M11 "done when")', () => {
       Buffer.from('{"schema":1,"kind":"error","message":"x","exitCode":1.5}'),
     );
     expect(nan.ok).toBe(false);
+    // F10: a cause that names a package bump keeps it.
+    const bump = {
+      file: 'package.json',
+      line: 14,
+      label: 'likely' as const,
+      how: 'package' as const,
+      package: { name: 'chart.js', from: ['4.4.1'], to: ['4.5.0'], others: 2 },
+    };
+    const bumped = parseReport(
+      Buffer.from(
+        JSON.stringify(
+          resultReport(
+            analysis({
+              findings: [
+                {
+                  type: 'transfer-size',
+                  flow: 'browse',
+                  step: 'home',
+                  verdict: 'warning',
+                  subject: 'JavaScript',
+                  base: '1 MB',
+                  pr: '2 MB',
+                  cause: bump,
+                },
+              ],
+            }),
+          ),
+        ),
+      ),
+    );
+    expect(
+      bumped.ok && bumped.report.kind === 'result' && bumped.report.analysis.findings[0]?.cause,
+    ).toEqual(bump);
   });
 });
 

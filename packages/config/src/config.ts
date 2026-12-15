@@ -109,6 +109,12 @@ interface AppCommon {
    * Left out when the file has none: only the database is reset.
    */
   readonly reset?: Readonly<Record<string, string>>;
+  /**
+   * From `query_source` (F1b): whether pairrun loads its query-source preload into the app
+   * (`NODE_OPTIONS`), so each node-postgres query names the lines that sent it. Set only when
+   * the file turns it off; missing means on.
+   */
+  readonly querySource?: false;
 }
 
 /** Plain commands (spec A9): `app.start` is set. */
@@ -253,6 +259,7 @@ const APP_KEYS = [
   'secrets',
   'database',
   'reset',
+  'query_source',
 ] as const;
 const DATABASE_KEYS = ['service', 'url_env', 'queries'] as const;
 const FLOW_KEYS = ['file', 'url', 'memory'] as const;
@@ -619,6 +626,7 @@ function readAppCommon(r: Reader, app: AppFields): AppCommon {
     ...(database === undefined ? {} : { database }),
     secrets: readEnvNames(r, app.get('secrets')) ?? [],
     ...(hasKeys(reset) ? { reset } : {}),
+    ...(readBlocking(r, app.get('query_source')) === false ? { querySource: false as const } : {}),
   };
 }
 
@@ -1046,6 +1054,7 @@ function readRun(r: Reader, entry: Entry | undefined): PairrunConfig['run'] {
 }
 
 /** `on`/`off` as in the spec's example, or true/false. YAML reads `on` and `off` as text. */
+/** `on`/`off` or true/false (`blocking`, `app.query_source`). */
 function readBlocking(r: Reader, entry: Entry | undefined): boolean | undefined {
   if (entry === undefined) return undefined;
   const value = scalarValue(entry.value);

@@ -131,6 +131,7 @@ export async function warm(options: WarmOptions): Promise<WarmResult> {
       side: 'base',
       app: config.app,
       appDir: join(worktree, appPath),
+      sourceRoot: worktree,
       project,
       workDir,
       env: secrets.env,

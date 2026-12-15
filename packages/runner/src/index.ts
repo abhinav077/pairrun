@@ -30,7 +30,9 @@ export {
   type StorageState,
   type TestFunction,
 } from './flow-api.js';
-export { prDiff } from './git.js';
+export { changedLockfiles, changedPaths, prDiff } from './git.js';
+export { matchesAny } from './glob.js';
+export { ignorePatterns } from './plan-flows.js';
 export { warm, WARM_RUNS, type WarmOptions, type WarmResult } from './warm.js';
 export { SECRETS_VARIABLE, takeSecrets, withSecrets } from './secrets.js';
 export { shippedSources } from './shipped-sources.js';

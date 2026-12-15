@@ -13,8 +13,21 @@
  * text, so all of this can be tested with a saved log.
  */
 
-import { isSessionStatement, normalizeSql, sqlRoute } from './normalize-sql.js';
-import type { QueryCount, QueryMark, RequestWindow, RunQueries, StepQueries } from './queries.js';
+import {
+  isSessionStatement,
+  normalizeSql,
+  sqlRoute,
+  sqlSource,
+  type SqlSource,
+} from './normalize-sql.js';
+import type {
+  QueryCount,
+  QueryFrame,
+  QueryMark,
+  RequestWindow,
+  RunQueries,
+  StepQueries,
+} from './queries.js';
 
 /**
  * What every log line starts with: `%n` the time in seconds since 1970 with
@@ -185,6 +198,8 @@ interface Query {
   readonly end: number;
   /** The request or sqlcommenter route it ran for, when that could be told. */
   readonly route?: string;
+  /** Where it came from (F1b), when the query-source preload tagged it. */
+  readonly source?: SqlSource;
   /**
    * Set on a further batch of rows (`execute fetch from`) of a query that is already in the
    * list: its time counts, but it is not one more query.
@@ -304,7 +319,14 @@ export function runQueries(
       (f) => f.position < position && f.time <= start + MARK_SLACK_MS,
     );
     const route = sqlRoute(statement.sql) ?? requestRoute(time - offset, options.requests);
-    const query: Query = { sql, start, end: time, ...(route === undefined ? {} : { route }) };
+    const source = sqlSource(statement.sql);
+    const query: Query = {
+      sql,
+      start,
+      end: time,
+      ...(route === undefined ? {} : { route }),
+      ...(source === undefined ? {} : { source }),
+    };
     // Remembered even when it is outside the run (stretch -1): its batches are outside it too.
     latest.set(connectionAndShape, { stretch, query });
     stretches[stretch]?.push(query);
@@ -422,6 +444,7 @@ function stepQueries(step: string, queries: readonly Query[]): StepQueries {
         list.flatMap((query) => (query.route === undefined ? [] : [query.route])),
       );
       const [route] = routes;
+      const { stack, otherStacks, packages } = sourceOf(list);
       return {
         sql,
         // A further batch of rows is time for a query already counted, not one more query.
@@ -429,9 +452,49 @@ function stepQueries(step: string, queries: readonly Query[]): StepQueries {
         ms: took(list),
         // Only when every query that names a route names the same one.
         ...(route === undefined || routes.size > 1 ? {} : { route }),
+        ...(stack.length === 0 ? {} : { stack }),
+        ...(otherStacks.length === 0 ? {} : { otherStacks }),
+        ...(packages.length === 0 ? {} : { packages }),
       };
     });
   return { step, queries: counts, ms: took(queries) };
+}
+
+/** How many stacks besides the most common one a query shape keeps. */
+const MAX_OTHER_STACKS = 3;
+
+/**
+ * Where one shape's queries came from (F1c): the stack seen most often among them (a tie
+ * goes to the one seen first), up to MAX_OTHER_STACKS others, most often first, and every
+ * package on any of them, at most 8.
+ */
+function sourceOf(queries: readonly Query[]): {
+  stack: readonly QueryFrame[];
+  otherStacks: readonly (readonly QueryFrame[])[];
+  packages: readonly string[];
+} {
+  const stacks = new Map<string, { frames: readonly QueryFrame[]; seen: number }>();
+  const packages: string[] = [];
+  for (const query of queries) {
+    if (query.source === undefined || query.fetch === true) continue;
+    const { frames } = query.source;
+    if (frames.length > 0) {
+      const key = frames.map((f) => `${f.file}:${String(f.line)}`).join('\n');
+      const known = stacks.get(key);
+      if (known === undefined) stacks.set(key, { frames, seen: 1 });
+      else known.seen++;
+    }
+    for (const name of query.source.packages) {
+      if (packages.length < 8 && !packages.includes(name)) packages.push(name);
+    }
+  }
+  // Most often first; a tie keeps the order first seen (sort is stable).
+  const ranked = [...stacks.values()].sort((a, b) => b.seen - a.seen);
+  return {
+    stack: ranked[0]?.frames ?? [],
+    otherStacks: ranked.slice(1, 1 + MAX_OTHER_STACKS).map((s) => s.frames),
+    packages,
+  };
 }
 
 /**

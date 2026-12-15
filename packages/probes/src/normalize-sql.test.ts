@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 
 import { describe, expect, it } from 'vitest';
 
-import { isSessionStatement, normalizeSql, sqlRoute } from './index.js';
+import { isSessionStatement, normalizeSql, sqlRoute, sqlSource } from './index.js';
 
 describe('normalizeSql', () => {
   it('replaces strings with ?, whatever their kind', () => {
@@ -327,6 +327,53 @@ describe('isSessionStatement, for several statements sent in one go', () => {
     ]) {
       expect(isSessionStatement(normalizeSql(sql)), sql).toBe(true);
     }
+  });
+});
+
+describe('sqlSource (F1c)', () => {
+  const tag = (frames: string, packages?: string): string =>
+    `/*pairrun_source='${encodeURIComponent(frames).replace(/'/g, '%27')}'` +
+    (packages === undefined ? '' : `,pairrun_packages='${encodeURIComponent(packages)}'`) +
+    '*/ select 1';
+
+  it('reads the frames and packages the preload wrote', () => {
+    expect(
+      sqlSource(tag('src/lib/catalog.ts:42\nsrc/app/page.tsx:7', 'drizzle-orm,@prisma/adapter-pg')),
+    ).toEqual({
+      frames: [
+        { file: 'src/lib/catalog.ts', line: 42 },
+        { file: 'src/app/page.tsx', line: 7 },
+      ],
+      packages: ['drizzle-orm', '@prisma/adapter-pg'],
+    });
+    // A bundler's path is cleaned like a browser source path; a quote in a name is fine.
+    expect(sqlSource(tag("webpack://_N_E/./src/it's.ts:3"))?.frames).toEqual([
+      { file: "src/it's.ts", line: 3 },
+    ]);
+    expect(sqlSource("select 1 /* route='%2Fa' */")).toBeUndefined();
+    // The comment doesn't change the shape.
+    expect(normalizeSql(tag('src/a.ts:1'))).toBe('select ?');
+  });
+
+  it('drops absolute paths, climbing paths, long paths, bad lines and bad package names', () => {
+    const source = sqlSource(
+      tag(
+        [
+          '/etc/passwd:1',
+          'C:\\x\\y.ts:2',
+          '../../secret.ts:3',
+          `${'a/'.repeat(200)}b.ts:4`,
+          'src/a.ts:0',
+          'no-line',
+          'src/ok.ts:5',
+        ].join('\n'),
+        'pg, bad name,../x,@scope/ok',
+      ),
+    );
+    expect(source).toEqual({
+      frames: [{ file: 'src/ok.ts', line: 5 }],
+      packages: ['pg', '@scope/ok'],
+    });
   });
 });
 

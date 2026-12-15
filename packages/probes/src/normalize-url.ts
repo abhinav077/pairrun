@@ -4,8 +4,11 @@
  * and build hashes replaced so two builds of the same code give the same keys:
  * bundlers name files after a hash (`chunks/285k5pe9welk1.js`,
  * `main.2c79e2a6.css`), and the hash can differ between two builds of the same
- * code in different folders.
+ * code in different folders. A secret in the path (`/verify/<code>`, a JWT)
+ * becomes `:secret` (url-secrets.ts, spec I6b), so it never reaches a comment.
  */
+
+import { isSecretSegment, JWT, SECRET_SEGMENT } from './url-secrets.js';
 
 const ID_PATTERNS: readonly RegExp[] = [
   /^\d+$/, // 123
@@ -30,7 +33,11 @@ export function normalizeUrl(url: string, appOrigin?: string): string {
   const path = segments
     .map((segment, index) => {
       if (ID_PATTERNS.some((p) => p.test(segment))) return ':id';
-      return hashedName(segment, index === segments.length - 1 && inChunkFolder(segments));
+      if (JWT.test(segment)) return SECRET_SEGMENT;
+      const hashed = hashedName(segment, index === segments.length - 1 && inChunkFolder(segments));
+      if (hashed !== segment) return hashed;
+      // A token in the path (I6b) that the id and hash rules didn't take.
+      return isSecretSegment(segments, index) ? SECRET_SEGMENT : segment;
     })
     .join('/');
   const names = [...new Set(parsed.searchParams.keys())].sort();

@@ -1,4 +1,4 @@
-import type { RunEvidence, StepEvidence } from '@pairrun/probes';
+import type { RunEvidence, RunQueries, StepEvidence } from '@pairrun/probes';
 import { describe, expect, it } from 'vitest';
 
 import type { ComparisonAnalysis, TimingResult } from './analyze-comparison.js';
@@ -10,6 +10,7 @@ import {
   words,
   type FlowEvidence,
 } from './causes.js';
+import type { Bump } from './bumps.js';
 import { parseDiff, type PrDiff } from './diff.js';
 import type { MemoryResult } from './memory.js';
 import type { Finding } from './network-findings.js';
@@ -302,6 +303,119 @@ describe('database findings', () => {
     });
   });
 
+  /** Runs whose step `home` ran `sql` `count` times, sent from `stack`. */
+  function queryRuns(
+    sql: string,
+    count: number,
+    stack?: { file: string; line: number }[],
+  ): RunQueries[] {
+    return [
+      {
+        steps: [
+          {
+            step: 'home',
+            ms: 1,
+            queries: [{ sql, count, ms: 1, ...(stack === undefined ? {} : { stack }) }],
+          },
+        ],
+      },
+    ];
+  }
+
+  function queryCause(f: Finding, diff: PrDiff, queries: FlowEvidence['queries']) {
+    const evidence: FlowEvidence[] = [
+      { flow: 'browse', base: [], pr: [], ...(queries === undefined ? {} : { queries }) },
+    ];
+    return attachCauses(analysis({ findings: [f] }), { diff, appDir: 'examples/shop', evidence })
+      .findings[0]?.cause;
+  }
+
+  const shape = 'select avg("reviews"."rating") from "reviews" where "reviews"."product_id" = ?';
+  // The preload's paths are from the checkout's top folder; the loop's line didn't change,
+  // the line that calls it did.
+  const stack = [
+    { file: catalog, line: 140 },
+    { file: catalog, line: 126 },
+    { file: 'examples/shop/src/app/page.tsx', line: 12 },
+  ];
+  const loopDiff = diffOf(
+    fileDiff(catalog, { 126: 'return ratingsOneByOne(productIds);' }, { 123: 'x', 129: 'y' }),
+  );
+
+  it('called from your diff: the stack the preload gave the queries (F1c)', () => {
+    const f = finding({ type: 'query-n-plus-one', verdict: 'regression', subject: shape });
+    expect(
+      queryCause(f, loopDiff, { base: queryRuns(shape, 1), pr: queryRuns(shape, 24, stack) }),
+    ).toEqual({ file: catalog, line: 126, label: 'called-from-diff', how: 'stack' });
+    // In your diff when the query's own line changed; paths from the app's folder work too.
+    const own = [{ file: 'src/lib/catalog.ts', line: 127 }];
+    expect(
+      queryCause(f, loopDiff, { base: queryRuns(shape, 1), pr: queryRuns(shape, 24, own) }),
+    ).toEqual({
+      file: catalog,
+      line: 126,
+      label: 'in-diff',
+      how: 'stack',
+      seen: { file: catalog, line: 127 },
+    });
+  });
+
+  it("called from your diff: a loop's first query, whose stack is longer than the rest", () => {
+    const f = finding({ type: 'query-n-plus-one', verdict: 'regression', subject: shape });
+    // Most queries of the loop show the loop and its caller's caller; only the first one
+    // also shows the changed line that started the loop.
+    const rest = [
+      { file: catalog, line: 140 },
+      { file: catalog, line: 118 },
+    ];
+    const pr: RunQueries[] = [
+      {
+        steps: [
+          {
+            step: 'home',
+            ms: 1,
+            queries: [{ sql: shape, count: 24, ms: 1, stack: rest, otherStacks: [stack] }],
+          },
+        ],
+      },
+    ];
+    expect(queryCause(f, loopDiff, { base: queryRuns(shape, 1), pr })).toEqual({
+      file: catalog,
+      line: 126,
+      label: 'called-from-diff',
+      how: 'stack',
+    });
+  });
+
+  it('more queries: the stacks of the shapes that grew', () => {
+    const f = finding({ type: 'more-queries', verdict: 'warning', subject: 'Database queries' });
+    const base: RunQueries[] = [
+      { steps: [{ step: 'home', ms: 1, queries: [{ sql: 'select ?', count: 3, ms: 1 }] }] },
+    ];
+    const pr: RunQueries[] = [
+      {
+        steps: [
+          {
+            step: 'home',
+            ms: 1,
+            queries: [
+              { sql: 'select ?', count: 3, ms: 1, stack: [{ file: 'src/lib/other.ts', line: 1 }] },
+              { sql: shape, count: 4, ms: 1, stack },
+            ],
+          },
+        ],
+      },
+    ];
+    expect(queryCause(f, loopDiff, { base, pr })).toEqual({
+      file: catalog,
+      line: 126,
+      label: 'called-from-diff',
+      how: 'stack',
+    });
+    // Without stacks, still none.
+    expect(queryCause(f, loopDiff, undefined)).toBeUndefined();
+  });
+
   it('nothing when no hunk shares enough words', () => {
     const diff = diffOf(
       fileDiff('examples/shop/src/lib/money.ts', { 4: 'export const CURRENCY = "EUR";' }),
@@ -521,5 +635,227 @@ describe('helpers', () => {
       'review',
       'product',
     ]);
+  });
+});
+
+describe('dependency bumps (F10)', () => {
+  const chart: Bump = {
+    name: 'chart.js',
+    from: ['4.4.1'],
+    to: ['4.5.0'],
+    direct: true,
+    file: 'examples/shop/package.json',
+    line: 14,
+  };
+  const helper: Bump = {
+    name: 'tiny-helper',
+    from: ['1.0.0'],
+    to: ['1.1.0'],
+    direct: false,
+    file: 'examples/shop/pnpm-lock.yaml',
+    line: 220,
+  };
+  const pkgDiff = [
+    fileDiff('examples/shop/package.json', { 14: '"chart.js": "^4.5.0",' }),
+    fileDiff('examples/shop/pnpm-lock.yaml', { 220: 'tiny-helper@1.1.0:' }),
+  ];
+  const ownFile = 'examples/shop/src/components/Chart.tsx';
+  const withOwn = diffOf(...pkgDiff, fileDiff(ownFile, { 30: 'renderChart(data);' }));
+  const onlyBumps = diffOf(...pkgDiff);
+  const chartCause = (label: string, others?: number) => ({
+    file: 'examples/shop/package.json',
+    line: 14,
+    label,
+    how: 'package',
+    package: { name: 'chart.js', from: ['4.4.1'], to: ['4.5.0'], ...(others ? { others } : {}) },
+  });
+
+  function bumpCause(
+    f: Finding,
+    diff: PrDiff,
+    steps: StepEvidence[],
+    extra: { queries?: FlowEvidence['queries']; ignored?: (path: string) => boolean } = {},
+  ) {
+    const evidence: FlowEvidence[] = [
+      {
+        flow: 'browse',
+        base: [],
+        pr: [run(steps)],
+        ...(extra.queries === undefined ? {} : { queries: extra.queries }),
+      },
+    ];
+    return attachCauses(analysis({ findings: [f] }), {
+      diff,
+      appDir: 'examples/shop',
+      evidence,
+      bumps: [chart, helper],
+      ...(extra.ignored === undefined ? {} : { ignored: extra.ignored }),
+    }).findings[0]?.cause;
+  }
+
+  it("in your diff: the request's innermost frame is the bumped package's code", () => {
+    const f = finding({ subject: 'GET /api/data' });
+    const sent = (first: boolean) => [
+      step({
+        step: 'home',
+        requests: [
+          {
+            key: 'GET /api/data',
+            frames: [{ file: 'src/components/Chart.tsx', line: 90 }],
+            packages: ['chart.js'],
+            ...(first ? { packageFirst: true as const } : {}),
+          },
+        ],
+      }),
+    ];
+    expect(bumpCause(f, withOwn, sent(true))).toEqual(chartCause('in-diff'));
+    // Further down the stack: called from your diff.
+    expect(bumpCause(f, withOwn, sent(false))).toEqual(chartCause('called-from-diff'));
+  });
+
+  it('own code in or called from the diff comes first; a bump on the stack beats own "likely"', () => {
+    const f = finding({ subject: 'GET /api/data' });
+    const steps = (line: number) => [
+      step({
+        step: 'home',
+        requests: [
+          {
+            key: 'GET /api/data',
+            frames: [{ file: 'src/components/Chart.tsx', line }],
+            packages: ['tiny-helper', 'chart.js'],
+          },
+        ],
+        ran: { 'src/components/Chart.tsx': [[1, 100]] },
+      }),
+    ];
+    // The frame is next to the changed line: own code, in your diff.
+    expect(bumpCause(f, withOwn, steps(31))).toMatchObject({
+      file: ownFile,
+      label: 'in-diff',
+      how: 'stack',
+    });
+    // Far from it, the own cause would be "likely": the first bumped package on the stack wins.
+    expect(bumpCause(f, withOwn, steps(90))).toEqual({
+      file: 'examples/shop/pnpm-lock.yaml',
+      line: 220,
+      label: 'called-from-diff',
+      how: 'package',
+      package: { name: 'tiny-helper', from: ['1.0.0'], to: ['1.1.0'] },
+    });
+  });
+
+  it("errors and queries: the packages on the error's stack and the queries' tags", () => {
+    const error = finding({
+      type: 'new-error',
+      verdict: 'regression',
+      errorKind: 'console',
+      subject: 'Chart failed',
+    });
+    const steps = [
+      step({
+        step: 'home',
+        errors: [
+          {
+            kind: 'console',
+            message: 'Chart failed',
+            stacks: [],
+            packages: ['chart.js'],
+            packageFirst: true,
+          },
+        ],
+      }),
+    ];
+    expect(bumpCause(error, withOwn, steps)).toEqual(chartCause('in-diff'));
+
+    const sql = 'select * from "points" where "id" = ?';
+    const query = finding({ type: 'query-n-plus-one', verdict: 'regression', subject: sql });
+    const pr: RunQueries[] = [
+      {
+        steps: [
+          { step: 'home', ms: 1, queries: [{ sql, count: 9, ms: 1, packages: ['chart.js'] }] },
+        ],
+      },
+    ];
+    expect(bumpCause(query, withOwn, [], { queries: { base: [], pr } })).toEqual(
+      chartCause('in-diff'),
+    );
+  });
+
+  it('likely: a bumped package whose code loaded in the step, after own code that ran', () => {
+    const f = finding({ type: 'transfer-size', subject: 'JavaScript' });
+    expect(bumpCause(f, withOwn, [step({ step: 'home', packages: ['chart.js'] })])).toEqual(
+      chartCause('likely'),
+    );
+    // A render-blocking file is a request: where its address is written, then the same rule.
+    const blocking = finding({ type: 'render-blocking', subject: 'GET /chart.css' });
+    expect(bumpCause(blocking, withOwn, [step({ step: 'home', packages: ['chart.js'] })])).toEqual(
+      chartCause('likely'),
+    );
+    const imported = diffOf(
+      fileDiff('examples/shop/src/app/layout.tsx', { 10: "import './chart.css';" }),
+    );
+    expect(bumpCause(blocking, imported, [step({ step: 'home' })])).toEqual({
+      file: 'examples/shop/src/app/layout.tsx',
+      line: 10,
+      label: 'in-diff',
+      how: 'url',
+    });
+    // Loaded in another step: nothing.
+    expect(bumpCause(f, withOwn, [step({ step: 'cart', packages: ['chart.js'] })])).toBe(undefined);
+    // Own changed code that ran in the step comes first.
+    expect(
+      bumpCause(f, withOwn, [
+        step({
+          step: 'home',
+          packages: ['chart.js'],
+          ran: { 'src/components/Chart.tsx': [[1, 100]] },
+        }),
+      ]),
+    ).toMatchObject({ file: ownFile, label: 'likely', how: 'ran' });
+  });
+
+  it('a PR of only bumps: anything still without a cause gets the bump list', () => {
+    const f = finding({ type: 'transfer-size', subject: 'JavaScript' });
+    // The first direct dependency, with how many others.
+    expect(bumpCause(f, onlyBumps, [])).toEqual(chartCause('likely', 1));
+    // An ignored file doesn't count; one that isn't stops it.
+    const readme = diffOf(...pkgDiff, fileDiff('README.md', { 1: 'x' }));
+    expect(bumpCause(f, readme, [], { ignored: (path) => path === 'README.md' })).toEqual(
+      chartCause('likely', 1),
+    );
+    expect(bumpCause(f, readme, [])).toBeUndefined();
+    expect(bumpCause(f, withOwn, [])).toBeUndefined();
+
+    // TTFB and server CPU too, which never get an own-code cause.
+    const ttfb = {
+      kind: 'timing',
+      flow: 'browse',
+      metric: 'TTFB',
+      unit: 'ms',
+      scale: 'log',
+      blocking: true,
+      pairs: 6,
+      base: 80,
+      pr: 300,
+      shift: 1.3,
+      interval: { low: 1.2, high: 1.4 },
+      delta: 0.05,
+      verdict: 'regression',
+      pWorse: 0.01,
+      pBetter: 1,
+    } as TimingResult;
+    const out = attachCauses(analysis({ results: [ttfb] }), {
+      diff: onlyBumps,
+      appDir: 'examples/shop',
+      evidence: [{ flow: 'browse', base: [], pr: [] }],
+      bumps: [helper],
+    });
+    expect((out.results[0] as TimingResult).cause).toEqual({
+      file: 'examples/shop/pnpm-lock.yaml',
+      line: 220,
+      label: 'likely',
+      how: 'package',
+      package: { name: 'tiny-helper', from: ['1.0.0'], to: ['1.1.0'] },
+    });
   });
 });

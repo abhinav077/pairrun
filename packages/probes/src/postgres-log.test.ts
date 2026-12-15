@@ -248,6 +248,36 @@ function marksFor(...steps: string[]): QueryMark[] {
 }
 
 describe('runQueries', () => {
+  it('keeps the most common stack of a shape, the others, and every package on its stacks (F1c)', () => {
+    const tag = (frames: string, packages: string): string =>
+      `/*pairrun_source='${encodeURIComponent(frames)}',pairrun_packages='${encodeURIComponent(packages)}'*/ `;
+    const loop = tag('src/lib/catalog.ts:12\nsrc/app/page.tsx:30', 'drizzle-orm,pg');
+    const other = tag('src/lib/other.ts:5', 'pg,pg-pool');
+    const result = runQueries(
+      [
+        marker(1000, 0),
+        query(1001, 0.1, `${loop}select * from reviews where product_id = 1`),
+        query(1002, 0.1, `${other}select * from reviews where product_id = 2`),
+        query(1003, 0.1, `${loop}select * from reviews where product_id = 3`),
+        query(1004, 0.1, 'select 1'),
+        marker(1010, 1),
+      ],
+      { run: RUN, marks: marksFor('load') },
+    );
+    const queries = result?.steps[0]?.queries ?? [];
+    const reviews = queries.find((q) => q.sql.includes('reviews'));
+    expect(reviews?.count).toBe(3);
+    expect(reviews?.stack).toEqual([
+      { file: 'src/lib/catalog.ts', line: 12 },
+      { file: 'src/app/page.tsx', line: 30 },
+    ]);
+    expect(reviews?.otherStacks).toEqual([[{ file: 'src/lib/other.ts', line: 5 }]]);
+    expect(reviews?.packages).toEqual(['drizzle-orm', 'pg', 'pg-pool']);
+    const plain = queries.find((q) => q.sql === 'select ?');
+    expect(plain?.stack).toBeUndefined();
+    expect(plain?.packages).toBeUndefined();
+  });
+
   it('files the queries of a real log under the one step, grouped by shape', () => {
     const result = runQueries(parsePostgresLog(SAMPLE), { run: RUN, marks: marksFor('load') });
     expect(result?.perFlow).toBeUndefined();

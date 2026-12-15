@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   harDocument,
   isSecretName,
+  BLOCKING_BINDING,
   NetworkRecorder,
   normalizeMessage,
   normalizeUrl,
@@ -17,6 +18,7 @@ import {
   type RecordableRequest,
   type RecordableResponse,
 } from './index.js';
+import { isSecretSegment, scrubPath } from './url-secrets.js';
 
 describe('normalizeUrl', () => {
   it('replaces numeric, UUID and long-hex path segments with :id', () => {
@@ -299,6 +301,44 @@ describe('NetworkRecorder', () => {
       ['open shop', ['GET /', 'GET /api/cart']],
       ['open product', ['GET /products/:id']],
     ]);
+  });
+
+  it('adds up the styles and scripts that blocked the first paint, per key (D2.6)', async () => {
+    const { network, emit, bindings } = await recorder();
+    const report = (url: string) => bindings.get(BLOCKING_BINDING)?.(undefined, url);
+    network.startStep('home');
+    const css = { 'content-type': 'text/css; charset=utf-8' };
+    request(emit, `${APP}/_next/static/chunks/a1b2c3d4e5f6.css`, { headers: css, bytes: 60_000 });
+    request(emit, `${APP}/_next/static/chunks/f6e5d4c3b2a1.css`, { headers: css, bytes: 40_000 });
+    request(emit, `${APP}/app.js`, { bytes: 9_000 }); // no type: by its address
+    request(emit, `${APP}/late.css`, { headers: css, bytes: 5_000 }); // never reported
+    request(emit, `${APP}/font.woff2`, {
+      headers: { 'content-type': 'font/woff2' },
+      bytes: 30_000,
+    });
+    report(`${APP}/_next/static/chunks/a1b2c3d4e5f6.css`);
+    report(`${APP}/_next/static/chunks/f6e5d4c3b2a1.css`);
+    report(`${APP}/app.js`);
+    report(`${APP}/font.woff2`); // blocking, but not a style or script
+    report(`${APP}/never-requested.css`);
+    network.endStep();
+    // A second page load fetches the same style again, without waiting for it.
+    network.startStep('next');
+    request(emit, `${APP}/_next/static/chunks/a1b2c3d4e5f6.css`, { headers: css, bytes: 60_000 });
+    network.endStep();
+
+    const { steps } = await network.result();
+    const blocking = (step: string) =>
+      Object.fromEntries(
+        (steps.find((s) => s.step === step)?.requests ?? []).map((r) => [r.key, r.blockingBytes]),
+      );
+    expect(blocking('home')).toEqual({
+      'GET /_next/static/chunks/:hash.css': 100_000,
+      'GET /app.js': 9_000,
+      'GET /late.css': undefined,
+      'GET /font.woff2': undefined,
+    });
+    expect(blocking('next')).toEqual({ 'GET /_next/static/chunks/:hash.css': undefined });
   });
 
   it('leaves out the empty first step of steps started together (D2b)', async () => {
@@ -588,7 +628,7 @@ describe('scrubbing (I6)', () => {
     ).toBe('https://shop.test/cb?page=2');
     // After `#`, and in a URL inside another parameter's value.
     expect(scrubUrl('https://shop.test/cb?next=/b?jwt=abc#access_token=abc&state=1')).toBe(
-      'https://shop.test/cb?next=/b?jwt#access_token&state=1',
+      'https://shop.test/cb?next=%2Fb#access_token&state=1',
     );
     // URLs inside header values lose the values too, wherever they sit.
     expect(
@@ -601,12 +641,87 @@ describe('scrubbing (I6)', () => {
       }),
     ).toEqual([
       { name: 'accept', value: 'a?b' },
-      { name: 'link', value: '</orders?otp&page=2>; rel=next' },
-      { name: 'location', value: '/cb?access_token&next=home' },
-      { name: 'referer', value: 'http://localhost:3001/reset?token&step=2' },
+      { name: 'link', value: '</orders?page=2>; rel=next' },
+      { name: 'location', value: '/cb?next=home' },
+      { name: 'referer', value: 'http://localhost:3001/reset?step=2' },
       { name: 'refresh', value: '0;url=api/a?X-Amz-Credential' },
     ]);
     expect(scrubUrl('not a url')).toBe('not a url');
+  });
+});
+
+describe('secrets in URL paths (I6b)', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLXZhbHVl';
+
+  it('removes random-looking pieces, JWTs and what follows a secret name', () => {
+    expect(scrubPath('/reset/Xk2p9QmZr7Lw4Tn8Vb')).toBe('/reset/:secret');
+    expect(scrubPath('/r/Xk2p9QmZr7Lw4Tn8Vb3c/done')).toBe('/r/:secret/done');
+    expect(scrubPath(`/auth/${jwt}`)).toBe('/auth/:secret');
+    expect(scrubPath('/verify/123456')).toBe('/verify/:secret');
+    expect(scrubPath('/api/token/abc123')).toBe('/api/token/:secret');
+    expect(scrubPath('/invite/Kq-team')).toBe('/invite/:secret');
+    expect(scrubPath('/API/Keys/Mixed1')).toBe('/API/Keys/:secret');
+  });
+
+  it('keeps words, slugs, short ids and served files', () => {
+    for (const path of [
+      '/api/keys/list',
+      '/reset/password',
+      '/products/wool-camp-blanket-2024',
+      '/products/42',
+      '/_next/static/chunks/285k5pe9welk1aa9qwe.js',
+      '/assets/main.2c79e2a6b1c4d5e6.css',
+      '/api/auth/session',
+      '/docs/getting_started_guide_v2',
+      '/AutomaticSyncSettings',
+    ]) {
+      expect(scrubPath(path)).toBe(path);
+    }
+    expect(isSecretSegment(['', 'token', 'NEW'], 2)).toBe(false);
+    // Long mixed-case words with no digit can't be told from a token without a dictionary: kept.
+    expect(scrubPath('/AutomaticSyncSettingsPage')).toBe('/AutomaticSyncSettingsPage');
+  });
+
+  it('scrubs saved URLs: path, nested and encoded URLs, header values', () => {
+    expect(scrubUrl('https://shop.test/reset/Xk2p9QmZr7Lw4Tn8Vb?step=2')).toBe(
+      'https://shop.test/reset/:secret?step=2',
+    );
+    const nested = encodeURIComponent('https://id.test/cb/Xk2p9QmZr7Lw4Tn8Vb?code=s3cret&x=1');
+    const once = scrubUrl(`https://shop.test/login?next=${nested}`);
+    expect(once).not.toContain('Xk2p9QmZr7Lw4Tn8Vb');
+    expect(once).not.toContain('s3cret');
+    expect(decodeURIComponent(once)).toContain('https://id.test/cb/:secret?x=1');
+    // Encoded twice, and after `#`.
+    const twice = scrubUrl(
+      `https://shop.test/a?r=${encodeURIComponent(nested)}#${encodeURIComponent('/magic/Xk2p9QmZr7Lw4Tn8Vb')}`,
+    );
+    expect(twice).not.toContain('Xk2p9QmZr7Lw4Tn8Vb');
+    expect(twice).not.toContain('s3cret');
+    expect(
+      scrubHeaders({
+        referer: 'http://localhost:3001/reset/Xk2p9QmZr7Lw4Tn8Vb',
+        location: `/auth/${jwt}?next=home`,
+        link: '</verify/998877>; rel=next',
+        refresh: '0;url=/reset/Xk2p9QmZr7Lw4Tn8Vb',
+      }),
+    ).toEqual([
+      { name: 'link', value: '</verify/:secret>; rel=next' },
+      { name: 'location', value: '/auth/:secret?next=home' },
+      { name: 'referer', value: 'http://localhost:3001/reset/:secret' },
+      { name: 'refresh', value: '0;url=/reset/:secret' },
+    ]);
+  });
+
+  it('keeps tokens out of request keys and messages', () => {
+    expect(normalizeUrl(`${APP}/verify/Kq-team`, APP)).toBe('/verify/:secret');
+    expect(normalizeUrl(`${APP}/auth/${jwt}`, APP)).toBe('/auth/:secret');
+    // A random piece the hash rule already takes stays `:hash`: either way it's gone.
+    expect(normalizeUrl(`${APP}/r/Xk2p9QmZr7Lw4Tn8Vb3c`, APP)).toBe('/r/:hash');
+    // Ids and hashes keep their own names.
+    expect(normalizeUrl(`${APP}/reset/81234`, APP)).toBe('/reset/:id');
+    expect(normalizeMessage(`Fetch ${APP}/magic/Kq-team failed`, APP)).toBe(
+      'Fetch /magic/:secret failed',
+    );
   });
 });
 

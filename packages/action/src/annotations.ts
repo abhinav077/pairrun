@@ -5,7 +5,12 @@
  * write token, so it works on fork and Dependabot PRs too.
  */
 
-import { CAUSE_LABELS, type Cause, type ComparisonAnalysis } from '@pairrun/analysis';
+import {
+  CAUSE_LABELS,
+  causePackageText,
+  type Cause,
+  type ComparisonAnalysis,
+} from '@pairrun/analysis';
 import { problems } from '@pairrun/report';
 
 /** GitHub shows at most 10 of each level per step; pairrun sends no more (G12). */
@@ -37,7 +42,9 @@ export function annotations(analysis: ComparisonAnalysis): Annotation[] {
       cause.seen === undefined
         ? ''
         : ` The browser saw it at ${cause.seen.file}:${String(cause.seen.line)}.`;
-    const line = `${problem.text}.${seen}`;
+    const bump =
+      cause.package === undefined ? '' : ` The package bump: ${causePackageText(cause.package)}.`;
+    const line = `${problem.text}.${bump}${seen}`;
     const note = notes.get(key);
     if (note === undefined) notes.set(key, { level, cause, lines: [line] });
     else if (!note.lines.includes(line)) note.lines.push(line);

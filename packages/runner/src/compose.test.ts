@@ -40,6 +40,7 @@ import {
   pauseContainers,
   unpauseContainers,
   withBuildCache,
+  withQuerySource,
   type ComposeModel,
   type ComposeService,
 } from './compose.js';
@@ -438,6 +439,36 @@ describe('isolateModel', () => {
 
 // ---------------------------------------------------------------------------
 // ComposeError and ComposeProject without Docker
+
+describe('withQuerySource (F1b)', () => {
+  it('mounts the preload into the app and requires it after the service’s own options', () => {
+    const model: ComposeModel = {
+      services: {
+        web: {
+          image: 'web',
+          environment: { NODE_OPTIONS: '--max-old-space-size=512' },
+          volumes: ['./a:/a'],
+        },
+        db: { image: 'postgres' },
+      },
+    };
+    const next = withQuerySource(model, 'web', '/work/preload/query-source.cjs');
+    expect(next.services['web']?.environment?.['NODE_OPTIONS']).toBe(
+      '--max-old-space-size=512 --require /pairrun/query-source.cjs',
+    );
+    expect(next.services['web']?.volumes).toEqual([
+      './a:/a',
+      {
+        type: 'bind',
+        source: '/work/preload/query-source.cjs',
+        target: '/pairrun/query-source.cjs',
+        read_only: true,
+      },
+    ]);
+    expect(next.services['db']).toBe(model.services['db']);
+    expect(withQuerySource(model, 'missing', '/x')).toBe(model);
+  });
+});
 
 describe('withBuildCache (C1)', () => {
   const model: ComposeModel = {

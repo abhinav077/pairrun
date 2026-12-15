@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
 import { EvidenceRecorder, parseStackText, type CdpSessionLike } from './evidence-recorder.js';
-import { isDependency, ranLines, sourcePath, SourceMaps, toRanges } from './source-maps.js';
+import {
+  isDependency,
+  packageOf,
+  ranLines,
+  sourcePath,
+  SourceMaps,
+  toRanges,
+} from './source-maps.js';
 
 const VLQ = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -114,12 +121,23 @@ describe('source maps', () => {
     );
     expect(sourcePath('http://localhost:3001/_next/../src/a.ts')).toBe('src/a.ts');
     expect(sourcePath('../../src/a.ts')).toBe('src/a.ts');
+    expect(sourcePath('src/app/category/%5Bslug%5D/page.tsx')).toBe(
+      'src/app/category/[slug]/page.tsx',
+    );
+    expect(sourcePath('turbopack:///%5Bproject%5D/src/a.ts')).toBe('src/a.ts');
+    expect(sourcePath('src/a%2Fb.ts')).toBe('src/a%2Fb.ts');
+    expect(sourcePath('src/100%.ts')).toBe('src/100%.ts');
     expect(sourcePath('turbopack:///[project]/src/app/login/data:750774 <text/javascript>')).toBe(
       '',
     );
     expect(isDependency('examples/shop/node_modules/react/index.js')).toBe(true);
     expect(isDependency('webpack/runtime/x')).toBe(true);
     expect(isDependency('src/a.ts')).toBe(false);
+    expect(packageOf('examples/shop/node_modules/react/index.js')).toBe('react');
+    expect(packageOf('node_modules/.pnpm/x@1/node_modules/@scope/pkg/a.js')).toBe('@scope/pkg');
+    // What a package's own nested source maps leave behind is a folder, not a package.
+    expect(packageOf('node_modules/src/node-postgres/session.ts')).toBeUndefined();
+    expect(packageOf('src/a.ts')).toBeUndefined();
   });
 
   it('toRanges joins neighbouring lines', () => {
@@ -250,6 +268,82 @@ describe('EvidenceRecorder', () => {
       kind: 'exception',
       message: "TypeError: Cannot read properties of undefined (reading 'track')",
     });
+  });
+
+  it('records the npm packages on stacks and those that ran in a step (F10)', async () => {
+    const recorder = new EvidenceRecorder(APP, maps());
+    const session = new FakeSession();
+    await recorder.attach(session);
+    recorder.startStep('home');
+    // Sent by React's code (line 2), called from the app's CartLink (line 1).
+    session.fire('Network.requestWillBeSent', {
+      request: { url: `${APP}/api/cart`, method: 'GET' },
+      initiator: {
+        type: 'script',
+        stack: {
+          callFrames: [
+            { url: SCRIPT_URL, lineNumber: 1, columnNumber: 0, functionName: 'r' },
+            { url: SCRIPT_URL, lineNumber: 0, columnNumber: 0, functionName: 'f' },
+          ],
+        },
+      },
+    });
+    // Sent by the app, through React further down.
+    session.fire('Network.requestWillBeSent', {
+      request: { url: `${APP}/api/user`, method: 'GET' },
+      initiator: {
+        type: 'script',
+        stack: {
+          callFrames: [
+            { url: SCRIPT_URL, lineNumber: 0, columnNumber: 0, functionName: 'f' },
+            { url: SCRIPT_URL, lineNumber: 1, columnNumber: 0, functionName: 'r' },
+          ],
+        },
+      },
+    });
+    session.fire('Runtime.exceptionThrown', {
+      exceptionDetails: {
+        text: 'Uncaught',
+        exception: { description: 'Error: inside react' },
+        stackTrace: { callFrames: [{ url: SCRIPT_URL, lineNumber: 1, columnNumber: 0 }] },
+      },
+    });
+    session.coverage = {
+      result: [
+        {
+          url: SCRIPT_URL,
+          functions: [{ ranges: [{ startOffset: 0, endOffset: SCRIPT.length, count: 1 }] }],
+        },
+      ],
+    };
+    await recorder.takeCoverage();
+    recorder.endStep();
+    const home = (await recorder.result()).steps.find((s) => s.step === 'home');
+    expect(home?.requests).toEqual([
+      {
+        key: 'GET /api/cart',
+        frames: [
+          { file: 'examples/shop/src/components/CartLink.tsx', line: 41, column: 1, fn: 'f' },
+        ],
+        packages: ['react'],
+        packageFirst: true,
+      },
+      {
+        key: 'GET /api/user',
+        frames: [
+          { file: 'examples/shop/src/components/CartLink.tsx', line: 41, column: 1, fn: 'f' },
+        ],
+        packages: ['react'],
+      },
+    ]);
+    expect(home?.errors[0]).toMatchObject({
+      kind: 'exception',
+      packages: ['react'],
+      packageFirst: true,
+    });
+    // React's code ran, but it isn't the app's own: it's in packages, not in ran.
+    expect(home?.packages).toEqual(['react']);
+    expect(Object.keys(home?.ran ?? {})).not.toContain('examples/shop/node_modules/react/index.js');
   });
 
   it('parses V8 text stacks into 0-based frames', () => {

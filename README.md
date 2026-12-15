@@ -18,10 +18,10 @@ Commit the new files and open a pull request. The first PR gets a quick result a
 ## What it checks
 
 - **Page speed** (LCP, FCP, TTFB, CLS, CPU time) with paired statistics: a regression must be clearly beyond the noise, and a "pass" means the change is provably small, not just "nothing found".
-- **Requests and errors** per flow step: new and duplicate requests, N+1 API calls, bigger downloads, lost caching, new console errors and exceptions.
-- **Database queries** (Postgres): more queries, and N+1 queries per step.
+- **Requests and errors** per flow step: new and duplicate requests, N+1 API calls, bigger downloads, large render-blocking files, lost caching, new console errors and exceptions.
+- **Database queries** (Postgres): more queries, and N+1 queries per step, with the line of your code that sent them (Node apps on `pg`).
 - **Memory** that grows each time a flow repeats.
-- **The cause:** the changed line behind each problem, from stack traces, source maps and coverage.
+- **The cause:** the changed line behind each problem, from stack traces, source maps and coverage, or the package a dependency update bumped.
 
 The result is a PR comment and a `pairrun` status, plus the run's summary page, notes on the changed lines, and `pairrun-report.html` with a chart of every run. [How pairrun measures](guide/how-it-measures.md) explains each check.
 
@@ -75,6 +75,7 @@ app:
 test_id_attribute: data-test
 ```
 
+- **`app.query_source: off`** stops pairrun adding its query-source file to the app's `NODE_OPTIONS` (it names the line that sent each database query; see [How pairrun measures](guide/how-it-measures.md#database-queries)).
 - **`app.reset`** runs while the app is paused, after the database reset. If login sessions live in that service, delete only what a run changes (cache keys, queues), or the saved login stops working.
 - **The saved login** (`auth.setup`) keeps cookies, localStorage and IndexedDB, and every run starts from it. Data in the browser's private file system (OPFS) can't be saved: pairrun says so after logging in, and the flows must set that data up themselves.
 

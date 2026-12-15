@@ -203,6 +203,7 @@ export class EvidenceRecorder {
   async result(): Promise<RunEvidence> {
     const loaded = new Set<string>();
     const ran = new Map<string, Map<string, Set<number>>>();
+    const ranPackages = new Map<string, Set<string>>();
     for (const snapshot of this.#snapshots) {
       for (const script of snapshot.scripts) {
         const loadedScript = await this.#maps.load(script.url);
@@ -210,7 +211,9 @@ export class EvidenceRecorder {
         for (const source of loadedScript.sources) loaded.add(source);
         let files = ran.get(snapshot.step);
         if (files === undefined) ran.set(snapshot.step, (files = new Map<string, Set<number>>()));
-        for (const [file, lines] of ranLines(loadedScript, script.ranges)) {
+        let packages = ranPackages.get(snapshot.step);
+        if (packages === undefined) ranPackages.set(snapshot.step, (packages = new Set<string>()));
+        for (const [file, lines] of ranLines(loadedScript, script.ranges, packages)) {
           const all = files.get(file) ?? new Set<number>();
           for (const line of lines) all.add(line);
           files.set(file, all);
@@ -236,11 +239,13 @@ export class EvidenceRecorder {
       ) {
         continue;
       }
+      const packages = [...(ranPackages.get(step) ?? [])].sort();
       steps.push({
         step,
         requests,
         errors,
         ran: ranHere,
+        ...(packages.length === 0 ? {} : { packages }),
         ...(screenshot === undefined ? {} : { screenshot }),
       });
     }
@@ -256,10 +261,13 @@ export class EvidenceRecorder {
       const seen = perKey.get(request.key) ?? 0;
       if (seen >= MAX_STACKS_PER_KEY) continue;
       perKey.set(request.key, seen + 1);
+      const { frames, packages, packageFirst } = await this.#mapStack(request.frames);
       result.push({
         key: request.key,
         ...(request.host === undefined ? {} : { host: request.host }),
-        frames: await this.#mapFrames(request.frames),
+        frames,
+        ...(packages.length === 0 ? {} : { packages }),
+        ...(packageFirst ? { packageFirst: true as const } : {}),
       });
     }
     return result;
@@ -270,24 +278,50 @@ export class EvidenceRecorder {
     for (const error of raw) {
       if (result.some((e) => e.kind === error.kind && e.message === error.message)) continue;
       const stacks: SourceFrame[][] = [];
+      const packages: string[] = [];
+      let packageFirst: boolean | undefined;
       for (const stack of error.stacks) {
-        const frames = await this.#mapFrames(stack);
-        if (frames.length > 0) stacks.push(frames);
+        const mapped = await this.#mapStack(stack);
+        if (mapped.frames.length > 0) stacks.push(mapped.frames);
+        for (const name of mapped.packages) if (!packages.includes(name)) packages.push(name);
+        if (mapped.frames.length > 0 || mapped.packages.length > 0) {
+          packageFirst ??= mapped.packageFirst;
+        }
       }
-      result.push({ kind: error.kind, message: error.message, stacks });
+      result.push({
+        kind: error.kind,
+        message: error.message,
+        stacks,
+        ...(packages.length === 0 ? {} : { packages }),
+        ...(packageFirst === true ? { packageFirst: true as const } : {}),
+      });
     }
     return result;
   }
 
-  /** The app's own frames, in order; dependencies and unmapped frames are left out. */
-  async #mapFrames(frames: readonly RawFrame[]): Promise<SourceFrame[]> {
+  /**
+   * The app's own frames, in order (dependencies and unmapped frames left out), and the npm
+   * packages whose code is on the stack, innermost first (F10).
+   */
+  async #mapStack(
+    frames: readonly RawFrame[],
+  ): Promise<{ frames: SourceFrame[]; packages: string[]; packageFirst: boolean }> {
     const mapped: SourceFrame[] = [];
+    const packages: string[] = [];
+    let packageFirst = false;
     for (const frame of frames) {
       if (!this.#isOwnScript(frame.url)) continue;
       const source = await this.#maps.frame(frame.url, frame.line, frame.column, frame.fn);
-      if (source !== undefined) mapped.push(source);
+      if (source !== undefined) {
+        mapped.push(source);
+        continue;
+      }
+      const pkg = await this.#maps.packageAt(frame.url, frame.line, frame.column);
+      if (pkg === undefined) continue;
+      if (mapped.length === 0 && packages.length === 0) packageFirst = true;
+      if (!packages.includes(pkg)) packages.push(pkg);
     }
-    return mapped;
+    return { frames: mapped, packages, packageFirst };
   }
 
   #isOwnScript(url: string): boolean {

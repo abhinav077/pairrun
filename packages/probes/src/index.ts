@@ -16,6 +16,7 @@ export {
 } from './har.js';
 export {
   NetworkRecorder,
+  BLOCKING_BINDING,
   REJECTION_BINDING,
   SETTLE_DEFAULTS,
   type ErrorCount,
@@ -55,10 +56,26 @@ export type {
   SourceFrame,
   StepEvidence,
 } from './evidence.js';
-export type { QueryCount, QueryMark, RequestWindow, RunQueries, StepQueries } from './queries.js';
+export type {
+  QueryCount,
+  QueryFrame,
+  QueryMark,
+  RequestWindow,
+  RunQueries,
+  StepQueries,
+} from './queries.js';
 export { normalizeMessage } from './normalize-message.js';
-export { isSessionStatement, normalizeSql, sqlRoute } from './normalize-sql.js';
+export {
+  isSessionStatement,
+  normalizeSql,
+  sqlRoute,
+  sqlSource,
+  type SqlSource,
+} from './normalize-sql.js';
 export { normalizeUrl, requestKey } from './normalize-url.js';
+export { isSecretSegment, scrubPath, SECRET_SEGMENT } from './url-secrets.js';
+export { REMOVED, scrubTrace, scrubTraceFile } from './trace-scrub.js';
+export { readZip, writeZip, type ZipEntry } from './zip-file.js';
 export {
   LOG_LINE_PREFIX,
   markerSql,
@@ -70,3 +87,4 @@ export {
 } from './postgres-log.js';
 export { pageScript, REPORT_BINDING, type PageMetricReport } from './page-script.js';
 export { BYTES_PER_MB, measureHeap, type HeapSession } from './memory.js';
+export { isLockfile, LOCKFILES } from './lockfiles.js';

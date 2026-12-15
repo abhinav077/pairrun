@@ -473,10 +473,16 @@ describe('formatting helpers', () => {
           base: 'has ETag',
           pr: 'no ETag',
         }),
+        finding({
+          type: 'render-blocking',
+          subject: 'GET /_next/static/chunks/:hash.css',
+          base: '—',
+          pr: '150 KB, blocks first paint',
+        }),
       ],
     });
     const text = formatComment(analysis, context);
-    expect(text).toContain('## pairrun · ⛔ 2 regressions · ⚠️ 4 warnings · ✅ 0 passed');
+    expect(text).toContain('## pairrun · ⛔ 2 regressions · ⚠️ 5 warnings · ✅ 0 passed');
     const rows = text.split('\n').filter((line) => /^\| (⛔|⚠️|ℹ️) /.test(line));
     expect(rows).toEqual([
       '| ⛔ | browse · open product | Errors | never | in 3 of 3 runs | `TypeError: a\\|b <img> is undefined` | New uncaught exception |',
@@ -485,6 +491,7 @@ describe('formatting helpers', () => {
       '| ⚠️ | browse | Transfer size | 100 KB | 1.7 MB | — | Larger download |',
       '| ⚠️ | browse · open shop | Third parties | never | in 3 of 3 runs | `cdn.chat-widget.example` | New third-party domain |',
       '| ⚠️ | browse · open shop | Caching | has ETag | no ETag | `GET /api/list` | Lost caching header |',
+      '| ⚠️ | browse · open shop | First paint | — | 150 KB, blocks first paint | `GET /_next/static/chunks/:hash.css` | Large render-blocking file |',
       '| ℹ️ | browse · open shop | Requests | 1× | 0× | `GET /api/old` | Removed request |',
     ]);
     expect(text).toContain('A finding is reported only if it shows in every PR run');
@@ -777,6 +784,30 @@ describe('causes and diagnostics (M9)', () => {
     expect(lines).toEqual([
       '📍 **browse** · LCP +1,000% (+300 ms) (+900% … +1,100%) → `examples/shop/src/app/page.tsx:11` *(in your diff)*',
       '📍 **browse · home** · Duplicate request `GET /api/cart` → `examples/shop/src/components/CartLink.tsx:12` *(likely)*, seen at line 41',
+    ]);
+  });
+
+  it('names the package bump a cause stands for (F10)', () => {
+    const analysis = analysisWith({
+      outcome: 'regression',
+      results: [
+        lcp({
+          flow: 'browse',
+          cause: {
+            file: 'package.json',
+            line: 14,
+            label: 'likely',
+            how: 'package',
+            package: { name: 'chart.js', from: ['4.4.1'], to: ['4.5.0'], others: 2 },
+          },
+        }),
+      ],
+    });
+    const lines = formatComment(analysis, commits)
+      .split('\n')
+      .filter((line) => line.startsWith('📍'));
+    expect(lines).toEqual([
+      '📍 **browse** · LCP +1,000% (+300 ms) (+900% … +1,100%) → `package.json:14` *(likely)*: **chart.js 4.4.1 → 4.5.0 and 2 other packages**',
     ]);
   });
 

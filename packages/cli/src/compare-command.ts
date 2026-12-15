@@ -22,6 +22,7 @@ import {
   checkpointDecision,
   CHECKPOINTS,
   DEFAULT_PAIRS,
+  dependencyBumps,
   noiseTooHighNote,
   median,
   notRunAnalysis,
@@ -36,6 +37,7 @@ import {
   type TimingMetricName,
 } from '@pairrun/analysis';
 import type { NoiseLevels, NoiseMetric, ThresholdFloors } from '@pairrun/config';
+import type { RunQueries } from '@pairrun/probes';
 import {
   formatComment,
   htmlReport,
@@ -49,6 +51,8 @@ import {
   compareRefs,
   compareUrls,
   flagOffSpeed,
+  ignorePatterns,
+  matchesAny,
   MEMORY_LOOPS,
   MEMORY_RUNS,
   parseStudy,
@@ -571,8 +575,19 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     withProbeNote(analyzed.analysis, result.databaseProbe),
     comparison,
   );
+  // F10: the packages the PR bumped, from the lockfiles it changed.
+  const bumps =
+    diff === undefined || result.lockfiles === undefined
+      ? undefined
+      : dependencyBumps(result.lockfiles, diff);
+  for (const path of bumps?.unread ?? []) {
+    io.stderr(`pairrun: note: couldn't read ${path}, so its package bumps aren't known\n`);
+  }
+  const ignore = ignorePatterns(result.config, result.appDir);
   const analysis = attachCauses(withNotes, {
     ...(diff === undefined ? {} : { diff }),
+    ...(bumps === undefined || bumps.bumps.length === 0 ? {} : { bumps: bumps.bumps }),
+    ignored: (path) => matchesAny(path, ignore),
     appDir: result.appDir,
     evidence: evidenceByFlow(comparison.runs),
     ...(result.frontEndFiles === undefined ? {} : { frontEndFiles: result.frontEndFiles }),
@@ -836,17 +851,27 @@ export function analysisJson(analysis: ComparisonAnalysis): Record<string, unkno
 
 /** Each flow's evidence for the cause finder (F2): its runs that recorded some, per side. */
 export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
-  const flows = new Map<string, { base: RunRecord['evidence'][]; pr: RunRecord['evidence'][] }>();
-  for (const run of runs) {
-    if (run.evidence === undefined) continue;
-    let entry = flows.get(run.flow);
-    if (entry === undefined) flows.set(run.flow, (entry = { base: [], pr: [] }));
-    entry[run.side].push(run.evidence);
+  interface Entry {
+    readonly base: NonNullable<RunRecord['evidence']>[];
+    readonly pr: NonNullable<RunRecord['evidence']>[];
+    readonly queries: { readonly base: RunQueries[]; readonly pr: RunQueries[] };
   }
-  return [...flows].map(([flow, { base, pr }]) => ({
+  const flows = new Map<string, Entry>();
+  for (const run of runs) {
+    const queries = run.failure === undefined ? run.metrics?.queries : undefined;
+    if (run.evidence === undefined && queries === undefined) continue;
+    let entry = flows.get(run.flow);
+    if (entry === undefined) {
+      flows.set(run.flow, (entry = { base: [], pr: [], queries: { base: [], pr: [] } }));
+    }
+    if (run.evidence !== undefined) entry[run.side].push(run.evidence);
+    if (queries !== undefined) entry.queries[run.side].push(queries);
+  }
+  return [...flows].map(([flow, { base, pr, queries }]) => ({
     flow,
-    base: base.filter((e) => e !== undefined),
-    pr: pr.filter((e) => e !== undefined),
+    base,
+    pr,
+    ...(queries.pr.length === 0 ? {} : { queries }),
   }));
 }
 

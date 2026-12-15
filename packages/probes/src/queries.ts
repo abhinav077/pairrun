@@ -18,6 +18,27 @@ export interface QueryCount {
   readonly ms: number;
   /** The request it ran during (`GET /products/:id`), or its sqlcommenter route (spec F1). */
   readonly route?: string;
+  /**
+   * The app's own lines that sent it, innermost first, from the query-source preload (F1b):
+   * the stack seen most often among this shape's queries in the step.
+   */
+  readonly stack?: readonly QueryFrame[];
+  /**
+   * Other stacks seen for this shape in the step, most often first, at most 3. The first
+   * query of a loop often has a longer stack than the rest (a function that returned the
+   * loop's promise without awaiting it is only on the first one's), and that line may be
+   * the one the PR changed.
+   */
+  readonly otherStacks?: readonly (readonly QueryFrame[])[];
+  /** npm packages on those queries' stacks (F1b, F10), innermost first. */
+  readonly packages?: readonly string[];
+}
+
+/** One line of a query's stack (F1b). */
+export interface QueryFrame {
+  readonly file: string;
+  /** 1-based. */
+  readonly line: number;
 }
 
 /** The queries of one step. */

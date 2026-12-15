@@ -33,17 +33,24 @@ Besides page speed, pairrun counts what each flow step does on the network and w
 - new, removed and duplicate requests, and N+1 API calls (5 or more `fetch` or XHR requests to one URL in a step where base made at most 1);
 - a step that downloads clearly more, text responses sent without compression, and a lost `Cache-Control` or `ETag` header;
 - new third-party domains;
+- a large render-blocking file: a stylesheet or script in the page's `<head>` that the browser waits for before it paints anything, at least 50 KB in every PR run, new or grown by 10% and 10 KB (files with a hashed name count together, as `/_next/static/chunks/:hash.css`);
 - new console errors, uncaught exceptions, unhandled promise rejections, 4xx and 5xx responses, and failed requests.
 
 These are exact counts, not statistics. Every `test.step` waits until the network has been quiet for half a second, so each request lands in the same step on every run. A finding is reported only if it shows in every PR run and in no base run (a new error: in at least half of the PR runs and no base run). N+1 API calls and uncaught exceptions block (⛔, exit code 1); the rest are warnings.
 
 **Quick mode** (`--quick`, or `run: { mode: quick }`) does only this: 3 runs per side, counts only, no timing. It takes about 2 minutes on the example shop. `--full` overrides it.
 
-In quick mode each run's network file (HAR) is saved under `network/`; a full run saves them for its diagnostic runs. Cookies, `Authorization` headers, and any header or query parameter whose name contains `token`, `key`, `secret`, `session` or `auth` are removed (from URLs inside `Referer` and `Location` too), and bodies are never saved.
+In quick mode each run's network file (HAR) is saved under `network/`; a full run saves them for its diagnostic runs. Cookies, `Authorization` headers, and any header or query parameter whose name contains `token`, `key`, `secret`, `session` or `auth` are removed (from URLs inside `Referer`, `Location` and `Link` too), and bodies are never saved. A part of a URL's path that looks like a token is replaced by `:secret`: a long random-looking piece, a JWT, or whatever follows `/token/`, `/reset/`, `/verify/`, `/invite/`, `/magic-link/` and the like. A URL inside a query value (`?next=%2Freset%2F…`) is cleaned the same way.
+
+The diagnostic runs' Playwright traces (`traces/`) are cleaned right after each run, before anything reads them: the same rules for URLs and headers, cookies emptied, request bodies removed, response bodies kept only for styles, scripts, images and fonts (what the trace viewer needs), and anything a flow typed (`fill`, `type`) removed everywhere it shows. A trace that can't be cleaned is deleted.
 
 ## Database queries
 
 With `app.database` set (Postgres 15+), pairrun adds logging flags to the database's command and counts each step's queries by their shape (the SQL with values removed). It reports more queries, new query shapes, and N+1 queries: the same shape run many more times in the PR. N+1 queries block. Parameters are never logged.
+
+For a Node app that uses node-postgres (`pg`, and what runs on it: Drizzle, Kysely, knex, Prisma's `@prisma/adapter-pg`), pairrun also learns which line of your code sent each query. It adds a small file to the app's `NODE_OPTIONS` (`--require`, at start only, not during the build or seed) that puts the caller's file and line in a comment in front of each query, mapped through your server source maps. Comments don't change a query's shape, so the counts are the same. With Compose the file is mounted into the app's service. `app.query_source: off` turns it off. Another tool (or another language's driver) can write the same comment itself: `/*pairrun_source='<lines>',pairrun_packages='<names>'*/ ` in front of the query, where `<lines>` is the URL-encoded list of `path:line`, one per line, innermost first, paths relative to the repository, and `<names>` the URL-encoded, comma-separated npm packages.
+
+Limits: a query built as an object and awaited (`await db.select()…` in Drizzle or knex) loses its caller in V8, so for those pairrun keeps the stack of one promise in four once it sees the first one. A query that runs a few times (an N+1, or one in every run) still gets its line; it costs about 1 ms per page on the example shop, the same on both sides. postgres.js, `pg-native` and Prisma's own engine aren't covered, and Next.js server code needs server source maps for the lines to point at your `src/` files: Next 16's Turbopack build writes them without any setting (as on the example shop), a webpack build needs `experimental.serverSourceMaps: true`. Without them the cause falls back to the words a query shares with a changed hunk.
 
 ## Memory growth
 
@@ -66,7 +73,9 @@ Only base's runs are recorded, and only for flows that passed every run: a flow 
 
 ## Finding the cause
 
-For each problem pairrun looks for the changed line behind it: the stack of a new error or request, mapped through the build's source maps; which changed files each step loaded (coverage); and, for N+1 queries, the words a query shares with a changed hunk ("likely"). A line counts as "in your diff" within 3 lines of a line the PR added or changed. Changed front-end files that no flow loaded are listed as "not covered".
+For each problem pairrun looks for the changed line behind it: the stack of a new error or request, mapped through the build's source maps; the lines that sent a query (see above); which changed files each step loaded (coverage); and, for N+1 queries without a stack, the words a query shares with a changed hunk ("likely"). A line counts as "in your diff" within 3 lines of a line the PR added or changed. Changed front-end files that no flow loaded are listed as "not covered".
+
+When a PR changes a lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`), pairrun reads it on both sides and lists the packages whose version changed. A bumped package on a problem's stack, or one whose code loaded in that step, is named as the cause: "→ `package.json:14` _(likely)_: **chart.js 4.4.1 → 4.5.0**". On a PR that changes nothing but `package.json` files and lockfiles (Dependabot, Renovate), every problem still without a cause points at the bump list.
 
 ## Flows that fail
 

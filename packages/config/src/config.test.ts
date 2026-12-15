@@ -975,6 +975,20 @@ describe('parseConfig: app.reset (C5b) and test_id_attribute (B1b)', () => {
     expect(empty.app.reset).toBeUndefined();
   });
 
+  it('reads query_source: on by default, off only when the file says so (F1b)', () => {
+    const on = parseConfig(file('version: 1', 'app:', '  start: npm start', 'flows: [a.spec.ts]'));
+    expect(on.app.querySource).toBeUndefined();
+    const off = parseConfig(
+      file('version: 1', 'app:', '  start: npm start', '  query_source: off', 'flows: [a.spec.ts]'),
+    );
+    expect(off.app.querySource).toBe(false);
+    expect(
+      problems(
+        file('version: 1', 'app:', '  start: npm start', '  query_source: maybe', 'flows: [a]'),
+      ),
+    ).toHaveLength(1);
+  });
+
   it('reads reset in Compose mode too', () => {
     const config = parseConfig(
       file(

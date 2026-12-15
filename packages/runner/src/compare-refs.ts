@@ -40,6 +40,7 @@ import { ComposeProject } from './compose.js';
 import { withStepRecorder, type Flow, type StorageState } from './flow-api.js';
 import {
   addWorktree,
+  changedLockfiles,
   findRepo,
   mergeBase,
   prDiff,
@@ -229,6 +230,15 @@ export type CompareRefsResult =
        * Missing if git couldn't give it.
        */
       readonly diff?: string;
+      /**
+       * Each lockfile the PR changed, with its text at the merge base and at the PR (F10).
+       * Missing when none changed. Kept in memory only, never saved: lockfiles are big.
+       */
+      readonly lockfiles?: readonly {
+        readonly path: string;
+        readonly base?: string;
+        readonly pr?: string;
+      }[];
       /** The app's folder (pairrun.yml's) from the repository's top folder; `''` at the top. */
       readonly appDir: string;
       /** The front-end files the PR's build ships (shippedSources); missing for Compose builds. */
@@ -437,6 +447,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         side,
         app: config.app,
         appDir: join(worktree, appPath),
+        sourceRoot: worktree,
         project,
         workDir,
         env: secrets.env,
@@ -662,6 +673,14 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const databaseProbe = comparisonProbe(probes.base, probes.pr);
     // For the cause finder (F6), read before the worktrees go.
     const diff = await prDiff(repo.root, baseSha, prSha).catch(() => undefined);
+    // F10: the lockfiles it changed, at both commits, for the dependency bumps.
+    const lockfiles =
+      diff === undefined
+        ? undefined
+        : await changedLockfiles(repo.root, baseSha, prSha).catch((error: unknown) => {
+            log(`pairrun: note: couldn't read the changed lockfiles: ${errorMessage(error)}`);
+            return undefined;
+          });
     const shipped = shippedSources(join(workDir, 'pr', appPath));
     // B6: base's diagnostic runs are the merge base's coverage, for the next PR from it.
     if (
@@ -696,6 +715,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       browser: description,
       comparison,
       ...(diff === undefined ? {} : { diff }),
+      ...(lockfiles === undefined || lockfiles.length === 0 ? {} : { lockfiles }),
       appDir: appPath === '.' ? '' : appPath,
       ...(shipped.length === 0 ? {} : { frontEndFiles: shipped }),
       ...(databaseProbe === undefined ? {} : { databaseProbe }),

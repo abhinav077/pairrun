@@ -28,6 +28,10 @@ export interface RequestEvidence {
   readonly host?: string;
   /** Empty when no script sent it (the HTML asked for it, say). */
   readonly frames: readonly SourceFrame[];
+  /** npm packages on its stack, innermost first (F10). Missing when none. */
+  readonly packages?: readonly string[];
+  /** Set when the innermost mapped frame was a package's code, not the app's own. */
+  readonly packageFirst?: true;
 }
 
 export interface ErrorEvidence {
@@ -39,6 +43,10 @@ export interface ErrorEvidence {
    * logged (where it was thrown), then where `console.error` was called.
    */
   readonly stacks: readonly (readonly SourceFrame[])[];
+  /** npm packages on its stacks, innermost first (F10). Missing when none. */
+  readonly packages?: readonly string[];
+  /** Set when the innermost mapped frame of its first stack was a package's code. */
+  readonly packageFirst?: true;
 }
 
 /** Lines of one file that ran: sorted, as `[first, last]` ranges. */
@@ -51,6 +59,8 @@ export interface StepEvidence {
   readonly errors: readonly ErrorEvidence[];
   /** The app's own files (no dependencies) and the lines of each that ran in this step. */
   readonly ran: Readonly<Record<string, LineRanges>>;
+  /** npm packages whose code ran in this step (F10), sorted. Missing when none. */
+  readonly packages?: readonly string[];
   /** The step's screenshot, taken once it settled (F9). */
   readonly screenshot?: string;
 }

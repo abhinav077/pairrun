@@ -16,6 +16,7 @@
 import { createHash } from 'node:crypto';
 
 import { normalizeUrl } from './normalize-url.js';
+import { sourcePath } from './source-maps.js';
 
 /** A shape longer than this is cut, and gets a short hash of the whole text. */
 const MAX_SQL_CHARS = 300;
@@ -172,6 +173,67 @@ export function sqlRoute(sql: string): string | undefined {
     (controller === undefined || action === undefined ? controller : `${controller}#${action}`);
   if (route === undefined || route.length <= MAX_ROUTE_CHARS) return route;
   return `${route.slice(0, MAX_ROUTE_CHARS)}…`;
+}
+
+/** Where a query came from, as the query-source preload (spec F1b) wrote it in the query. */
+export interface SqlSource {
+  /** The app's own lines, innermost first: `{ file: 'src/lib/catalog.ts', line: 42 }`. */
+  readonly frames: readonly { readonly file: string; readonly line: number }[];
+  /** npm packages on the way, innermost first. */
+  readonly packages: readonly string[];
+}
+
+/** A frame's path longer than this is dropped: a path is short; a long one is data. */
+const MAX_SOURCE_PATH = 300;
+const MAX_SOURCE_FRAMES = 8;
+const MAX_SOURCE_PACKAGES = 8;
+/** An npm package name: `pg`, `@prisma/adapter-pg`. */
+const PACKAGE_NAME = /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i;
+
+/**
+ * The `pairrun_source` and `pairrun_packages` tags of a query's sqlcommenter comment (spec
+ * F1c): one `path:line` per line, and package names separated by commas, each URL-encoded.
+ * Paths must be relative: an absolute path or one that climbs out with `..` is dropped, and
+ * the rest are cleaned like browser source paths (`webpack://_N_E/./src/a.ts` → `src/a.ts`).
+ * Takes the query's raw text. Undefined when the query has neither tag.
+ */
+export function sqlSource(sql: string): SqlSource | undefined {
+  let rawFrames: string | undefined;
+  let rawPackages: string | undefined;
+  for (const comment of scan(sql).comments) {
+    for (const match of comment.matchAll(TAG)) {
+      const name = decodeTag(match[1] ?? '');
+      const value = decodeTag((match[2] ?? '').replace(/\\(.)/g, '$1'));
+      if (name === 'pairrun_source') rawFrames ??= value;
+      if (name === 'pairrun_packages') rawPackages ??= value;
+    }
+  }
+  if (rawFrames === undefined && rawPackages === undefined) return undefined;
+  const frames = (rawFrames ?? '')
+    .split('\n')
+    .flatMap((text) => {
+      const match = /^(.+):(\d+)$/.exec(text.trim());
+      if (match === null) return [];
+      const raw = match[1] ?? '';
+      const line = Number(match[2]);
+      if (raw.length > MAX_SOURCE_PATH || line < 1) return [];
+      const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw);
+      if (
+        !hasScheme &&
+        (/^(?:\/|[a-z]:[\\/]|\\)/i.test(raw) || raw.split(/[\\/]/).includes('..'))
+      ) {
+        return [];
+      }
+      const file = sourcePath(raw.replaceAll('\\', '/'));
+      return file === '' ? [] : [{ file, line }];
+    })
+    .slice(0, MAX_SOURCE_FRAMES);
+  const packages = (rawPackages ?? '')
+    .split(',')
+    .map((name) => name.trim())
+    .filter((name) => PACKAGE_NAME.test(name))
+    .slice(0, MAX_SOURCE_PACKAGES);
+  return { frames, packages };
 }
 
 /**

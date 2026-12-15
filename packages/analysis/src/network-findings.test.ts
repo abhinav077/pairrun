@@ -135,6 +135,48 @@ describe('networkFindings', () => {
     );
   });
 
+  it('warns about a large render-blocking file: new, or grown in every run (D2.6)', () => {
+    const KEY = 'GET /_next/static/chunks/:hash.css';
+    // Bytes kept the same so only the render-blocking rule speaks.
+    const page = (blockingBytes?: number): StepNetwork =>
+      step('home', [
+        { key: KEY, bytes: 200_000, ...(blockingBytes === undefined ? {} : { blockingBytes }) },
+      ]);
+    const blocking = (base: RunMetrics[], pr: RunMetrics[]) =>
+      networkFindings('browse', base, pr).filter((f) => f.type === 'render-blocking');
+
+    // New: base had none blocking.
+    expect(blocking(thrice(page()), thrice(page(150_000)))).toEqual([
+      {
+        type: 'render-blocking',
+        flow: 'browse',
+        step: 'home',
+        verdict: 'warning',
+        subject: KEY,
+        base: '—',
+        pr: '150 KB, blocks first paint',
+      },
+    ]);
+    // Grew by 10% and 10 KB over every base run.
+    expect(
+      blocking([run(page(60_000)), run(page(61_000)), run(page(59_000))], thrice(page(96_000)))[0],
+    ).toMatchObject({ base: '60 KB', pr: '96 KB, blocks first paint' });
+    // Small: under 50 KB in a PR run.
+    expect(blocking(thrice(page()), thrice(page(40_000)))).toEqual([]);
+    // Not blocking at all.
+    expect(blocking(thrice(page()), thrice(page()))).toEqual([]);
+    // Grew too little: under 10%, or under 10 KB.
+    expect(blocking(thrice(page(200_000)), thrice(page(215_000)))).toEqual([]);
+    expect(blocking(thrice(page(52_000)), thrice(page(60_000)))).toEqual([]);
+    // A flaky side: one PR run under the line, or one base run as big.
+    expect(
+      blocking(thrice(page()), [run(page(150_000)), run(page(150_000)), run(page(20_000))]),
+    ).toEqual([]);
+    expect(blocking([run(page()), run(page()), run(page(150_000))], thrice(page(150_000)))).toEqual(
+      [],
+    );
+  });
+
   it('warns when a step downloads clearly more in every run (D2.4)', () => {
     const page = (bytes: number): StepNetwork =>
       step('open shop', [{ key: 'GET /hero.png', bytes }]);

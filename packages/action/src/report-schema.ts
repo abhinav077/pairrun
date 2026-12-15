@@ -98,6 +98,7 @@ const finding = z.object({
     'uncompressed',
     'lost-caching',
     'new-domain',
+    'render-blocking',
     'new-error',
     'query-n-plus-one',
     'more-queries',

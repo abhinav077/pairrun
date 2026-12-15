@@ -518,6 +518,7 @@ const FINDING_WORDS: Readonly<Record<Finding['type'], readonly [string, string]>
   uncompressed: ['Compression', 'Not compressed'],
   'lost-caching': ['Caching', 'Lost caching header'],
   'new-domain': ['Third parties', 'New third-party domain'],
+  'render-blocking': ['First paint', 'Large render-blocking file'],
   'new-error': ['Errors', 'New error'],
   'query-n-plus-one': ['Database', 'N+1 queries'],
   'more-queries': ['Database', 'More queries'],

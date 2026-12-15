@@ -473,10 +473,16 @@ describe('formatting helpers', () => {
           base: 'has ETag',
           pr: 'no ETag',
         }),
+        finding({
+          type: 'render-blocking',
+          subject: 'GET /_next/static/chunks/:hash.css',
+          base: '—',
+          pr: '150 KB, blocks first paint',
+        }),
       ],
     });
     const text = formatComment(analysis, context);
-    expect(text).toContain('## pairrun · ⛔ 2 regressions · ⚠️ 4 warnings · ✅ 0 passed');
+    expect(text).toContain('## pairrun · ⛔ 2 regressions · ⚠️ 5 warnings · ✅ 0 passed');
     const rows = text.split('\n').filter((line) => /^\| (⛔|⚠️|ℹ️) /.test(line));
     expect(rows).toEqual([
       '| ⛔ | browse · open product | Errors | never | in 3 of 3 runs | `TypeError: a\\|b <img> is undefined` | New uncaught exception |',
@@ -485,6 +491,7 @@ describe('formatting helpers', () => {
       '| ⚠️ | browse | Transfer size | 100 KB | 1.7 MB | — | Larger download |',
       '| ⚠️ | browse · open shop | Third parties | never | in 3 of 3 runs | `cdn.chat-widget.example` | New third-party domain |',
       '| ⚠️ | browse · open shop | Caching | has ETag | no ETag | `GET /api/list` | Lost caching header |',
+      '| ⚠️ | browse · open shop | First paint | — | 150 KB, blocks first paint | `GET /_next/static/chunks/:hash.css` | Large render-blocking file |',
       '| ℹ️ | browse · open shop | Requests | 1× | 0× | `GET /api/old` | Removed request |',
     ]);
     expect(text).toContain('A finding is reported only if it shows in every PR run');

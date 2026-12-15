@@ -16,6 +16,7 @@ export {
 } from './har.js';
 export {
   NetworkRecorder,
+  BLOCKING_BINDING,
   REJECTION_BINDING,
   SETTLE_DEFAULTS,
   type ErrorCount,

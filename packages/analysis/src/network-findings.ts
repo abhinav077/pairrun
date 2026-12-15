@@ -15,6 +15,9 @@
  *   base run, by at least 10% and 50 KB. Text responses over 1 KB without
  *   compression, and a lost `Cache-Control` or `ETag` header.
  * - New third-party domains (D2.5).
+ * - Large render-blocking files (D2.6): a request key whose styles and scripts
+ *   blocked the first paint with at least 50 KB in every PR run, new, or grown
+ *   by 10% and 10 KB over every base run. Never blocks.
  * - New errors (D2.7). Uncaught exceptions block.
  */
 
@@ -34,6 +37,7 @@ export type FindingType =
   | 'uncompressed'
   | 'lost-caching'
   | 'new-domain'
+  | 'render-blocking'
   | 'new-error'
   | 'query-n-plus-one'
   | 'more-queries';
@@ -75,6 +79,11 @@ export const N_PLUS_ONE_BASE = 1;
 /** Transfer size (D2.4): a step must grow by at least this share and this many bytes. */
 export const TRANSFER_SHARE = 0.1;
 export const TRANSFER_BYTES = 50_000;
+/** Render-blocking files (D2.6): at least this many bytes in every PR run… */
+export const RENDER_BLOCKING_BYTES = 50_000;
+/** …and, when base had some, more than every base run by this share and these bytes. */
+export const RENDER_BLOCKING_SHARE = 0.1;
+export const RENDER_BLOCKING_GROWTH = 10_000;
 /** New errors (D2.7): in at least this share of the PR's runs. */
 export const ERROR_SHARE = 0.5;
 
@@ -231,6 +240,9 @@ function requestFindings(
         pr: 'not compressed',
       });
     }
+    const blocking = renderBlocking(b, p);
+    if (blocking !== undefined)
+      findings.push({ ...finding('render-blocking', 'warning'), ...blocking });
     if (minBase === 0) continue;
     for (const [flag, header] of [
       ['cacheControl', 'Cache-Control'],
@@ -247,6 +259,31 @@ function requestFindings(
     }
   }
   return findings;
+}
+
+/**
+ * A large render-blocking file (D2.6): what the two sides show, or nothing. A side's run
+ * without the key counts as 0 bytes, so one PR run under the line never makes a finding.
+ */
+function renderBlocking(
+  base: readonly (RequestCount | undefined)[],
+  pr: readonly (RequestCount | undefined)[],
+): { base: string; pr: string } | undefined {
+  const bytes = (side: readonly (RequestCount | undefined)[]): number[] =>
+    side.map((r) => r?.blockingBytes ?? 0);
+  const baseBytes = bytes(base);
+  const prBytes = bytes(pr);
+  const least = Math.min(...prBytes);
+  if (least < RENDER_BLOCKING_BYTES) return undefined;
+  const most = Math.max(...baseBytes);
+  const isNew = baseBytes.every((n) => n === 0);
+  const grew =
+    least >= most * (1 + RENDER_BLOCKING_SHARE) && least - most >= RENDER_BLOCKING_GROWTH;
+  if (!isNew && !grew) return undefined;
+  return {
+    base: isNew ? '—' : formatBytes(median(baseBytes)),
+    pr: `${formatBytes(median(prBytes))}, blocks first paint`,
+  };
 }
 
 /** Transfer size (D2.4): every PR run above every base run, by a clear margin. */

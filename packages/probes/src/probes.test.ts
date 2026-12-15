@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   harDocument,
   isSecretName,
+  BLOCKING_BINDING,
   NetworkRecorder,
   normalizeMessage,
   normalizeUrl,
@@ -300,6 +301,44 @@ describe('NetworkRecorder', () => {
       ['open shop', ['GET /', 'GET /api/cart']],
       ['open product', ['GET /products/:id']],
     ]);
+  });
+
+  it('adds up the styles and scripts that blocked the first paint, per key (D2.6)', async () => {
+    const { network, emit, bindings } = await recorder();
+    const report = (url: string) => bindings.get(BLOCKING_BINDING)?.(undefined, url);
+    network.startStep('home');
+    const css = { 'content-type': 'text/css; charset=utf-8' };
+    request(emit, `${APP}/_next/static/chunks/a1b2c3d4e5f6.css`, { headers: css, bytes: 60_000 });
+    request(emit, `${APP}/_next/static/chunks/f6e5d4c3b2a1.css`, { headers: css, bytes: 40_000 });
+    request(emit, `${APP}/app.js`, { bytes: 9_000 }); // no type: by its address
+    request(emit, `${APP}/late.css`, { headers: css, bytes: 5_000 }); // never reported
+    request(emit, `${APP}/font.woff2`, {
+      headers: { 'content-type': 'font/woff2' },
+      bytes: 30_000,
+    });
+    report(`${APP}/_next/static/chunks/a1b2c3d4e5f6.css`);
+    report(`${APP}/_next/static/chunks/f6e5d4c3b2a1.css`);
+    report(`${APP}/app.js`);
+    report(`${APP}/font.woff2`); // blocking, but not a style or script
+    report(`${APP}/never-requested.css`);
+    network.endStep();
+    // A second page load fetches the same style again, without waiting for it.
+    network.startStep('next');
+    request(emit, `${APP}/_next/static/chunks/a1b2c3d4e5f6.css`, { headers: css, bytes: 60_000 });
+    network.endStep();
+
+    const { steps } = await network.result();
+    const blocking = (step: string) =>
+      Object.fromEntries(
+        (steps.find((s) => s.step === step)?.requests ?? []).map((r) => [r.key, r.blockingBytes]),
+      );
+    expect(blocking('home')).toEqual({
+      'GET /_next/static/chunks/:hash.css': 100_000,
+      'GET /app.js': 9_000,
+      'GET /late.css': undefined,
+      'GET /font.woff2': undefined,
+    });
+    expect(blocking('next')).toEqual({ 'GET /_next/static/chunks/:hash.css': undefined });
   });
 
   it('leaves out the empty first step of steps started together (D2b)', async () => {

@@ -5,7 +5,9 @@
  *   often the very same request was repeated, its size, and what its response
  *   said about compression and caching;
  * - console errors, uncaught exceptions, unhandled promise rejections,
- *   4xx and 5xx responses, and requests that failed.
+ *   4xx and 5xx responses, and requests that failed;
+ * - which styles and scripts held up the page's first paint (D2.6), from the
+ *   page's own resource timing (`renderBlockingStatus`, Chrome 107+).
  *
  * It also counts the requests in flight itself, for the settle wait that ends
  * every step: `page.waitForLoadState('networkidle')` can return while a
@@ -92,6 +94,11 @@ export interface RequestCount {
   readonly cacheControl?: true;
   /** Every successful GET response had an `ETag` header (D2.4). */
   readonly etag?: true;
+  /**
+   * Bytes as sent of the key's styles and scripts that blocked the page's first paint
+   * (D2.6). Missing when none did.
+   */
+  readonly blockingBytes?: number;
 }
 
 export type ErrorKind = 'exception' | 'rejection' | 'console' | 'http' | 'failed-request';
@@ -141,10 +148,36 @@ const REJECTION_SCRIPT = `
 })();
 `;
 
+/** Name of the function the page calls with the address of a render-blocking file (D2.6). */
+export const BLOCKING_BINDING = '__pairrunBlocking';
+
+// Resource timing says which files the browser waited for before the first paint. Main
+// frame only: a frame's own styles don't hold up the page's first paint.
+const BLOCKING_SCRIPT = `
+(() => {
+  if (window.top !== window || typeof PerformanceObserver !== 'function') return;
+  try {
+    new PerformanceObserver((list) => {
+      const send = window[${JSON.stringify(BLOCKING_BINDING)}];
+      if (typeof send !== 'function') return;
+      for (const entry of list.getEntries()) {
+        if (entry.renderBlockingStatus === 'blocking') send(entry.name).catch(() => {});
+      }
+    }).observe({ type: 'resource', buffered: true });
+  } catch {}
+})();
+`;
+
+/** A style or a script, by its type, else by its address (D2.6). */
+const BLOCKING_TYPE = /^(text\/css|(text|application)\/(x-)?(java|ecma)script)\b/i;
+const BLOCKING_PATH = /\.(css|js|mjs)$/i;
+
 /** Text responses are the ones worth compressing (D2.4). */
 const TEXT_TYPE =
   /^(text\/|application\/(json|javascript|x-javascript|xml|manifest\+json|[\w.-]+\+(json|xml))|image\/svg\+xml)/i;
 const UNCOMPRESSED_OVER_BYTES = 1024;
+/** A page can't flood the recorder with reports. */
+const MAX_BLOCKING_REPORTS = 10_000;
 /** How long `result()` waits for the browser to report the last sizes. */
 const SIZES_TIMEOUT_MS = 2_000;
 /** The requests that reach the app's own code, and so can run database queries (spec F1). */
@@ -160,6 +193,10 @@ interface RequestRecord {
   /** `document`, `fetch`, `script`…; `''` when the browser didn't say. */
   readonly resourceType: string;
   readonly host?: string;
+  /** The address as requested, to match the page's render-blocking reports. */
+  readonly href: string;
+  /** The page said this one blocked its first paint (D2.6). */
+  blocking?: true;
   status?: number;
   statusText?: string;
   responseHeaders?: Record<string, string>;
@@ -186,6 +223,8 @@ export class NetworkRecorder {
   readonly #records = new Map<RecordableRequest, RequestRecord>();
   readonly #errors: ErrorRecord[] = [];
   readonly #rejections: string[] = [];
+  /** Addresses the pages reported as render-blocking, not yet matched to a request. */
+  readonly #blocking: string[] = [];
   readonly #inFlight = new Set<RecordableRequest>();
   readonly #sizes: Promise<unknown>[] = [];
   readonly #steps: string[] = [''];
@@ -205,6 +244,12 @@ export class NetworkRecorder {
       if (typeof arg === 'string') this.#rejections.push(arg);
     });
     await context.addInitScript({ content: REJECTION_SCRIPT });
+    await context.exposeBinding(BLOCKING_BINDING, (_source, arg) => {
+      if (typeof arg === 'string' && this.#blocking.length < MAX_BLOCKING_REPORTS) {
+        this.#blocking.push(arg);
+      }
+    });
+    await context.addInitScript({ content: BLOCKING_SCRIPT });
     context.on('request', (request) => {
       this.#onRequest(request);
     });
@@ -302,6 +347,7 @@ export class NetworkRecorder {
     // The last sizes may still be on their way from the browser.
     await Promise.race([Promise.allSettled(this.#sizes), sleep(SIZES_TIMEOUT_MS)]);
     this.#markRejections();
+    this.#markBlocking();
     const steps: StepNetwork[] = [];
     for (const step of this.#steps) {
       const requests = this.#requestCounts(step);
@@ -373,6 +419,7 @@ export class NetworkRecorder {
       api: ['fetch', 'xhr'].includes(resourceType),
       resourceType,
       ...(url.origin === this.#appOrigin ? {} : { host: url.host }),
+      href: url.href,
       ...(this.#har ? { url: url.href, requestHeaders: request.headers?.() ?? {} } : {}),
       started: Date.now(),
     });
@@ -420,6 +467,22 @@ export class NetworkRecorder {
     }
   }
 
+  /**
+   * Each page load reports its own render-blocking files: each report marks the first
+   * request for that address not yet marked, so a file loaded by two pages counts twice
+   * only when both pages waited for it.
+   */
+  #markBlocking(): void {
+    for (const href of this.#blocking.splice(0)) {
+      for (const record of this.#records.values()) {
+        if (record.href === href && record.blocking === undefined) {
+          record.blocking = true;
+          break;
+        }
+      }
+    }
+  }
+
   #requestCounts(step: string): RequestCount[] {
     const byKey = new Map<string, RequestRecord[]>();
     for (const record of this.#records.values()) {
@@ -450,6 +513,7 @@ export class NetworkRecorder {
           ...(records.some(isUncompressedText) ? { uncompressed: true as const } : {}),
           ...(everyHas('cache-control') ? { cacheControl: true as const } : {}),
           ...(everyHas('etag') ? { etag: true as const } : {}),
+          ...blockingOf(records),
         };
       });
   }
@@ -467,6 +531,20 @@ export class NetworkRecorder {
       a.kind === b.kind ? (a.message < b.message ? -1 : 1) : a.kind < b.kind ? -1 : 1,
     );
   }
+}
+
+/** The key's render-blocking bytes, styles and scripts only (D2.6). */
+function blockingOf(records: readonly RequestRecord[]): { blockingBytes?: number } {
+  const bytes = records
+    .filter((r) => r.blocking === true && isStyleOrScript(r))
+    .reduce((sum, r) => sum + bytesOf(r), 0);
+  return bytes > 0 ? { blockingBytes: bytes } : {};
+}
+
+function isStyleOrScript(record: RequestRecord): boolean {
+  const type = record.responseHeaders?.['content-type'] ?? '';
+  if (type !== '') return BLOCKING_TYPE.test(type);
+  return BLOCKING_PATH.test(URL.parse(record.href)?.pathname ?? '');
 }
 
 function isUncompressedText(record: RequestRecord): boolean {

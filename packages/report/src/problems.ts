@@ -156,6 +156,7 @@ function findingText(finding: Finding): string {
     uncompressed: 'Response not compressed',
     'lost-caching': `Lost ${finding.header ?? 'caching'} header`,
     'new-domain': 'New third-party domain',
+    'render-blocking': 'Large render-blocking file',
     'query-n-plus-one': 'N+1 queries',
     'more-queries': 'More queries',
     'new-error': {
@@ -167,7 +168,9 @@ function findingText(finding: Finding): string {
     }[finding.errorKind ?? 'console'],
   }[finding.type];
   const change =
-    finding.type === 'new-error' || finding.type === 'new-domain'
+    finding.type === 'new-error' ||
+    finding.type === 'new-domain' ||
+    (finding.type === 'render-blocking' && finding.base === '—')
       ? ` (${finding.pr})`
       : ` (${finding.base} → ${finding.pr})`;
   const subject =

@@ -130,6 +130,9 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
     schedule,
     configPath,
     comments: said.length > 0 ? ['', ...said.map((line) => `init: ${line}`), ''] : [],
+    ...(detection.playwright?.testIdAttribute === undefined
+      ? {}
+      : { testIdAttribute: detection.playwright.testIdAttribute }),
   };
 
   const files: [string, string][] = [

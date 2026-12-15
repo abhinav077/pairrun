@@ -66,7 +66,12 @@ export interface Detection {
   readonly health?: string;
   /** Every Compose file found, with what it runs. */
   readonly compose: readonly ComposeInfo[];
-  readonly playwright?: { readonly config: string; readonly tests: readonly string[] };
+  readonly playwright?: {
+    readonly config: string;
+    readonly tests: readonly string[];
+    /** `testIdAttribute` from the config, when it isn't Playwright's default (B1b). */
+    readonly testIdAttribute?: string;
+  };
   readonly lhci?: LhciInfo;
   /** Things worth saying that don't change the answers, like "found a Gemfile". */
   readonly notes: readonly string[];
@@ -545,7 +550,12 @@ function findPlaywright(dir: string): Detection['playwright'] {
   const tests = findSpecs(join(dir, testDir))
     .map((path) => relative(dir, path).split('\\').join('/'))
     .toSorted();
-  return { config, tests };
+  const testId = /testIdAttribute\s*:\s*['"`]([^'"`]+)['"`]/.exec(text)?.[1];
+  return {
+    config,
+    tests,
+    ...(testId === undefined || testId === 'data-testid' ? {} : { testIdAttribute: testId }),
+  };
 }
 
 function findSpecs(dir: string, depth = 0): string[] {

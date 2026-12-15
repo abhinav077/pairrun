@@ -530,8 +530,9 @@ jobs:
     env:
       CONFIG: examples/shop/pairrun.yml
       NEXT_TELEMETRY_DISABLED: '1'
-      PAIRRUN_CACHE_DIR: ${{ runner.temp }}/pairrun-cache
     steps:
+      # The runner context isn't available in a job's env, so it's set here.
+      - run: echo "PAIRRUN_CACHE_DIR=$RUNNER_TEMP/pairrun-cache" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

@@ -9,6 +9,8 @@ export {
   UsageError,
   type CommitInfo,
   type CompareRefsOptions,
+  calibrationStatus,
+  type CalibrationStatus,
   type CompareRefsResult,
   type CompareRefsSetup,
 } from './compare-refs.js';

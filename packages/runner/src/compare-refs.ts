@@ -21,7 +21,7 @@ import { homedir } from 'node:os';
 import { basename, join, posix, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { parseConfig, type PairrunConfig } from '@pairrun/config';
+import { calibrationFingerprint, parseConfig, type PairrunConfig } from '@pairrun/config';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 
 import {
@@ -167,6 +167,16 @@ export interface CompareRefsSetup {
   /** Base's build came from an earlier comparison of the same merge base (C1); its buildMs is 0. */
   readonly reusedBaseBuild?: boolean;
   readonly study: AppliedStudy;
+  /** G6c: how old the calibration is and whether the setup changed since; missing without one. */
+  readonly calibration?: CalibrationStatus;
+}
+
+/** G6c: the calibration a comparison used, against the setup it measured. */
+export interface CalibrationStatus {
+  readonly date: string;
+  readonly ageDays: number;
+  /** The merge base's setup fingerprint differs from the calibration's (E9). */
+  readonly setupChanged: boolean;
 }
 
 export type CompareRefsResult =
@@ -280,7 +290,12 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       log("pairrun: note: cpuset=on, but this machine's CPUs can't be split; running without it");
     }
     const study: AppliedStudy = { ...settings, ...(split === undefined ? {} : { cpus: split }) };
+    const calibration =
+      configFrom === 'base'
+        ? await calibrationStatus(repo.root, baseSha, configPath, config, new Date())
+        : undefined;
     const setup = {
+      ...(calibration === undefined ? {} : { calibration }),
       study,
       base: { ref: options.base, sha: baseSha, tip },
       pr: { ref: options.pr, sha: prSha },
@@ -824,6 +839,43 @@ export function noiseFromTip(
     },
     note: `noise: from ${baseRef}'s newest commit (calibrated after this PR branched); the rest of ${path} from the merge base`,
   };
+}
+
+/**
+ * G6c: the calibration's age and whether the setup it was measured on (E9's fingerprint) is the
+ * merge base's. Undefined when there's no `noise:` or no `calibration:` (a hand calibration).
+ */
+export async function calibrationStatus(
+  root: string,
+  sha: string,
+  configPath: string,
+  config: PairrunConfig,
+  now: Date,
+): Promise<CalibrationStatus | undefined> {
+  const { calibration } = config;
+  if (calibration === undefined || Object.keys(config.noise).length === 0) return undefined;
+  const text = await readFileAtCommit(root, sha, configPath);
+  if (text === undefined) return undefined;
+  const dir = posix.dirname(configPath);
+  const files = new Map<string, string | undefined>();
+  const wanted = [
+    ...config.flows.flatMap((flow) => (flow.kind === 'file' ? [flow.file] : [])),
+    ...(config.auth === undefined ? [] : [config.auth.setup]),
+  ].map((file) => posix.normalize(file));
+  for (const file of wanted) {
+    files.set(file, await readFileAtCommit(root, sha, posix.normalize(posix.join(dir, file))));
+  }
+  let fingerprint: string;
+  try {
+    fingerprint = calibrationFingerprint(text, (file) => files.get(file), configPath);
+  } catch {
+    return undefined;
+  }
+  const ageDays = Math.max(
+    0,
+    Math.floor((now.getTime() - Date.parse(`${calibration.date}T00:00:00Z`)) / 86_400_000),
+  );
+  return { date: calibration.date, ageDays, setupChanged: fingerprint !== calibration.fingerprint };
 }
 
 /** Reads pairrun.yml from base, or from the PR when base doesn't have one yet (G15). */

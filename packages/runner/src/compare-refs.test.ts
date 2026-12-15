@@ -10,10 +10,11 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { parseConfig } from '@pairrun/config';
+import { calibrationFingerprint, parseConfig } from '@pairrun/config';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
+  calibrationStatus,
   compareRefs,
   comparisonProbe,
   noiseFromTip,
@@ -522,6 +523,54 @@ describe('comparisonProbe', () => {
   });
 });
 
+describe('calibrationStatus (G6c)', () => {
+  it("compares the merge base's setup with the calibration, and counts its age", async () => {
+    const own = mkdtempSync(join(tmpdir(), 'pairrun-calibration-status-'));
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')),
+    );
+    const run = (...args: string[]): string =>
+      execFileSync(
+        'git',
+        ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args],
+        { cwd: own, env, encoding: 'utf8' },
+      ).trim();
+    try {
+      const flow = 'test("home", async ({ page }) => page.goto("/"));\n';
+      const configText = `${config({ flow: 'perf/home.spec.ts' })}noise:\n  home:\n    lcp: "6%"\n`;
+      mkdirSync(join(own, 'app/perf'), { recursive: true });
+      writeFileSync(join(own, 'app/perf/home.spec.ts'), flow);
+      writeFileSync(join(own, 'app/pairrun.yml'), configText);
+      run('init', '-q');
+      run('add', '-A');
+      run('commit', '-qm', 'calibration status');
+      const sha = run('rev-parse', 'HEAD');
+      const fingerprint = calibrationFingerprint(configText, (file) =>
+        file === 'perf/home.spec.ts' ? flow : undefined,
+      );
+      const withCalibration = (print: string) =>
+        parseConfig(
+          `${configText}calibration:\n  date: "2026-11-01"\n  comparisons: 20\n  fingerprint: "${print}"\n`,
+        );
+      const now = new Date('2026-12-15T12:00:00Z');
+      const status = (c: ReturnType<typeof parseConfig>) =>
+        calibrationStatus(own, sha, 'app/pairrun.yml', c, now);
+      expect(await status(withCalibration(fingerprint))).toEqual({
+        date: '2026-11-01',
+        ageDays: 44,
+        setupChanged: false,
+      });
+      expect(await status(withCalibration('ffffffffffffffff'))).toMatchObject({
+        setupChanged: true,
+      });
+      // No calibration: key (a hand calibration): nothing to say.
+      expect(await status(parseConfig(configText))).toBeUndefined();
+    } finally {
+      rmSync(own, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('noiseFromTip (G6b)', () => {
   const BASE = `${CONFIG}noise:\n  /:\n    lcp: "5%"\n`;
   const fromTip = (tip: string | undefined) =>
@@ -537,7 +586,7 @@ describe('noiseFromTip (G6b)', () => {
     expect(note).toMatch(/^noise: from origin\/main's newest commit/);
   });
 
-  it('takes the tip\'s calibration: with its noise: (E9)', () => {
+  it("takes the tip's calibration: with its noise: (E9)", () => {
     const calibration =
       'calibration:\n  date: "2026-12-15"\n  comparisons: 20\n  fingerprint: "0123456789abcdef"\n';
     const { config } = fromTip(`${CONFIG}noise:\n  /:\n    lcp: "7%"\n${calibration}`);

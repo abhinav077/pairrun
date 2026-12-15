@@ -295,6 +295,30 @@ describe('calibration note (G6)', () => {
     ).toContain('for 1 of 2 timing results.');
     expect(formatComment(analysisWith({ results: [lcp()] }), context)).not.toContain('calibration');
   });
+
+  it('says when the calibration is old or the setup changed after it (G6c)', () => {
+    const calibrated = analysisWith({ results: [lcp({ deltaFrom: 'calibration' })] });
+    const withStatus = (ageDays: number, setupChanged: boolean): string =>
+      formatComment(calibrated, {
+        ...context,
+        calibration: { date: '2026-11-01', ageDays, setupChanged },
+      });
+    expect(withStatus(30, false)).not.toContain('⚠️ This repo');
+    expect(withStatus(30, false)).not.toContain('⚠️ The flows');
+    expect(withStatus(31, false)).toContain(
+      "⚠️ This repo's calibration is 31 days old (2026-11-01), so the app or GitHub's machines may have changed since: run the calibration workflow again",
+    );
+    expect(withStatus(3, true)).toContain(
+      "⚠️ The flows or the app setup changed after this repo's calibration (2026-11-01), so it may no longer fit: run the calibration workflow again",
+    );
+    // Even when no result used it (the flows were renamed, say), the note shows.
+    expect(
+      formatComment(analysisWith({ results: [lcp()] }), {
+        ...context,
+        calibration: { date: '2026-11-01', ageDays: 3, setupChanged: true },
+      }),
+    ).toContain('⚠️ The flows or the app setup changed');
+  });
 });
 
 describe('formatting helpers', () => {

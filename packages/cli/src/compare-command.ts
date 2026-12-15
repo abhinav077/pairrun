@@ -434,6 +434,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     buildMs: result.buildMs,
     ...(result.reusedBaseBuild === true ? { reusedBaseBuild: true } : {}),
     study: { label: studyLabel(result.study), ...result.study },
+    ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
   };
 
   if (result.kind === 'pr-failed') {
@@ -446,6 +447,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
       durationMs,
       rawPath,
       compared,
+      ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
     };
     return print(args, io, analysis, context, json, dir, result.configFrom);
   }
@@ -488,6 +490,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     rawPath,
     compared: { ...compared, ...(medianResetMs === undefined ? {} : { medianResetMs }) },
     blockedHosts: blockedHosts(comparison.runs),
+    ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
   };
   return print(args, io, analysis, context, json, dir, result.configFrom);
 }

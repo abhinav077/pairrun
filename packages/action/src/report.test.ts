@@ -542,6 +542,33 @@ describe('a tampered report.json is refused safely (M11 "done when")', () => {
       // The run's link and blocking come from the report workflow, never the file.
       expect(extra.report.context).not.toHaveProperty('github');
     }
+    const calibrated = parseReport(
+      Buffer.from(
+        JSON.stringify({
+          ...(resultReport() as object),
+          context: {
+            ...context,
+            calibration: { date: '2026-11-01', ageDays: 44, setupChanged: true },
+          },
+        }),
+      ),
+    );
+    expect(
+      calibrated.ok && calibrated.report.kind === 'result' && calibrated.report.context.calibration,
+    ).toEqual({
+      date: '2026-11-01',
+      ageDays: 44,
+      setupChanged: true,
+    });
+    const badDate = parseReport(
+      Buffer.from(
+        JSON.stringify({
+          ...(resultReport() as object),
+          context: { ...context, calibration: { date: '<b>', ageDays: 1, setupChanged: false } },
+        }),
+      ),
+    );
+    expect(badDate.ok).toBe(false);
     const nan = parseReport(
       Buffer.from('{"schema":1,"kind":"error","message":"x","exitCode":1.5}'),
     );

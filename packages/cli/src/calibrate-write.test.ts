@@ -7,7 +7,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseConfig } from '@pairrun/config';
 
 import { ageInDays, calibrationDecision, parseCheckArgs } from './calibrate-check.js';
-import { MIN_WRITE_COMPARISONS, parseCalibrateArgs } from './calibrate-command.js';
+import {
+  MIN_WRITE_COMPARISONS,
+  parseCalibrateArgs,
+  type CalibrateArgs,
+} from './calibrate-command.js';
 import { ConfigError } from './compare-command.js';
 import { main } from './main.js';
 
@@ -141,7 +145,7 @@ describe('calibrate-report --write (E9b)', () => {
         runUrl: 'u',
       },
     });
-    expect(parseCalibrateArgs(['aa', '--write']).write).toEqual({
+    expect((parseCalibrateArgs(['aa', '--write']) as CalibrateArgs).write).toEqual({
       config: 'pairrun.yml',
       private: false,
     });

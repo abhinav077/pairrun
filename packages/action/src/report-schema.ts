@@ -188,6 +188,13 @@ export const contextSchema = z.object({
     }),
   ]),
   blockedHosts: optional(list(text())),
+  calibration: optional(
+    z.object({
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      ageDays: z.number().int().nonnegative(),
+      setupChanged: z.boolean(),
+    }),
+  ),
 });
 
 const reportSchema = z.discriminatedUnion('kind', [

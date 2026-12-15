@@ -14,11 +14,14 @@ export {
 } from './compare-refs.js';
 export {
   createTestFunction,
+  finishFlows,
   withStepRecorder,
   type Flow,
   type FlowBody,
   type FlowFixtures,
+  type FlowIssue,
   type FlowTarget,
+  type FlowUse,
   type StepTiming,
   type StorageState,
   type TestFunction,
@@ -26,7 +29,15 @@ export {
 export { prDiff } from './git.js';
 export { SECRETS_VARIABLE, takeSecrets, withSecrets } from './secrets.js';
 export { shippedSources } from './shipped-sources.js';
-export { loadFlows, loadFlowSources, urlFlow, type FlowSource } from './load-flows.js';
+export {
+  inspectFlowFile,
+  loadFlows,
+  loadFlowSources,
+  shortWhere,
+  urlFlow,
+  type FlowFile,
+  type FlowSource,
+} from './load-flows.js';
 export { flagOffSpeed, machineInfo, type MachineInfo } from './machine.js';
 export {
   MEMORY_LOOPS,

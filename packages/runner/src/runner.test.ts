@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createTestFunction,
+  finishFlows,
   flowStatus,
   pairOrder,
   urlFlow,
@@ -63,7 +64,9 @@ describe('createTestFunction', () => {
     test.describe('shop', () => {
       test('checkout', noop);
     });
+    const loaded = target;
     target = undefined;
+    finishFlows(loaded);
     expect(flows.map((f) => f.name)).toEqual(['home', 'shop › checkout']);
     expect(() => {
       test('late', noop);
@@ -133,18 +136,19 @@ describe('createTestFunction', () => {
       test.use({ storageState: other });
     });
     test.use({ storageState: loggedOut }); // after the tests, as Playwright allows
+    finishFlows(target);
     expect(flows.map((f) => [f.name, f.use.storageState])).toEqual([
       ['first', loggedOut],
       ['group › inner', other],
     ]);
   });
 
-  it('refuses test.use options other than an inline storageState', () => {
+  it('refuses a storageState file and test.use outside loading', () => {
     const target: FlowTarget = { file: 'f.ts', flows: [] };
     const test = createTestFunction(() => target);
     expect(() => {
-      test.use({ viewport: { width: 1, height: 1 } });
-    }).toThrow(/test.use\(\{ viewport \}\) isn't supported/);
+      test.use({ javaScriptEnabled: false });
+    }).toThrow(/test.use\(\{ javaScriptEnabled \}\) isn't supported: turning JavaScript off/);
     expect(() => {
       test.use({ storageState: 'auth.json' });
     }).toThrow(/uses a file/);
@@ -153,11 +157,11 @@ describe('createTestFunction', () => {
     }).toThrow(/outside of loading/);
   });
 
-  it('explains unsupported Playwright features', () => {
-    const test = createTestFunction(() => undefined) as unknown as Record<string, () => void>;
+  it('says a hook needs a flow file to be loading', () => {
+    const test = createTestFunction(() => undefined);
     expect(() => {
-      test['beforeEach']?.();
-    }).toThrow(/test.beforeEach isn't supported/);
+      test.beforeEach(noop);
+    }).toThrow(/test.beforeEach\(\) called outside of loading a flow file/);
   });
 });
 
@@ -188,6 +192,91 @@ console.log(JSON.stringify([first.map((f) => f.name), again.length]));
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     expect(JSON.parse(output.trim().split('\n').pop() ?? '')).toEqual([['home', 'cart › add'], 2]);
+  });
+
+  it('loads helpers imported without an extension, and passes the other exports through (B1f)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pairrun-flow-'));
+    writeFileSync(
+      join(dir, 'helpers.ts'),
+      `import { expect, type Page } from '@playwright/test';
+export async function open(page: Page): Promise<void> { expect(page).toBeDefined(); }
+`,
+    );
+    writeFileSync(join(dir, 'more.ts'), `export const more = 'more';\n`);
+    const flowFile = join(dir, 'flow.spec.ts');
+    writeFileSync(
+      flowFile,
+      `import { devices, request, selectors, test } from '@playwright/test';
+import { open } from './helpers';
+import { more } from './more.js';
+test.use({ ...devices['Desktop Chrome'] });
+test(more, async ({ page }) => { await open(page); });
+test('kinds', async () => { console.log(typeof request.newContext, typeof selectors.setTestIdAttribute); });
+`,
+    );
+    const script = `
+const { loadFlows } = await import(${JSON.stringify(dist)});
+const flows = await loadFlows(${JSON.stringify(flowFile)});
+console.log(JSON.stringify([flows.map((f) => f.name), flows[0].use.contextOptions.viewport]));
+`;
+    const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    expect(JSON.parse(output.trim().split('\n').pop() ?? '')).toEqual([
+      ['more', 'kinds'],
+      { width: 1280, height: 720 },
+    ]);
+  });
+
+  it('lists every refused feature with its line, and says why a path alias fails (A6c)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pairrun-flow-'));
+    const flowFile = join(dir, 'flow.spec.ts');
+    writeFileSync(
+      flowFile,
+      `import { test } from '@playwright/test';
+test.use({ offline: true, trace: 'on' });
+test.describe.configure({ mode: 'serial' });
+test('a', async () => {});
+`,
+    );
+    const aliased = join(dir, 'alias.spec.ts');
+    writeFileSync(
+      aliased,
+      `import { x } from '@/lib/x';\nimport { test } from '@playwright/test';\ntest('a', async () => x);\n`,
+    );
+    const script = `
+const { inspectFlowFile, loadFlows } = await import(${JSON.stringify(dist)});
+const found = await inspectFlowFile(${JSON.stringify(flowFile)});
+const errors = [];
+for (const file of [${JSON.stringify(flowFile)}, ${JSON.stringify(aliased)}]) {
+  await loadFlows(file).catch((error) => errors.push(error.message));
+}
+console.log(JSON.stringify({ problems: found.problems, notes: found.notes, errors }));
+`;
+    const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const result = JSON.parse(output.trim().split('\n').pop() ?? '') as {
+      problems: { message: string; where: string }[];
+      notes: { message: string; where: string }[];
+      errors: string[];
+    };
+    expect(result.problems.map((p) => [p.message.slice(0, 30), p.where])).toEqual([
+      ["test.use({ offline }) isn't su", `${flowFile}:2`],
+      ["serial mode isn't supported: s", `${flowFile}:3`],
+    ]);
+    expect(result.notes).toEqual([
+      {
+        message:
+          'test.use({ trace }) is ignored: pairrun saves its own traces of the diagnostic runs.',
+        where: `${flowFile}:2`,
+      },
+    ]);
+    expect(result.errors[0]).toContain("uses Playwright features pairrun doesn't support:");
+    expect(result.errors[0]).toContain(":3: serial mode isn't supported");
+    expect(result.errors[1]).toContain("doesn't know TypeScript path aliases");
   });
 
   it("loads pairrun.yml's flows: files with test.use, and pages (B4); same names get their file's", () => {

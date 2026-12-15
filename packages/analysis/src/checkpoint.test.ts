@@ -69,6 +69,22 @@ describe('checkpointDecision (E7b)', () => {
     });
   });
 
+  it('counts a clearly faster blocking metric (an improvement) as decided', () => {
+    // The verdict rule names a clear speed-up an improvement before it could be a pass:
+    // without this, a PR that speeds a page up would always run to 40 pairs.
+    const faster = lcp({
+      verdict: 'improvement',
+      shift: -0.3,
+      interval: { low: -0.4, high: -0.2 },
+      pBetter: 0.0001,
+    });
+    expect(checkpointDecision(analysisOf([faster, lcp({ flow: 'cart' })]), 20, PUBLIC)).toEqual({
+      stop: true,
+      reason: 'all-decided',
+      undecided: [],
+    });
+  });
+
   it('goes on while a blocking metric could still be decided, naming it', () => {
     // Upper half 0.06 now; × √(20/40) ≈ 0.042 by the end, under Δ 0.05.
     const close = lcp({ verdict: 'inconclusive', interval: { low: -0.06, high: 0.06 } });
@@ -141,6 +157,15 @@ describe('checkpointDecision (E7b)', () => {
     expect(checkpointDecision(analysisOf([]), 20, PUBLIC)).toEqual({
       stop: true,
       reason: 'nothing-to-decide',
+      undecided: [],
+    });
+  });
+
+  it('says a regression was found when only a blocking finding decides it', () => {
+    // No blocking timing metric, but an N+1 or an uncaught error made it a regression.
+    expect(checkpointDecision({ ...analysisOf([]), outcome: 'regression' }, 20, PUBLIC)).toEqual({
+      stop: true,
+      reason: 'regression-found',
       undecided: [],
     });
   });

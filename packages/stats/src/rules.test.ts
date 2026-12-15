@@ -157,6 +157,13 @@ describe('checkpoints and early stop (E7)', () => {
   it('stops early once every blocking metric is decided', () => {
     const decided = [state({ verdict: 'pass' }), state({ id: 'cls', verdict: 'regression' })];
     expect(earlyStop(20, publicPoints, decided)).toEqual({ stop: true, reason: 'all-decided' });
+    // A clear speed-up is decided too: more pairs can't make it block.
+    const faster = state({
+      verdict: 'improvement',
+      shift: -0.2,
+      interval: { low: -0.25, high: -0.15 },
+    });
+    expect(earlyStop(20, publicPoints, [faster])).toEqual({ stop: true, reason: 'all-decided' });
   });
 
   it('keeps going while a metric could still be decided', () => {

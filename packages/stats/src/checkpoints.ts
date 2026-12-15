@@ -25,6 +25,16 @@ export function isFinalCheckpoint(pairs: number, checkpoints: readonly number[])
   return pairs >= (checkpoints[checkpoints.length - 1] ?? 0);
 }
 
+/**
+ * Whether more pairs could still change a blocking metric's answer: a regression and a pass
+ * are decided, and so is an improvement (the metric got clearly faster, which never blocks;
+ * the verdict rule gives it before it could be a pass, so without it a PR that speeds a page
+ * up would always run to the last checkpoint). Warnings, inconclusive and skipped aren't.
+ */
+export function isDecided(verdict: Verdict): boolean {
+  return verdict === 'regression' || verdict === 'pass' || verdict === 'improvement';
+}
+
 export interface BlockingMetricState {
   readonly id: string;
   /** The verdict at this checkpoint (decided with `interim: true` before the last one). */
@@ -48,7 +58,7 @@ export type StopDecision =
 /**
  * Decide whether to stop after `pairs` pairs:
  * - at the last checkpoint, always;
- * - when every blocking metric is decided (regression or pass);
+ * - when every blocking metric is decided (regression, pass or improvement: isDecided);
  * - at the first checkpoint, when no undecided blocking metric could still pass by
  *   the last checkpoint: even with a true shift of zero, the upper half of its
  *   interval (shrinking with √n) would still reach Δ.
@@ -60,7 +70,7 @@ export function earlyStop(
 ): StopDecision {
   if (isFinalCheckpoint(pairs, checkpoints)) return { stop: true, reason: 'last-checkpoint' };
 
-  const undecided = blocking.filter((m) => m.verdict !== 'regression' && m.verdict !== 'pass');
+  const undecided = blocking.filter((m) => !isDecided(m.verdict));
   if (undecided.length === 0) return { stop: true, reason: 'all-decided' };
 
   const first = checkpoints[0] ?? 0;

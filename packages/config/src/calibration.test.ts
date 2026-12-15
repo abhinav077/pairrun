@@ -58,7 +58,7 @@ describe('calibration: (E9)', () => {
       expect.stringMatching(/^calibration\.extra: is an unknown key/),
     ]);
     expect(() => parseConfig(`${BASE}calibration:\n  date: "2026-12-15"\n`)).toThrow(
-      /calibration\.comparisons: is required/,
+      /calibration\.comparisons is required/,
     );
   });
 });

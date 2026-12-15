@@ -962,7 +962,7 @@ function readCalibration(r: Reader, entry: Entry | undefined): CalibrationInfo |
   const fields = r.mapping(entry, CALIBRATION_KEYS, example);
   if (fields === undefined) return undefined;
   const need = (key: (typeof CALIBRATION_KEYS)[number]): Entry | undefined =>
-    r.required(fields, entry, key, `is required (calibrate-report --write writes it)`);
+    r.required(fields, entry, key, 'is required (calibrate-report --write writes it)');
   const dateEntry = need('date');
   const comparisonsEntry = need('comparisons');
   const fingerprintEntry = need('fingerprint');

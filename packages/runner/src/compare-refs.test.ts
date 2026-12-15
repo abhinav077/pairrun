@@ -10,11 +10,13 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
+import { parseConfig } from '@pairrun/config';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
   compareRefs,
   comparisonProbe,
+  noiseFromTip,
   probeNotes,
   processStart,
   takeLock,
@@ -72,6 +74,64 @@ const STRAY_SETUP = `${TEST_API}
 test('log in', async () => {
   void Promise.reject(new Error('the login forgot an await'));
   await new Promise((done) => setTimeout(done, 100));
+});
+`;
+
+// B3b and B1b: a login that leaves a value in IndexedDB (and a file in OPFS, which can't be
+// kept), and a flow that needs the value back and finds the page by its data-test attribute.
+const STATE_SERVER = `import { createServer } from 'node:http';
+createServer((request, response) => {
+  if (request.url === '/healthz') return response.end('ok');
+  response.setHeader('content-type', 'text/html');
+  response.end('<!doctype html><title>Tiny</title><h1 data-test="greeting">Hello</h1>');
+}).listen(Number(process.env.PORT));
+`;
+
+const STATE_SETUP = `${TEST_API}
+test('log in', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(async () => {
+    await new Promise((done, fail) => {
+      const open = indexedDB.open('pairrun-test', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('kv');
+      open.onerror = () => fail(open.error);
+      open.onsuccess = () => {
+        const write = open.result.transaction('kv', 'readwrite');
+        write.objectStore('kv').put('logged in', 'session');
+        write.onerror = () => fail(write.error);
+        write.oncomplete = () => {
+          open.result.close();
+          done();
+        };
+      };
+    });
+    const root = await navigator.storage.getDirectory();
+    await root.getFileHandle('data.sqlite', { create: true });
+  });
+});
+`;
+
+const STATE_FLOW = `${TEST_API}
+test('state', async ({ page }) => {
+  await page.goto('/');
+  const session = await page.evaluate(
+    () =>
+      new Promise((done, fail) => {
+        const open = indexedDB.open('pairrun-test', 1);
+        open.onupgradeneeded = () => open.result.createObjectStore('kv');
+        open.onerror = () => fail(open.error);
+        open.onsuccess = () => {
+          const read = open.result.transaction('kv').objectStore('kv').get('session');
+          read.onerror = () => fail(read.error);
+          read.onsuccess = () => {
+            open.result.close();
+            done(read.result ?? null);
+          };
+        };
+      }),
+  );
+  if (session !== 'logged in') throw new Error('IndexedDB was not restored: ' + String(session));
+  await page.getByTestId('greeting').waitFor({ timeout: 5000 });
 });
 `;
 
@@ -160,6 +220,18 @@ beforeAll(() => {
   // A build that takes a minute, to stop with Ctrl-C.
   branch('slow-build', 'main', {
     'pairrun.yml': config({ build: 'node -e "setTimeout(() => {}, 60000)"' }),
+  });
+  // A login kept in IndexedDB, and a custom test-id attribute.
+  branch('browser-state', 'main', {
+    'pairrun.yml': `${config({ setup: 'perf/login.setup.mjs', flow: 'perf/state.spec.mjs' })}test_id_attribute: data-test\n`,
+    'server.mjs': STATE_SERVER,
+    'perf/login.setup.mjs': STATE_SETUP,
+    'perf/state.spec.mjs': STATE_FLOW,
+  });
+  // A PR that branched before main was calibrated (G6b).
+  branch('old-pr', 'main', { 'notes.txt': 'a change\n' });
+  branch('calibrated', 'main', {
+    'pairrun.yml': `${CONFIG}noise:\n  /:\n    lcp: "6.1%"\n`,
   });
   git('switch', '--quiet', 'main');
 });
@@ -298,6 +370,44 @@ describe('compareRefs', () => {
     expect(readdirSync(workDir())).toEqual([]);
   }, 120_000);
 
+  it("keeps the login's IndexedDB for every run, notes OPFS, and uses test_id_attribute", async () => {
+    const lines: string[] = [];
+    const result = await compareRefs({
+      ...options('browser-state', 'browser-state'),
+      log: (line) => lines.push(line),
+    });
+    expect(result.kind).toBe('compared');
+    if (result.kind !== 'compared') return;
+    expect(result.config.testIdAttribute).toBe('data-test');
+    expect(result.comparison.flows.map((flow) => [flow.name, flow.status])).toEqual([
+      ['state', 'measured'],
+    ]);
+    const failures = result.comparison.runs.flatMap((run) =>
+      run.failure === undefined ? [] : [run.failure.message],
+    );
+    expect(failures).toEqual([]);
+    for (const side of ['base', 'pr']) {
+      expect(lines).toContain(
+        `pairrun: note: ${side}: the login left data in the browser's private file system (OPFS), which pairrun can't keep between runs: set that data up in each flow instead`,
+      );
+    }
+    expect(readdirSync(workDir())).toEqual([]);
+  }, 120_000);
+
+  it("uses the base branch's newest noise: block for a PR that branched before it (G6b)", async () => {
+    const lines: string[] = [];
+    const result = await compareRefs({
+      ...options('calibrated', 'old-pr'),
+      log: (line) => lines.push(line),
+    });
+    expect(result.configFrom).toBe('base');
+    expect(result.config.noise).toEqual({ '/': { lcp: 6.1 } });
+    expect(lines).toContain(
+      "pairrun: noise: from calibrated's newest commit (calibrated after this PR branched); the rest of pairrun.yml from the merge base",
+    );
+    expect(readdirSync(workDir())).toEqual([]);
+  }, 120_000);
+
   it('stops on Ctrl-C without calling it a failure, and cleans up once the stage stopped', async () => {
     const stop = new AbortController();
     const lines: string[] = [];
@@ -409,5 +519,34 @@ describe('comparisonProbe', () => {
 
   it('is undefined when the app has no database', () => {
     expect(comparisonProbe(undefined, undefined)).toBeUndefined();
+  });
+});
+
+describe('noiseFromTip (G6b)', () => {
+  const BASE = `${CONFIG}noise:\n  /:\n    lcp: "5%"\n`;
+  const fromTip = (tip: string | undefined) =>
+    noiseFromTip(parseConfig(BASE), tip, 'pairrun.yml', 'origin/main');
+
+  it('takes only noise: from the tip, and says so', () => {
+    const tip = `${CONFIG.replace('/healthz', '/ready')}blocking: on\nnoise:\n  /:\n    lcp: "7%"\n`;
+    const { config, note } = fromTip(tip);
+    expect(config.noise).toEqual({ '/': { lcp: 7 } });
+    // Everything else stays as the merge base has it.
+    expect(config.app.ready).toBe('/healthz');
+    expect(config.blocking).toBe(false);
+    expect(note).toMatch(/^noise: from origin\/main's newest commit/);
+  });
+
+  it('changes nothing, quietly, when the tip has the same noise: block', () => {
+    expect(fromTip(BASE)).toEqual({ config: parseConfig(BASE) });
+  });
+
+  it("keeps the merge base's noise: when the tip's file is missing or broken", () => {
+    const missing = fromTip(undefined);
+    expect(missing.config.noise).toEqual({ '/': { lcp: 5 } });
+    expect(missing.note).toMatch(/origin\/main's newest commit has no pairrun\.yml/);
+    const broken = fromTip('version: 2\n');
+    expect(broken.config.noise).toEqual({ '/': { lcp: 5 } });
+    expect(broken.note).toMatch(/can't be read, so noise: comes from the merge base/);
   });
 });

@@ -58,7 +58,10 @@ inputs:
     description: "quick (counts only, a few minutes) or full. Default: pairrun.yml's run.mode; quick on the PR that adds pairrun. warm (C1b): on the default branch, build the pr commit (default: this run's commit) and record which files each flow loads, into the caches every PR reads."
     default: ''
   pairs:
-    description: 'Base/PR pairs (in quick mode: runs per side). Default: pairrun chooses.'
+    description: 'A fixed number of base/PR pairs (in quick mode: runs per side). Default: pairrun looks at the results after 20, 30 and 40 pairs (16 and 24 on private repositories) and stops as soon as every blocking metric is decided.'
+    default: ''
+  job-timeout-minutes:
+    description: "The job's timeout-minutes. pairrun then stops at the last checkpoint that ends its run at least 10 minutes before it, leaving time for setting up and uploading. Default: no time cap."
     default: ''
   memory:
     description: Run the memory check after a full run (true or false).
@@ -267,6 +270,8 @@ runs:
         PR: ${{ steps.refs.outputs.pr }}
         MODE: ${{ steps.refs.outputs.mode }}
         PAIRS: ${{ inputs.pairs }}
+        JOB_TIMEOUT: ${{ inputs.job-timeout-minutes }}
+        PRIVATE_REPO: ${{ github.event.repository.private }}
         MEMORY: ${{ inputs.memory }}
         CACHE: ${{ inputs.cache }}
         APP_MODE: ${{ steps.install.outputs.mode }}
@@ -304,6 +309,17 @@ runs:
         fi
         if [ -n "$MODE" ]; then args+=("--$MODE"); fi
         if [ -n "$PAIRS" ]; then args+=(--pairs "$PAIRS"); fi
+        # E7e: a private repository's 2-CPU machine has its own checkpoints.
+        if [ "${PRIVATE_REPO:-}" = true ]; then args+=(--private); fi
+        # E7d: 10 minutes of the job's time are kept for setting up and uploading.
+        if [ -n "$JOB_TIMEOUT" ]; then
+          if ! [[ "$JOB_TIMEOUT" =~ ^[0-9]+$ ]]; then
+            echo "::error::job-timeout-minutes must be a whole number of minutes, got '$JOB_TIMEOUT'"
+            exit 1
+          fi
+          budget=$(( JOB_TIMEOUT > 15 ? JOB_TIMEOUT - 10 : 5 ))
+          args+=(--time-budget "$budget")
+        fi
         if [ "$MEMORY" = false ]; then args+=(--no-memory); fi
         if [ "$ALL_FLOWS" = true ] && [ "${URLS:-}" != true ]; then args+=(--all-flows); fi
         if [ "$CACHE" = true ] && [ "${URLS:-}" != true ]; then

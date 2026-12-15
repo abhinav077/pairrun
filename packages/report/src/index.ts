@@ -13,6 +13,8 @@ export {
   type ComparedCommits,
   type ComparedUrls,
   type GithubContext,
+  type RunStop,
+  stopWords,
 } from './comment.js';
 export { problemIcon, problems, summaryLine, type Problem } from './problems.js';
 export {

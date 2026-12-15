@@ -19,7 +19,10 @@ import {
   analyzeComparison,
   appFailureAnalysis,
   attachCauses,
+  checkpointDecision,
+  CHECKPOINTS,
   DEFAULT_PAIRS,
+  noiseTooHighNote,
   median,
   notRunAnalysis,
   parseDiff,
@@ -52,6 +55,8 @@ import {
   QUICK_RUNS,
   studyLabel,
   takeSecrets,
+  type CheckpointChoice,
+  type CheckpointEvent,
   type ComparisonResult,
   type MemoryRunRecord,
   type RunMode,
@@ -90,6 +95,10 @@ interface CommonArgs {
   readonly memory: boolean;
   /** `--github`: line notes, the summary page and step outputs on GitHub Actions (G12). */
   readonly github: boolean;
+  /** `--time-budget`, in minutes (E7d): a full run stops at the checkpoint that keeps it inside. */
+  readonly timeBudgetMinutes?: number;
+  /** `--private`: the repository is private, so its checkpoints are 16 and 24 (E7e). */
+  readonly privateRepo: boolean;
 }
 
 /** Two running copies of the app (J4). */
@@ -159,8 +168,15 @@ Options:
   --quick            quick mode: ${String(QUICK_RUNS)} runs per side, counts only (requests, errors,
                      bytes, new domains); no timing verdicts. Takes minutes
   --full             a full run, even if pairrun.yml says run.mode: quick
-  --pairs <n>        number of base/PR pairs (default ${String(DEFAULT_PAIRS)}; with --quick, runs
-                     per side, 1 to ${String(QUICK_RUNS)}, default ${String(QUICK_RUNS)})
+  --pairs <n>        a fixed number of base/PR pairs (with --quick, runs per side,
+                     1 to ${String(QUICK_RUNS)}, default ${String(QUICK_RUNS)}). Without it pairrun looks at the
+                     results after ${listAnd(CHECKPOINTS.public)} pairs and stops as soon as every
+                     blocking metric is decided
+  --time-budget <minutes>
+                     stop at the last checkpoint that keeps the whole run,
+                     builds included, inside this many minutes
+  --private          a private repository's machine: checkpoints at ${listAnd(CHECKPOINTS.private)}
+                     pairs (the Action passes it)
   --no-memory        skip the memory check: after a full run, pairrun loops one
                      flow ${String(MEMORY_LOOPS)} times in one page, ${String(MEMORY_RUNS)} runs per side, to catch
                      memory that keeps growing (warns only)
@@ -199,6 +215,8 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         json: { type: 'boolean' },
         'no-memory': { type: 'boolean' },
         github: { type: 'boolean' },
+        'time-budget': { type: 'string' },
+        private: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
       strict: true,
@@ -234,8 +252,16 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
       }
     }
   }
+  const budget = v['time-budget'] === undefined ? undefined : Number(v['time-budget']);
+  if (budget !== undefined && !(Number.isFinite(budget) && budget > 0 && budget <= 24 * 60)) {
+    throw new ConfigError(
+      `--time-budget is in minutes: a number above 0, at most 1440, got "${v['time-budget'] ?? ''}"`,
+    );
+  }
   const common = {
     ...(pairs === undefined ? {} : { pairs }),
+    ...(budget === undefined ? {} : { timeBudgetMinutes: budget }),
+    privateRepo: v.private === true,
     ...(runMode === undefined ? {} : { runMode }),
     json: v.json === true,
     outDir: v.out ?? '.pairrun',
@@ -349,9 +375,13 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
   const baseUrl = hideCredentials(args.baseUrl);
   const prUrl = hideCredentials(args.prUrl);
   const runMode = args.runMode ?? 'full';
-  const pairs = args.pairs ?? (runMode === 'quick' ? QUICK_RUNS : DEFAULT_PAIRS);
+  const seed = `${args.baseUrl} ${args.prUrl}`;
+  const checkpoints = runMode === 'full' ? checkpointPlan(args, started) : undefined;
+  const pairs =
+    args.pairs ?? (runMode === 'quick' ? QUICK_RUNS : (checkpoints?.at.at(-1) ?? DEFAULT_PAIRS));
+  let plan = { mode: runMode, pairs: checkpoints?.at[0] ?? pairs };
   io.stderr(
-    `pairrun: ${runMode === 'quick' ? `quick mode, ${String(pairs)} runs per side` : `${String(pairs)} pairs`}, base ${baseUrl} vs PR ${prUrl}\n`,
+    `pairrun: ${runMode === 'quick' ? `quick mode, ${String(pairs)} runs per side` : pairsWords(plan.pairs, checkpoints?.at)}, base ${baseUrl} vs PR ${prUrl}\n`,
   );
   const result = await compareUrls({
     baseUrl: args.baseUrl,
@@ -361,15 +391,29 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     mode: runMode,
     allow: args.allow,
     outDir: dir,
-    onRun: progress(io, () => ({ mode: runMode, pairs })),
+    ...(checkpoints === undefined
+      ? {}
+      : {
+          checkpoints: {
+            ...checkpoints,
+            decide: (soFar: ComparisonResult) =>
+              decideAt(soFar, checkpoints.at, { seed, runMode: 'full' }),
+            onCheckpoint: checkpointProgress(io, (next) => {
+              plan = { ...plan, pairs: next };
+            }),
+          },
+        }),
+    onRun: progress(io, () => plan),
     memory: args.memory,
     onMemoryRun: memoryProgress(io),
     ...(signal === undefined ? {} : { signal }),
   });
-  const analyzed = analyzeRuns(result, `${args.baseUrl} ${args.prUrl}`, runMode);
+  const analyzed = analyzeRuns(result, seed, runMode, undefined, undefined, stoppedEarly(result));
   const { dropPairs } = analyzed;
   // Two URLs have no diff: only what got slower (F9) is added, no causes.
-  const analysis = attachCauses(analyzed.analysis, { evidence: evidenceByFlow(result.runs) });
+  const analysis = attachCauses(withStopNote(analyzed.analysis, result), {
+    evidence: evidenceByFlow(result.runs),
+  });
   const durationMs = Date.now() - started;
   const json = {
     schema: RESULT_SCHEMA,
@@ -379,6 +423,7 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     prUrl,
     flowFile: args.flowFile,
     pairs: result.pairs,
+    ...(result.stop === undefined ? {} : { stop: result.stop }),
     browser: result.browser,
     durationMs,
     ...analysisJson(analysis),
@@ -387,6 +432,7 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
   const rawPath = shownPath(args, saveResult(dir, json));
   const context: CommentContext = {
     pairs: result.pairs,
+    ...(result.stop === undefined ? {} : { stop: result.stop }),
     browser: result.browser,
     durationMs,
     rawPath,
@@ -406,6 +452,8 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   };
   // I5: the repository's secrets, taken out of pairrun's own environment first.
   const secrets = takeSecrets(process.env);
+  // Used only when the run turns out to be full (pairrun.yml may say quick).
+  const checkpoints = checkpointPlan(args, started);
   const result = await compareRefs({
     cwd: process.cwd(),
     secrets,
@@ -418,6 +466,23 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     onPlan: (planned) => {
       plan = planned;
     },
+    ...(checkpoints === undefined
+      ? {}
+      : {
+          checkpoints: {
+            ...checkpoints,
+            decide: (soFar, { config, baseSha, prSha }) =>
+              decideAt(soFar, checkpoints.at, {
+                seed: `${baseSha} ${prSha}`,
+                runMode: 'full',
+                floors: floorsFrom(config.thresholds),
+                noise: noiseFrom(config.noise),
+              }),
+            onCheckpoint: checkpointProgress(io, (next) => {
+              plan = { ...plan, pairs: next };
+            }),
+          },
+        }),
     outDir: dir,
     keepWorktrees: args.keep,
     study: args.study,
@@ -498,10 +563,15 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     result.mode,
     floorsFrom(result.config.thresholds),
     noiseFrom(result.config.noise),
+    stoppedEarly(comparison),
   );
   const { dropPairs } = analyzed;
   const diff = result.diff === undefined ? undefined : parseDiff(result.diff);
-  const analysis = attachCauses(withProbeNote(analyzed.analysis, result.databaseProbe), {
+  const withNotes = withStopNote(
+    withProbeNote(analyzed.analysis, result.databaseProbe),
+    comparison,
+  );
+  const analysis = attachCauses(withNotes, {
     ...(diff === undefined ? {} : { diff }),
     appDir: result.appDir,
     evidence: evidenceByFlow(comparison.runs),
@@ -514,6 +584,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   const json = {
     ...setup,
     pairs: comparison.pairs,
+    ...(comparison.stop === undefined ? {} : { stop: comparison.stop }),
     browser: result.browser,
     durationMs,
     ...(medianResetMs === undefined ? {} : { medianResetMs }),
@@ -524,6 +595,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   const rawPath = shownPath(args, saveResult(dir, json));
   const context: CommentContext = {
     pairs: comparison.pairs,
+    ...(comparison.stop === undefined ? {} : { stop: comparison.stop }),
     browser: result.browser,
     durationMs,
     rawPath,
@@ -565,6 +637,7 @@ export function analyzeRuns(
   runMode: RunMode,
   floors?: Partial<Record<TimingMetricName, number>>,
   noise?: AnalyzeComparisonOptions['noise'],
+  interim = false,
 ): {
   readonly analysis: ComparisonAnalysis;
   readonly dropPairs: readonly { readonly flow: string; readonly pair: number }[];
@@ -596,8 +669,112 @@ export function analyzeRuns(
     ...(result.memory === undefined ? {} : { memory: result.memory }),
     ...(floors === undefined ? {} : { floors }),
     ...(noise === undefined ? {} : { noise }),
+    ...(interim ? { interim } : {}),
   });
   return { analysis, dropPairs };
+}
+
+/**
+ * The checkpoints of a full run whose number of pairs wasn't fixed (E7b, E8): public or private,
+ * and the time budget's end (E7d). undefined with `--pairs`.
+ */
+export function checkpointPlan(
+  args: Pick<CommonArgs, 'pairs' | 'privateRepo' | 'timeBudgetMinutes'>,
+  started: number,
+): { readonly at: readonly number[]; readonly deadline?: number } | undefined {
+  if (args.pairs !== undefined) return undefined;
+  const at = CHECKPOINTS[args.privateRepo ? 'private' : 'public'];
+  return {
+    at,
+    ...(args.timeBudgetMinutes === undefined
+      ? {}
+      : { deadline: started + args.timeBudgetMinutes * 60_000 }),
+  };
+}
+
+/**
+ * The decision at a checkpoint before the last (E7b): the pairs so far, analysed as the final
+ * analysis would (same seed, thresholds and calibration, speed checks so far) but with the
+ * interim rule, then `checkpointDecision`.
+ */
+export function decideAt(
+  soFar: ComparisonResult,
+  at: readonly number[],
+  how: {
+    readonly seed: string;
+    readonly runMode: RunMode;
+    readonly floors?: Partial<Record<TimingMetricName, number>>;
+    readonly noise?: AnalyzeComparisonOptions['noise'];
+  },
+): CheckpointChoice {
+  const { analysis } = analyzeRuns(soFar, how.seed, how.runMode, how.floors, how.noise, true);
+  const decision = checkpointDecision(analysis, soFar.pairs, at);
+  // The runner asks only before the last checkpoint, which it handles itself.
+  if (!decision.stop || decision.reason === 'last-checkpoint') {
+    return { stop: false, undecided: decision.undecided };
+  }
+  return { stop: true, reason: decision.reason, undecided: decision.undecided };
+}
+
+/** True when a run with checkpoints stopped before its last one: its verdicts are interim (E7c). */
+export function stoppedEarly(result: Pick<ComparisonResult, 'stop'>): boolean {
+  return result.stop !== undefined && result.stop.reason !== 'last-checkpoint';
+}
+
+/** The analysis, with the "too noisy today" note when the run stopped for that (E7c). */
+function withStopNote(
+  analysis: ComparisonAnalysis,
+  result: Pick<ComparisonResult, 'stop' | 'pairs'>,
+): ComparisonAnalysis {
+  const { stop } = result;
+  if (stop?.reason !== 'noise-too-high' || stop.undecided.length === 0) return analysis;
+  const last = stop.checkpoints.at(-1) ?? result.pairs;
+  return {
+    ...analysis,
+    notes: [...analysis.notes, noiseTooHighNote(result.pairs, stop.undecided, last)],
+  };
+}
+
+/** "20 pairs (30 or 40 if still unclear)", or "20 pairs" without more checkpoints. */
+function pairsWords(first: number, at: readonly number[] | undefined): string {
+  const more = (at ?? []).filter((n) => n > first).map(String);
+  if (more.length === 0) return `${String(first)} pairs`;
+  const or =
+    more.length === 1 ? more[0] : `${more.slice(0, -1).join(', ')} or ${more.at(-1) ?? ''}`;
+  return `${String(first)} pairs (${or ?? ''} if still unclear)`;
+}
+
+/** "20, 30 and 40". */
+function listAnd(items: readonly number[]): string {
+  const words = items.map(String);
+  return words.length <= 1
+    ? words.join('')
+    : `${words.slice(0, -1).join(', ')} and ${words.at(-1) ?? ''}`;
+}
+
+/** A progress line per checkpoint (E7b); `goOn` gets the next checkpoint when the run goes on. */
+function checkpointProgress(
+  io: CompareIo,
+  goOn: (next: number) => void,
+): (event: CheckpointEvent) => void {
+  return (event) => {
+    const open = event.undecided.length;
+    const still = `${String(open)} blocking metric${open === 1 ? '' : 's'} still open`;
+    let line: string;
+    if (event.next !== undefined) {
+      goOn(event.next);
+      line = `${still}, going on to ${String(event.next)}`;
+    } else {
+      line = {
+        'all-decided': 'every blocking metric decided, stopping',
+        'noise-too-high': `${still}, too noisy to decide even with more pairs, stopping`,
+        'last-checkpoint': 'last checkpoint, stopping',
+        'time-cap': `${still}, but more pairs wouldn't fit in the time budget, stopping`,
+        'nothing-to-decide': 'no blocking metric to decide, stopping',
+      }[event.reason ?? 'last-checkpoint'];
+    }
+    io.stderr(`pairrun: checkpoint ${String(event.pairs)} pairs: ${line}\n`);
+  };
 }
 
 /** pairrun.yml's `thresholds` (lowercase names) as the analysis's floors. */

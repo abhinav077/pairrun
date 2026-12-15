@@ -13,6 +13,7 @@ import {
   formatChange,
   formatComment,
   formatValue,
+  stopWords,
   type CommentContext,
 } from './index.js';
 
@@ -824,5 +825,50 @@ describe('causes and diagnostics (M9)', () => {
     expect(text).not.toContain('📍');
     expect(text).not.toContain('🖼️');
     expect(text).not.toContain('Screenshots');
+  });
+});
+
+describe('how many pairs ran, and why (G2b)', () => {
+  const stop = (
+    reason: NonNullable<CommentContext['stop']>['reason'],
+    checkedAt: number[],
+  ): NonNullable<CommentContext['stop']> => ({
+    reason,
+    checkedAt,
+    checkpoints: [20, 30, 40],
+    undecided: [],
+  });
+
+  it('says where a run with checkpoints stopped and why', () => {
+    expect(stopWords(stop('all-decided', [20]), 0)).toBe(
+      ' (checked at 20: every blocking metric decided)',
+    );
+    expect(stopWords(stop('last-checkpoint', [20, 30, 40]), 0)).toBe(
+      ' (checked at 20, 30 and 40: still unclear at 20 and 30)',
+    );
+    expect(stopWords(stop('noise-too-high', [20]), 0)).toBe(
+      " (checked at 20: too noisy today, more pairs wouldn't decide)",
+    );
+    expect(stopWords(stop('time-cap', [20, 30]), 1_920_000)).toBe(
+      ' (checked at 20 and 30: stopped there to stay within the time budget (this run took 32 min))',
+    );
+    expect(stopWords(stop('nothing-to-decide', [20]), 0)).toBe(
+      ' (checked at 20: no blocking metric to decide)',
+    );
+    expect(stopWords(undefined, 0)).toBe('');
+  });
+
+  it('puts it in "How this was measured"', () => {
+    const analysis = analysisWith({ results: [lcp({ verdict: 'pass' })], outcome: 'pass' });
+    const comment = formatComment(analysis, {
+      ...context,
+      pairs: 30,
+      stop: stop('all-decided', [20, 30]),
+    });
+    expect(comment).toContain(
+      '30 pairs (checked at 20 and 30: every blocking metric decided), alternating (base, PR, PR, base…)',
+    );
+    // A fixed count (--pairs) says only the number.
+    expect(formatComment(analysis, context)).toContain('20 pairs, alternating');
   });
 });

@@ -8,6 +8,7 @@ import {
   unsettledSteps,
   type SampleRun,
 } from './index.js';
+import { renamedFiles, withRenamedFiles } from './renamed-files.js';
 
 type RequestSpec = string | (Partial<RequestCount> & { key: string });
 
@@ -119,6 +120,20 @@ describe('networkFindings', () => {
       expect(
         networkFindings('home', base, pr).map((f) => `${f.type} ${f.subject} ${f.pr}`),
       ).toEqual(['more-requests GET /assets/:hash.js 2×']);
+    });
+
+    it('keeps render-blocking bytes when renamed files merge under the shared name', () => {
+      const base = thrice(step('open home', ['GET /assets/index-CdetdTyj.css']));
+      const pr = thrice(
+        step('open home', [
+          { key: 'GET /assets/index-BbogTimy.css', blockingBytes: 40_000 },
+          { key: 'GET /assets/index-RaynaAmq.css', blockingBytes: 30_000 },
+        ]),
+      );
+      const merged = withRenamedFiles(pr, renamedFiles(base, pr))[0]?.steps?.[0]?.requests;
+      expect(merged).toEqual([
+        expect.objectContaining({ key: 'GET /assets/:hash.css', count: 2, blockingBytes: 70_000 }),
+      ]);
     });
   });
 

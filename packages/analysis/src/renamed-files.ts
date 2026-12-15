@@ -89,6 +89,8 @@ function renameStep(step: StepNetwork, renamed: Map<string, string>): StepNetwor
       if (list.length === 1 && list[0] !== undefined) return { ...list[0], key };
       const answered = list.filter((r) => r.cacheable === true);
       const host = list[0]?.host;
+      // Added up, as the probe does for requests under one key (D2.6, M19).
+      const blockingBytes = list.reduce((sum, r) => sum + (r.blockingBytes ?? 0), 0);
       return {
         key,
         count: list.reduce((sum, r) => sum + r.count, 0),
@@ -98,6 +100,7 @@ function renameStep(step: StepNetwork, renamed: Map<string, string>): StepNetwor
         ...(host === undefined ? {} : { host }),
         ...(answered.length > 0 ? { cacheable: true as const } : {}),
         ...(list.some((r) => r.uncompressed === true) ? { uncompressed: true as const } : {}),
+        ...(blockingBytes > 0 ? { blockingBytes } : {}),
         ...(answered.length > 0 && answered.every((r) => r.cacheControl === true)
           ? { cacheControl: true as const }
           : {}),

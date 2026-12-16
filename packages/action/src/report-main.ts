@@ -9,7 +9,6 @@
  */
 
 import { appendFileSync, readFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
 
 import {
   reportFirstPr,
@@ -230,19 +229,4 @@ function nonEmpty(text: string | undefined): string | undefined {
 
 function oneLine(text: string): string {
   return text.replace(/[\r\n]+/g, ' ');
-}
-
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const run = process.argv[2] === 'first-pr' ? firstPrMain : reportMain;
-  run(process.env, (line) => {
-    process.stdout.write(`${line}\n`);
-  }).then(
-    (code) => {
-      process.exitCode = code;
-    },
-    (error: unknown) => {
-      process.stderr.write(`pairrun report: ${String(error)}\n`);
-      process.exitCode = 1;
-    },
-  );
 }

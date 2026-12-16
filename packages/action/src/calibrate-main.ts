@@ -13,7 +13,6 @@
 
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { posix } from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 import { openCalibrationPr, type CalibrationPrOutcome } from './calibrate-workflow.js';
 import { restApi } from './report-main.js';
@@ -110,18 +109,4 @@ function nonEmpty(value: string | undefined): string | undefined {
 
 function oneLine(text: string): string {
   return text.replaceAll(/[\r\n]+/g, ' ').slice(0, 1000);
-}
-
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  calibrateMain(process.env, (line) => {
-    process.stdout.write(`${line}\n`);
-  }).then(
-    (code) => {
-      process.exitCode = code;
-    },
-    (error: unknown) => {
-      process.stdout.write(`::error title=pairrun calibration::${String(error)}\n`);
-      process.exitCode = 1;
-    },
-  );
 }

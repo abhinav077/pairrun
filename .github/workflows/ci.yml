@@ -1087,6 +1087,9 @@ jobs:
           [ -n "$shot" ] && [ -s "$shot" ]
           case "$shot" in "$RUNNER_TEMP/doctor-files/"*) ;; *) echo "not in the --out folder"; exit 1 ;; esac
           grep --quiet "Files from the trial run (screenshots, logs, results): $RUNNER_TEMP/doctor-files" doctor.txt
+          # A6b: the kept folder also has the run log and doctor's result.
+          [ -s "$RUNNER_TEMP/doctor-files/doctor-log.txt" ]
+          node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!r.finished || !r.problems.some((p) => p.code === "PR040")) process.exit(1)' "$RUNNER_TEMP/doctor-files/doctor-result.json"
       - name: Nothing is left behind
         if: always()
         run: |

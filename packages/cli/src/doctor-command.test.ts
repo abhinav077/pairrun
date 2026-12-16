@@ -1,11 +1,19 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { parseDoctorArgs, runDoctor, snapshotCommit, staticChecks } from './doctor-command.js';
+import {
+  parseDoctorArgs,
+  runDoctor,
+  snapshotCommit,
+  staticChecks,
+  TRIAL_LOG,
+  TRIAL_RESULT,
+  writeTrialFiles,
+} from './doctor-command.js';
 import { CODES } from './doctor/codes.js';
 
 const dirs: string[] = [];
@@ -119,6 +127,47 @@ describe('pairrun doctor --out (A6b)', () => {
       runDoctor({ configFile: 'pairrun.yml', run: true, out: 'old' }, quiet),
     ).rejects.toThrow("--out old isn't empty: give a new or empty folder");
     expect(printed).toEqual([]);
+  });
+
+  it('keeps a run log and a result file next to the screenshots', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pairrun-doctor-files-'));
+    try {
+      writeTrialFiles(dir, ['building base', 'flow "login" failed'], {
+        problems: [{ code: 'PR040', detail: '"login" fails: timeout (screenshot: /x/a.png)' }],
+        passed: ['the app builds, starts and seeds'],
+      });
+      expect(readFileSync(join(dir, TRIAL_LOG), 'utf8')).toBe(
+        'building base\nflow "login" failed\n',
+      );
+      expect(JSON.parse(readFileSync(join(dir, TRIAL_RESULT), 'utf8'))).toEqual({
+        finished: true,
+        problems: [
+          {
+            code: 'PR040',
+            severity: CODES.PR040.severity,
+            detail: '"login" fails: timeout (screenshot: /x/a.png)',
+          },
+        ],
+        passed: ['the app builds, starts and seeds'],
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('says the trial run did not finish when it stopped with an error', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pairrun-doctor-files-'));
+    try {
+      writeTrialFiles(dir, ['building base'], undefined);
+      expect(JSON.parse(readFileSync(join(dir, TRIAL_RESULT), 'utf8'))).toEqual({
+        finished: false,
+        problems: [],
+        passed: [],
+      });
+      expect(readFileSync(join(dir, TRIAL_LOG), 'utf8')).toBe('building base\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

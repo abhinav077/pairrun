@@ -1,0 +1,66 @@
+# Settings for real apps
+
+Most apps need only what `pairrun init` writes. These settings are for apps with more moving parts: a seed that talks to the running app, services besides the database, a login that keeps data in the browser, or test ids on another attribute. The [README](../README.md#pairrunyml) shows a whole `pairrun.yml`; editors autocomplete every key from [the JSON Schema](../schema/pairrun.schema.json).
+
+## The seed and `$PORT`
+
+`app.start` must listen on the port pairrun gives it in `$PORT`. `app.seed` runs once the app answers `app.ready`, with the same `$PORT`, so it can fill the app through its own API:
+
+```yaml
+app:
+  start: npm start
+  seed: curl --fail -X POST "localhost:$PORT/api/demo-data"
+```
+
+The seed runs once per side, before the first run. The database is then saved and put back before every run (see below), so the seed's data is there for each run without seeding again.
+
+## Resetting services between runs (`app.reset`)
+
+pairrun puts Postgres back to the seeded state before every run, so a run that adds rows can't slow down the next one. Other services in `app.services` (or `app.compose`) keep their state unless you give them a command:
+
+```yaml
+app:
+  services: docker-compose.db.yml
+  reset:
+    redis: redis-cli FLUSHALL
+```
+
+- The key is the service's name in the Compose file; the value is a shell command run inside that service's container (`sh -c`), for the side being measured.
+- It runs before every run (warm-up, timing, diagnostic and memory runs), while the app is paused, right after the database reset. It has 30 seconds.
+- A command that fails stops that side with "the reset of redis failed" and the command's last output lines. It's never reported as a slowdown.
+- It can't name the app's own service or the Postgres service (`app.database.service`), which is already reset. With plain commands it needs `app.services`.
+- **Keep the login sessions.** If the app keeps login sessions in that service (common with Redis), `FLUSHALL` also deletes the saved login, and every flow after the first lands on the login page. Delete only what a run changes instead, for example cache keys: `redis-cli --scan --pattern 'cache:*' | xargs -r redis-cli DEL`.
+- `pairrun doctor` warns (PR016) about a stateful service with no reset.
+
+## Saved login (`auth.setup`)
+
+`auth.setup` names a Playwright file that logs in. pairrun runs it once per side and saves the browser's state; every run of every flow starts from it.
+
+- Saved: cookies, localStorage and **IndexedDB** (apps that keep their session or data there, like many offline-first apps, stay logged in).
+- Not saved: the browser's private file system (OPFS). Playwright can't save it. pairrun says so after logging in when the app used it; flows that need that data must set it up themselves.
+- sessionStorage isn't saved either: it belongs to one tab.
+
+## Test ids (`test_id_attribute`)
+
+If your Playwright config sets `testIdAttribute`, say the same in `pairrun.yml`, so `getByTestId` finds the same elements in flows and in `auth.setup`:
+
+```yaml
+test_id_attribute: data-test
+```
+
+The default is Playwright's `data-testid`. `pairrun init` copies the value from `playwright.config.*` when it's set there. A flow file's own `test.use({ testIdAttribute })` wins for that file.
+
+## Which `pairrun.yml` a pull request uses
+
+A PR's run reads `pairrun.yml` from the commit the PR branched from (its merge base), not from the PR, so a PR can't change what it's measured against or switch blocking off. Two parts come from the target branch's newest commit instead:
+
+- **`noise:` and `calibration:`**, so a calibration merged after a PR branched applies to that PR straight away. The log says "noise: from main's tip (calibrated after this PR branched)". If that commit's `pairrun.yml` is missing or doesn't parse, the merge base's `noise:` stays, with a note.
+- Nothing else moves: `blocking`, thresholds, flows and the app setup stay from the merge base, because they change what runs or what can fail the check.
+
+The first PR that adds `pairrun.yml` uses the PR's own file (there's nothing on the target branch yet).
+
+## When the calibration counts as out of date
+
+The `calibration:` block has a fingerprint of the setup it measured: `pairrun.yml`'s `app`, `flows`, `auth`, `network`, `test_id_attribute` and `run.profile`, plus the contents of every flow file and of `auth.setup`. When those change, the comment adds a ⚠️ line saying the calibration may no longer fit, and the calibrate workflow's next run (on that change, or Mondays) calibrates again.
+
+Files the flows **import** (helpers, page objects, fixtures in other files) aren't in the fingerprint. If you change one of those a lot, run the calibrate workflow by hand (Actions → pairrun calibrate → Run workflow, tick "force").

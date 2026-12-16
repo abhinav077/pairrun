@@ -35,6 +35,10 @@ export interface CommentContext {
   readonly pairs: number;
   /** Where a run with checkpoints stopped, and why (E7b, G2b). Missing for a fixed count. */
   readonly stop?: RunStop;
+  /** The pair count was fixed with `--pairs` (G2b: "25 pairs (fixed with --pairs)"). */
+  readonly pairsFixed?: boolean;
+  /** `--time-budget`, in minutes, when one was set (G2b names it when the run stopped for it). */
+  readonly timeBudgetMinutes?: number;
   readonly browser: string;
   readonly durationMs: number;
   /** Where the raw samples were saved, if they were. */
@@ -736,7 +740,11 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
     const runs =
       analysis.mode === 'quick'
         ? `${plural(context.pairs, 'run')} per side`
-        : `${String(context.pairs)} pairs${stopWords(context.stop, context.durationMs)}`;
+        : `${String(context.pairs)} pairs${
+            context.stop === undefined && context.pairsFixed === true
+              ? ' (fixed with --pairs)'
+              : stopWords(context.stop, context.durationMs, context.timeBudgetMinutes)
+          }`;
     lines.push(
       `${runs}, alternating (base, PR, PR, base…)${where}, one warm-up per side thrown away, fresh browser context every run. Browser: ${escape(context.browser)}.`,
     );
@@ -871,9 +879,14 @@ export function formatChange(result: TimingResult): string {
 
 /**
  * Why a full run did the pairs it did (G2b): " (checked at 20: every blocking metric decided)".
- * Empty for a fixed count (`--pairs`) or results saved before M15.
+ * Empty for a fixed count (`--pairs`) or results saved before M15. `budgetMinutes` is
+ * `--time-budget`, named when the run stopped to stay inside it.
  */
-export function stopWords(stop: RunStop | undefined, durationMs: number): string {
+export function stopWords(
+  stop: RunStop | undefined,
+  durationMs: number,
+  budgetMinutes?: number,
+): string {
   if (stop === undefined) return '';
   const at = `checked at ${joinList(stop.checkedAt.map(String))}`;
   const earlier = stop.checkedAt.slice(0, -1).map(String);
@@ -883,7 +896,10 @@ export function stopWords(stop: RunStop | undefined, durationMs: number): string
     'noise-too-high': "too noisy today, more pairs wouldn't decide",
     'last-checkpoint':
       earlier.length === 0 ? 'the most pairs it runs' : `still unclear at ${joinList(earlier)}`,
-    'time-cap': `stopped there to stay within the time budget (this run took ${String(Math.round(durationMs / 60_000))} min)`,
+    'time-cap':
+      budgetMinutes === undefined
+        ? `stopped there to stay within the time budget (this run took ${String(Math.round(durationMs / 60_000))} min)`
+        : `stopped to stay within the ${String(budgetMinutes)}-minute time budget`,
     'nothing-to-decide': 'no blocking metric to decide',
   }[stop.reason];
   return ` (${at}: ${why})`;

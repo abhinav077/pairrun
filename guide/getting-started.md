@@ -42,7 +42,7 @@ npx pairrun doctor
 
 doctor checks `pairrun.yml` and the files it names, then tries a run: it builds and starts your working tree twice, as a real run would, runs each flow once, and checks that two copies of the same code give the same counts. Each problem comes with a code, a fix and a link to [the list of error codes](errors.md).
 
-`npx pairrun doctor --no-run` does only the quick checks. When the trial run finds a problem, doctor keeps its files (screenshots, logs) and prints where; `--out <dir>` keeps them in a folder you choose, every time, which is handy in CI to upload them.
+`npx pairrun doctor --no-run` does only the quick checks. When the trial run finds a problem, doctor keeps its files (screenshots, logs) and prints where; `--out <dir>` keeps them in a folder you choose, every time, which is handy in CI to upload them. The folder has the screenshots and traces, `doctor-log.txt` (what the trial run printed) and `doctor-result.json` (each problem's code, severity and detail, and what passed).
 
 ## 3. Write a real flow
 

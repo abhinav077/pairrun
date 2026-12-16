@@ -18,7 +18,7 @@ pairrun doesn't always run the same number of pairs. It looks at the results aft
 - **Otherwise it keeps going** to 30, then 40: that's the borderline case, where more pairs can still settle it.
 - **It stops early to stay within its time budget** when the next checkpoint wouldn't fit. The Action takes the job's `timeout-minutes` as `job-timeout-minutes` and keeps pairrun's run 10 minutes inside it (the reusable workflow passes it for you); locally, `--time-budget <minutes>` does the same.
 
-The comment says how many pairs ran and why it stopped. `--pairs <n>` (the Action's `pairs` input) fixes the count instead.
+The comment says how many pairs ran and why it stopped ("30 pairs (checked at 20 and 30: stopped to stay within the 40-minute time budget)"). `--pairs <n>` (the Action's `pairs` input) fixes the count instead, and the comment says "(fixed with --pairs)". The Action knows from the pull request whether the repository is private; locally, `--private` uses the private checkpoints (16 and 24).
 
 ## Page speed
 

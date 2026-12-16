@@ -8,7 +8,15 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -356,7 +364,7 @@ function tailText(tail: readonly string[]): string {
   return lines.length === 0 ? '' : `\n  The app's last lines:\n${lines.join('\n')}`;
 }
 
-interface TrialOutcome {
+export interface TrialOutcome {
   readonly problems: Problem[];
   readonly passed: string[];
   /** The folder with the trial run's files, when it was kept (A6b). */
@@ -379,16 +387,50 @@ async function trialRun(
   const remove = (): void => {
     if (out === undefined) rmSync(outDir, { recursive: true, force: true });
   };
+  const lines: string[] = [];
   // Stopped (Ctrl-C) or a config error: nothing worth keeping, unless asked for.
-  const outcome = await trialRunIn(cwd, configFile, io, signal, outDir).catch((error: unknown) => {
-    remove();
-    throw error;
-  });
+  const outcome = await trialRunIn(cwd, configFile, io, signal, outDir, lines).catch(
+    (error: unknown) => {
+      if (out !== undefined) writeTrialFiles(outDir, lines, undefined);
+      remove();
+      throw error;
+    },
+  );
   if (out === undefined && outcome.problems.length === 0) {
     remove();
     return outcome;
   }
+  writeTrialFiles(outDir, lines, outcome);
   return { ...outcome, kept: outDir };
+}
+
+/** The kept folder's run log and result (A6b): what doctor printed while trying the run, and what it found. */
+export const TRIAL_LOG = 'doctor-log.txt';
+export const TRIAL_RESULT = 'doctor-result.json';
+
+/**
+ * Writes the trial run's log and result into its kept folder (A6b). `outcome` is missing when
+ * the run stopped with an error; the result then says so. Log lines are already free of credentials.
+ */
+export function writeTrialFiles(
+  dir: string,
+  lines: readonly string[],
+  outcome: Pick<TrialOutcome, 'problems' | 'passed'> | undefined,
+): void {
+  writeFileSync(join(dir, TRIAL_LOG), lines.map((line) => `${line}\n`).join(''));
+  const result =
+    outcome === undefined
+      ? { finished: false, problems: [], passed: [] }
+      : {
+          finished: true,
+          problems: outcome.problems.map((p) => ({
+            code: p.code,
+            severity: CODES[p.code].severity,
+            detail: p.detail,
+          })),
+          passed: outcome.passed,
+        };
+  writeFileSync(join(dir, TRIAL_RESULT), `${JSON.stringify(result, null, 2)}\n`);
 }
 
 async function trialRunIn(
@@ -397,6 +439,7 @@ async function trialRunIn(
   io: DoctorIo,
   signal: AbortSignal | undefined,
   outDir: string,
+  lines: string[],
 ): Promise<TrialOutcome> {
   const sha = snapshotCommit(cwd);
   let result: CompareRefsResult;
@@ -414,6 +457,7 @@ async function trialRunIn(
       allFlows: true,
       outDir,
       log: (line) => {
+        lines.push(line);
         io.stderr(`${line}\n`);
       },
       ...(signal === undefined ? {} : { signal }),

@@ -16,6 +16,7 @@ import {
 import { DOCTOR_USAGE, parseDoctorArgs, runDoctor } from './doctor-command.js';
 import { parseUninstallArgs, runUninstall, UNINSTALL_USAGE } from './uninstall-command.js';
 import { INIT_USAGE, parseInitArgs, runInit, type InitIo } from './init-command.js';
+import { pairrunVersion } from './version.js';
 import { parseWarmArgs, runWarm, WARM_USAGE } from './warm-command.js';
 
 /** What the commands need from the outside world. `ask` is missing when nobody can answer. */
@@ -38,7 +39,8 @@ Commands:
                      flow loads, so PRs reuse the build and run only the flows
                      they reach
 
-Run "pairrun <command> --help" for a command's options.`;
+Run "pairrun <command> --help" for a command's options, "pairrun --version"
+for the version.`;
 
 /**
  * Runs one command. `signal` is aborted on Ctrl-C: the command cleans up and
@@ -55,6 +57,10 @@ export async function main(
     if (command === undefined || command === '--help' || command === '-h' || command === 'help') {
       io.stdout(`${USAGE}\n`);
       return command === undefined ? EXIT.config : EXIT.pass;
+    }
+    if (command === '--version' || command === '-v' || command === 'version') {
+      io.stdout(`${pairrunVersion()}\n`);
+      return EXIT.pass;
     }
     if (command === 'calibrate-report') {
       const args = parseCalibrateArgs(rest);

@@ -902,7 +902,22 @@ describe('how many pairs ran, and why (G2b)', () => {
     expect(comment).toContain(
       '30 pairs (checked at 20 and 30: every blocking metric decided), alternating (base, PR, PR, base…)',
     );
-    // A fixed count (--pairs) says only the number.
+    // Results without a stop (saved before M15) say only the number.
     expect(formatComment(analysis, context)).toContain('20 pairs, alternating');
+    // A fixed count says so.
+    expect(formatComment(analysis, { ...context, pairs: 25, pairsFixed: true })).toContain(
+      '25 pairs (fixed with --pairs), alternating',
+    );
+    // A run that stopped for --time-budget names the budget.
+    expect(
+      formatComment(analysis, {
+        ...context,
+        pairs: 30,
+        stop: stop('time-cap', [20, 30]),
+        timeBudgetMinutes: 40,
+      }),
+    ).toContain(
+      '30 pairs (checked at 20 and 30: stopped to stay within the 40-minute time budget), alternating',
+    );
   });
 });

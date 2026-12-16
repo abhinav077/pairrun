@@ -439,6 +439,7 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...(result.stop === undefined ? {} : { stop: result.stop }),
     browser: result.browser,
     durationMs,
+    ...pairsContext(args),
     rawPath,
     compared: { kind: 'urls', baseUrl, prUrl },
     blockedHosts: blockedHosts(result.runs),
@@ -613,6 +614,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...(comparison.stop === undefined ? {} : { stop: comparison.stop }),
     browser: result.browser,
     durationMs,
+    ...pairsContext(args),
     rawPath,
     compared: { ...compared, ...(medianResetMs === undefined ? {} : { medianResetMs }) },
     blockedHosts: blockedHosts(comparison.runs),
@@ -1093,4 +1095,14 @@ function saveResult(dir: string, json: unknown): string {
 
 function shorten(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/** How the pair count was chosen, for the comment's "How this was measured" line (G2b). */
+function pairsContext(
+  args: Pick<CommonArgs, 'pairs' | 'timeBudgetMinutes'>,
+): Pick<CommentContext, 'pairsFixed' | 'timeBudgetMinutes'> {
+  return {
+    ...(args.pairs === undefined ? {} : { pairsFixed: true }),
+    ...(args.timeBudgetMinutes === undefined ? {} : { timeBudgetMinutes: args.timeBudgetMinutes }),
+  };
 }

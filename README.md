@@ -79,6 +79,8 @@ test_id_attribute: data-test
 - **`app.reset`** runs while the app is paused, after the database reset. If login sessions live in that service, delete only what a run changes (cache keys, queues), or the saved login stops working.
 - **The saved login** (`auth.setup`) keeps cookies, localStorage and IndexedDB, and every run starts from it. Data in the browser's private file system (OPFS) can't be saved: pairrun says so after logging in, and the flows must set that data up themselves.
 
+More on each of these, and on which `pairrun.yml` a pull request uses: [Settings for real apps](guide/real-apps.md).
+
 ## On GitHub
 
 pairrun runs as two workflows on pull requests, plus two on your default branch:
@@ -307,6 +309,7 @@ It prints `⛔ LCP regression in "browse"`, and lists the swapped image requests
 - [Getting started](guide/getting-started.md)
 - [How pairrun measures](guide/how-it-measures.md)
 - [Flows: using your Playwright tests](guide/flows.md)
+- [Settings for real apps](guide/real-apps.md)
 - [Error codes and exit codes](guide/errors.md)
 - [pairrun, Lighthouse CI and perfgate](guide/comparison.md)
 - [Dependabot and Renovate](guide/dependabot.md)

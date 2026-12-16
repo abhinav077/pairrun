@@ -848,7 +848,7 @@ jobs:
             database:
               service: db
             reset:
-              cache: redis-cli DBSIZE >> /resets/log && redis-cli FLUSHALL > /dev/null
+              cache: redis-cli DBSIZE >> /resets/log && redis-cli FLUSHALL > /dev/null && redis-cli SET left-by-run-$$ 1 > /dev/null
           flows:
             - perf/real-app/state.spec.mjs
           auth:
@@ -1044,6 +1044,10 @@ jobs:
           # The reset ran before every run: a warm-up and 3 quick runs, on each side.
           cat "$RESET_LOG_DIR/log"
           [ "$(wc -l < "$RESET_LOG_DIR/log")" -eq 8 ]
+          # Each reset counts the keys, flushes, then leaves one key with a new name, standing in
+          # for what a run writes. So each side's Redis starts empty (0) and every later reset finds
+          # only the last one's key (1); a flush that didn't work would count 2, 3...
+          [ "$(sort "$RESET_LOG_DIR/log" | uniq -c | awk '{print $1 "x" $2}' | paste -sd ' ')" = '2x0 6x1' ]
           # The OPFS file can't be kept, and pairrun said so for each side.
           [ "$(grep --count 'private file system (OPFS)' real-app.log)" -eq 2 ]
       - name: A real Playwright test file runs as a flow (M16)
@@ -1087,6 +1091,9 @@ jobs:
           [ -n "$shot" ] && [ -s "$shot" ]
           case "$shot" in "$RUNNER_TEMP/doctor-files/"*) ;; *) echo "not in the --out folder"; exit 1 ;; esac
           grep --quiet "Files from the trial run (screenshots, logs, results): $RUNNER_TEMP/doctor-files" doctor.txt
+          # A6b: the kept folder also has the run log and doctor's result.
+          [ -s "$RUNNER_TEMP/doctor-files/doctor-log.txt" ]
+          node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!r.finished || !r.problems.some((p) => p.code === "PR040")) process.exit(1)' "$RUNNER_TEMP/doctor-files/doctor-result.json"
       - name: Nothing is left behind
         if: always()
         run: |

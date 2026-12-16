@@ -6,7 +6,6 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
 
 import { parseConfig } from '@pairrun/config';
 
@@ -16,8 +15,4 @@ export function appMode(file: string): 'compose' | 'commands' | 'unknown' {
   } catch {
     return 'unknown';
   }
-}
-
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  process.stdout.write(`${appMode(process.argv[2] ?? 'pairrun.yml')}\n`);
 }

@@ -70,9 +70,9 @@ install_pairrun() {
   )
   PAIRRUN_ROOT="$checkout"
   PAIRRUN_BIN="$checkout/packages/cli/dist/bin.js"
-  PAIRRUN_APP_MODE="$checkout/packages/action/dist/app-mode.js"
-  PAIRRUN_REPORT_MAIN="$checkout/packages/action/dist/report-main.js"
-  PAIRRUN_CALIBRATE_MAIN="$checkout/packages/action/dist/calibrate-main.js"
+  PAIRRUN_APP_MODE="$checkout/packages/action/dist/app-mode-run.js"
+  PAIRRUN_REPORT_MAIN="$checkout/packages/action/dist/report-run.js"
+  PAIRRUN_CALIBRATE_MAIN="$checkout/packages/action/dist/calibrate-run.js"
   echo "pairrun: built pairrun $version from source."
 }
 

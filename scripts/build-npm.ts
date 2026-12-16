@@ -41,9 +41,9 @@ await build({
   entryPoints: {
     bin: 'packages/cli/src/bin.ts',
     index: 'packages/cli/src/index.ts',
-    'action/app-mode': 'packages/action/src/app-mode.ts',
-    'action/report-main': 'packages/action/src/report-main.ts',
-    'action/calibrate-main': 'packages/action/src/calibrate-main.ts',
+    'action/app-mode': 'packages/action/src/app-mode-run.ts',
+    'action/report-main': 'packages/action/src/report-run.ts',
+    'action/calibrate-main': 'packages/action/src/calibrate-run.ts',
   },
   absWorkingDir: root,
   outdir: join(out, 'dist'),

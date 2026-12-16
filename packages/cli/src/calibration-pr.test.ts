@@ -148,7 +148,7 @@ describe('formatCalibrationPr (G16b)', () => {
     expect(body).toContain('- No longer calibrated: legacy');
     expect(body).toContain('0 false ⛔, 1 false ⚠️, 6 inconclusive');
     expect(body).toContain('as a run that ends at 20 pairs: 0 false ⛔');
-    expect(body).toContain('the calibration\'s comparisons run exactly 20.)');
+    expect(body).toContain("the calibration's comparisons run exactly 20.)");
     expect(body).toContain('([run](https://github.com/o/r/actions/runs/1))');
   });
 

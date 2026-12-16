@@ -211,7 +211,7 @@ export function formatCalibrationPr(input: CalibrationPrInput): {
     lines.push(
       `### The ${String(verdicts.comparisons)} comparisons at ${String(checkpoint)} pairs`,
       '',
-      `Analysed as a PR run would be with this calibration: ${String(verdicts.falseBlocking)} false ⛔, ${String(verdicts.falseWarning)} false ⚠️, ${String(verdicts.inconclusive)} inconclusive. Identical code should pass, so any ⛔ or ⚠️ is a false alarm.`,
+      `Each one analysed with this calibration as a run that ends at ${String(checkpoint)} pairs: ${String(verdicts.falseBlocking)} false ⛔, ${String(verdicts.falseWarning)} false ⚠️, ${String(verdicts.inconclusive)} inconclusive. Identical code should pass, so any ⛔ or ⚠️ is a false alarm. (A PR run is stricter at ${String(checkpoint)} pairs, where it only stops early on a very clear result, and can go on to more pairs; the calibration's comparisons run exactly ${String(checkpoint)}.)`,
       '',
     );
   }

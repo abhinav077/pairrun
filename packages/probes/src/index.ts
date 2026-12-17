@@ -114,3 +114,16 @@ export {
   type SpanRunOptions,
   type SpanSource,
 } from './spans.js';
+export {
+  comparePlans,
+  explainStatement,
+  hasParameters,
+  MAX_PLANNED_SHAPES,
+  planCandidates,
+  planKey,
+  planSummary,
+  type PlanChange,
+  type PlanScan,
+  type PlanSummary,
+  type QueryPlans,
+} from './query-plans.js';

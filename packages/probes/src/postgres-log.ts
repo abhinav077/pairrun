@@ -259,6 +259,11 @@ export function runQueries(
     readonly run: string;
     readonly marks: readonly QueryMark[];
     readonly requests?: readonly RequestWindow[];
+    /**
+     * Filled with the latest text the app sent for each shape (spec §13 D3.4), for `EXPLAIN`.
+     * Kept in memory by the caller and never saved: a text can hold values.
+     */
+    readonly samples?: Map<string, string>;
   },
 ): RunQueries | undefined {
   const marks = [...options.marks].sort((a, b) => a.index - b.index);
@@ -314,6 +319,7 @@ export function runQueries(
     // A query sent as plain text (`statement`) has no parse or bind lines of its own.
     const prepared = statement.phase === 'execute' && prepares(pending, statement) ? pending.ms : 0;
     if (isSessionStatement(sql)) return;
+    options.samples?.set(sql, statement.sql);
     const start = time - durationMs - prepared;
     // The latest marker written before this query's line, and before the query started: a
     // long query that was already running when a marker was written stays with the earlier one.
@@ -460,6 +466,7 @@ export function stepQueries(step: string, queries: readonly Query[]): StepQuerie
         // A further batch of rows is time for a query already counted, not one more query.
         count: list.filter((query) => query.fetch !== true).length,
         ms: took(list),
+        execMs: executionTime(list),
         // Only when every query that names a route names the same one.
         ...(route === undefined || routes.size > 1 ? {} : { route }),
         ...(stack.length === 0 ? {} : { stack }),
@@ -469,6 +476,12 @@ export function stepQueries(step: string, queries: readonly Query[]): StepQuerie
       };
     });
   return { step, queries: counts, ms: took(queries) };
+}
+
+/** The queries' own durations added up (D3.3), rounded to the microsecond like took(). */
+function executionTime(queries: readonly Query[]): number {
+  const total = queries.reduce((sum, query) => sum + (query.end - query.start), 0);
+  return Math.round(total * 1000) / 1000;
 }
 
 /** How many stacks besides the most common one a query shape keeps. */

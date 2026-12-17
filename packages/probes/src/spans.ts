@@ -162,6 +162,9 @@ function callOf(span: Span): { method: string; url: string } | undefined {
 }
 
 /** `GET api.example.com/users/:id`, or undefined for a URL that isn't one. */
+/** This machine's own addresses. */
+const LOOPBACK = /^(localhost|127(\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0|host\.docker\.internal)$/;
+
 export function callKey(method: string, url: string): string | undefined {
   let parsed: URL;
   try {
@@ -170,6 +173,9 @@ export function callKey(method: string, url: string): string | undefined {
     return undefined;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+  // A service on this machine gets a port of its own on each side (pairrun's, or a random
+  // one), so its port isn't part of the key: the same call would differ between the sides.
+  if (LOOPBACK.test(parsed.hostname)) parsed.port = '';
   // No query string at all: names can be values too on a server's own calls.
   const normalized = normalizeUrl(`${parsed.origin}${parsed.pathname}`);
   return `${method.toUpperCase()} ${normalized}`;

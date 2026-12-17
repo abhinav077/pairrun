@@ -250,6 +250,11 @@ describe('queryShape', () => {
 describe('callKey', () => {
   it('normalises like a request key, with no query string', () => {
     expect(callKey('get', 'https://api.test/orders/123?x=1')).toBe('GET api.test/orders/:id');
+    // A service on this machine: its port differs between the sides, so it isn't kept.
+    expect(callKey('GET', 'http://127.0.0.1:35331/ratings/7')).toBe('GET 127.0.0.1/ratings/:id');
+    expect(callKey('GET', 'http://localhost:4000/a')).toBe('GET localhost/a');
+    expect(callKey('GET', 'http://[::1]:4000/a')).toBe('GET [::1]/a');
+    expect(callKey('GET', 'https://api.test:8443/a')).toBe('GET api.test:8443/a');
     expect(callKey('GET', 'ftp://a/b')).toBeUndefined();
     expect(callKey('GET', 'not a url')).toBeUndefined();
   });

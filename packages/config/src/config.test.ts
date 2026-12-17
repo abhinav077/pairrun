@@ -989,6 +989,18 @@ describe('parseConfig: app.reset (C5b) and test_id_attribute (B1b)', () => {
     ).toHaveLength(1);
   });
 
+  it('reads otel: on by default, off only when the file says so (D6f)', () => {
+    const on = parseConfig(file('version: 1', 'app:', '  start: npm start', 'flows: [a.spec.ts]'));
+    expect(on.app.otel).toBeUndefined();
+    const off = parseConfig(
+      file('version: 1', 'app:', '  start: npm start', '  otel: false', 'flows: [a.spec.ts]'),
+    );
+    expect(off.app.otel).toBe(false);
+    expect(
+      problems(file('version: 1', 'app:', '  start: npm start', '  otel: sometimes', 'flows: [a]')),
+    ).toHaveLength(1);
+  });
+
   it('reads reset in Compose mode too', () => {
     const config = parseConfig(
       file(

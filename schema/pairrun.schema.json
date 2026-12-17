@@ -95,6 +95,10 @@
         "query_source": {
           "description": "Whether pairrun loads a small Node preload into the app (NODE_OPTIONS) that tags each node-postgres query with the file and line that sent it, so database findings name their line. Default on.",
           "enum": ["on", "off", true, false, "true", "false"]
+        },
+        "otel": {
+          "description": "Whether each side gets an OpenTelemetry receiver: the app's own OpenTelemetry spans (OTEL_* variables point at it) and pairrun's Node preload give query counts and N+1 for MySQL, SQLite and other databases, and the server's outgoing API calls. Spans are never saved. Default on.",
+          "enum": ["on", "off", true, false, "true", "false"]
         }
       },
       "oneOf": [

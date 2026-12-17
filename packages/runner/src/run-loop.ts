@@ -27,6 +27,7 @@ import { join } from 'node:path';
 import {
   EvidenceRecorder,
   harDocument,
+  mergeRunQueries,
   scrubTraceFile,
   RunCollector,
   SourceMaps,
@@ -34,6 +35,8 @@ import {
   type RunMetrics,
   type RunQueries,
   type SettleOptions,
+  type SpanRun,
+  type SpanSummary,
 } from '@pairrun/probes';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 
@@ -57,6 +60,8 @@ import {
   type MemoryReport,
   type MemoryRunRecord,
 } from './memory-loop.js';
+import type { SpanRecorder } from './otel-receiver.js';
+import type { ServerCoverage } from './server-coverage.js';
 import type { QueryRecorder } from './query-log.js';
 import type { BlockMode } from './study.js';
 
@@ -88,6 +93,21 @@ export interface SideTarget {
    * when the side has no database probe.
    */
   readonly queries?: () => QueryRecorder | undefined;
+  /**
+   * Starts recording this run's spans (spec §13 D6), just before the flow starts. undefined
+   * when the side has no OpenTelemetry receiver.
+   */
+  readonly spans?: () => SpanRecorder | undefined;
+  /**
+   * Server coverage (spec B6h), around diagnostic runs only: `start` just before the run,
+   * `take` after its last settle. undefined when the side can't record it (Compose, no
+   * receiver).
+   */
+  readonly serverCoverage?: {
+    readonly start: () => Promise<void>;
+    /** undefined when no process answered. */
+    readonly take: () => Promise<ServerCoverage | undefined>;
+  };
 }
 
 export interface RunFailure {
@@ -126,6 +146,8 @@ export interface RunRecord {
    * quick mode, which has no diagnostic runs.
    */
   readonly evidence?: RunEvidence;
+  /** Which server functions a diagnostic run ran (B6h), as source paths and lines. */
+  readonly serverCoverage?: ServerCoverage;
 }
 
 /**
@@ -820,6 +842,14 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
   const { browser, flow, side, target, kind, outDir } = args;
   const { signal } = args;
   const { resetMs } = (await args.target.beforeRun?.()) ?? {};
+  // B6h: diagnostic runs only, since counting calls slows the server. Never fails a run.
+  const coverage = kind === 'diagnostic' ? target.serverCoverage : undefined;
+  const coverageStarted =
+    coverage !== undefined &&
+    (await coverage.start().then(
+      () => true,
+      () => false,
+    ));
   const stealBefore = readStealMs();
   const started = performance.now();
   const origin = new URL(target.url).origin;
@@ -881,8 +911,11 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     const serverBefore = target.serverCpu?.();
     // The database probe (D3). Like everything about it, starting it can't fail the run.
     const recorder = quietly(() => target.queries?.());
+    // The span probe (D6): the same marks, by pairrun's clock.
+    const spanRecorder = quietly(() => target.spans?.());
     const markStep = (step: string): void => {
       quietly(() => recorder?.mark(step));
+      quietly(() => spanRecorder?.mark(step));
     };
     const limit = timeLimit(
       args.timeoutMs,
@@ -960,6 +993,22 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     } catch {
       // No query data for this run. The probe never fails a run.
     }
+    let spanRun: SpanRun | undefined;
+    try {
+      const finished = spanRecorder?.finish(network.requestWindows());
+      if (signal?.aborted === true) finished?.catch(() => undefined);
+      else if (failure === undefined) spanRun = await finished;
+      else await finished;
+    } catch {
+      // No span data for this run. Never fails a run either.
+    }
+    if (spanRun !== undefined) queries = mergeRunQueries(queries, spanRun.queries);
+    // Taken even after a failure, so the app's processes stop counting.
+    let serverCoverage: ServerCoverage | undefined;
+    if (coverageStarted && signal?.aborted !== true) {
+      const taken = await coverage.take().catch(() => undefined);
+      if (failure === undefined) serverCoverage = taken;
+    }
 
     // Mapped while the app still runs: its scripts and maps are fetched from it. Never fails a run.
     let runEvidence: RunEvidence | undefined;
@@ -984,6 +1033,8 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
         ...(mainThreadCpu === undefined ? {} : { mainThreadCpu }),
         ...(serverCpu === undefined ? {} : { serverCpu }),
         ...(queries === undefined ? {} : { queries }),
+        ...(spanRun?.calls === undefined ? {} : { serverCalls: spanRun.calls }),
+        ...(spanRun === undefined ? {} : { spans: spanSummary(spanRun) }),
       };
     }
     // Saved after the metrics, which wait for the last response sizes.
@@ -1011,6 +1062,7 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       ...(trace === undefined ? {} : { trace }),
       ...(har === undefined ? {} : { har }),
       ...(runEvidence === undefined ? {} : { evidence: runEvidence }),
+      ...(serverCoverage === undefined ? {} : { serverCoverage }),
     };
   } finally {
     // Stop listening before the context closes: closing it rejects any call the flow
@@ -1159,4 +1211,12 @@ export function errorMessage(error: unknown): string {
   }
   const message = lines.join(' · ');
   return message.length > 500 ? `${message.slice(0, 499)}…` : message;
+}
+
+function spanSummary(run: SpanRun): SpanSummary {
+  return {
+    count: run.spans,
+    systems: run.systems,
+    ...(run.callsFrom === undefined ? {} : { calls: run.callsFrom }),
+  };
 }

@@ -9,6 +9,7 @@ import {
   parseDoctorArgs,
   runDoctor,
   snapshotCommit,
+  spanProblem,
   staticChecks,
   TRIAL_LOG,
   TRIAL_RESULT,
@@ -240,6 +241,57 @@ describe('pairrun doctor: flow files (A6c)', () => {
     );
     expect(text).toContain(
       "⚠ PR044 A flow file can't be loaded\n  perf/b.spec.ts: Cannot find package '@/lib/x'\n",
+    );
+  });
+});
+
+describe('PR054: spans that should arrive (spec §13 D6f)', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  const app = (manifest?: unknown): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'pairrun-pr054-'));
+    dirs.push(dir);
+    if (manifest !== undefined) writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest));
+    return dir;
+  };
+  const result = (spans: number | undefined, otelProbe?: { on: boolean; reason?: string }) =>
+    ({
+      kind: 'compared',
+      ...(otelProbe === undefined ? {} : { otelProbe }),
+      comparison: {
+        runs: [
+          {
+            flow: 'f',
+            side: 'base',
+            kind: 'timing',
+            metrics: {
+              cls: 0,
+              requests: 1,
+              ...(spans === undefined ? {} : { spans: { count: spans, systems: {} } }),
+            },
+          },
+        ],
+      },
+    }) as unknown as Parameters<typeof spanProblem>[0];
+
+  it('warns only when an app that should send spans sent none', () => {
+    const on = { on: true };
+    expect(spanProblem(result(3, on), app({}))).toBe('ok');
+    expect(spanProblem(result(0, on), app({ dependencies: { mysql2: '3' } }))).toMatch(
+      /uses mysql2, whose queries/,
+    );
+    expect(
+      spanProblem(result(0, on), app({ dependencies: { '@opentelemetry/sdk-node': '0.200' } })),
+    ).toMatch(/depends on @opentelemetry\/sdk-node/);
+    // Nothing that would send spans, or no package.json: nothing to say.
+    expect(spanProblem(result(0, on), app({ dependencies: { next: '16' } }))).toBeUndefined();
+    expect(spanProblem(result(0, on), app())).toBeUndefined();
+    // The receiver off by choice, or it couldn't start.
+    expect(spanProblem(result(0), app({ dependencies: { mysql2: '3' } }))).toBeUndefined();
+    expect(spanProblem(result(0, { on: false, reason: 'no port' }), app({}))).toBe(
+      "The receiver didn't start: no port.",
     );
   });
 });

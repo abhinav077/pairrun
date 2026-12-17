@@ -20,6 +20,7 @@ Commit the new files and open a pull request. The first PR gets a quick result a
 - **Page speed** (LCP, FCP, TTFB, CLS, CPU time) with paired statistics: a regression must be clearly beyond the noise, and a "pass" means the change is provably small, not just "nothing found".
 - **Requests and errors** per flow step: new and duplicate requests, N+1 API calls, bigger downloads, large render-blocking files, lost caching, new console errors and exceptions.
 - **Database queries** (Postgres): more queries, and N+1 queries per step, with the line of your code that sent them (Node apps on `pg`).
+- **Server spans** (OpenTelemetry): N+1 queries in other databases (MySQL, SQLite, MongoDB, Redis…) and N+1 calls from your server to other services. Node apps need no setup; apps in other languages send their usual OpenTelemetry traces.
 - **Memory** that grows each time a flow repeats.
 - **The cause:** the changed line behind each problem, from stack traces, source maps and coverage, or the package a dependency update bumped.
 
@@ -75,6 +76,7 @@ app:
 test_id_attribute: data-test
 ```
 
+- **`app.otel: false`** turns off pairrun's OpenTelemetry receiver and the spans its Node preload makes (see [How pairrun measures](guide/how-it-measures.md#server-spans-opentelemetry)).
 - **`app.query_source: off`** stops pairrun adding its query-source file to the app's `NODE_OPTIONS` (it names the line that sent each database query; see [How pairrun measures](guide/how-it-measures.md#database-queries)).
 - **`app.reset`** runs while the app is paused, after the database reset. If login sessions live in that service, delete only what a run changes (cache keys, queues), or the saved login stops working.
 - **The saved login** (`auth.setup`) keeps cookies, localStorage and IndexedDB, and every run starts from it. Data in the browser's private file system (OPFS) can't be saved: pairrun says so after logging in, and the flows must set that data up themselves.
@@ -203,11 +205,12 @@ Measure's inputs are `config`, `mode` (`quick`, `full` or `aa`), `pairs`, `memor
 
 pairrun runs **every** flow when it can't be sure:
 
-- a changed file isn't in the browser coverage: server code, styles (`globals.css`), config, a new file, a rename;
-- a changed file is imported by server code (pairrun follows the imports up to a `'use client'` file);
+- a changed file isn't in the coverage: styles (`globals.css`), config, a new file, a rename;
+- a changed file is imported by server code that isn't covered (pairrun follows the imports up to a `'use client'` file);
+- a changed server line runs when its module loads, ran in no flow, or ran during the build (a page rendered at build time);
 - there's no coverage yet (the first PRs), or `all-flows: true` is set.
 
-Server code is only covered by browser coverage when the browser loads it, so a change to a server component or an API route always runs every flow (for now).
+**Server code** of a Node app started with plain commands is covered too: during the runs that record coverage, pairrun also records which of your server functions each flow ran (V8's own coverage), and the build's. A PR that changes a line inside a function only the browse flow ran runs only browse. When it can't be sure, the comment names the line (`src/lib/money.ts:2 runs when the module loads`). Docker Compose apps and apps not on Node run every flow for a server change.
 
 **Not covered.** When every changed file is known and no flow loads any of them, pairrun builds and runs nothing: the status passes with "not covered", and the comment lists the files no flow tests, so you can see where a flow is missing. A PR that only changes files in `pairrun.yml`'s `ignore` list (docs, tests by default) is **skipped**: status only, no comment.
 

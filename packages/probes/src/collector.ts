@@ -13,7 +13,7 @@ import {
   type RecordableRequest,
   type StepNetwork,
 } from './network-recorder.js';
-import type { RunQueries } from './queries.js';
+import type { RunQueries, RunServerCalls } from './queries.js';
 import { pageScript, REPORT_BINDING, type PageMetricReport } from './page-script.js';
 
 export type CollectableRequest = RecordableRequest;
@@ -46,8 +46,25 @@ export interface RunMetrics {
    * from (spec F5). `''` when it started outside any step.
    */
   readonly loadStep?: string;
-  /** The database queries of each step (D3): set by the runner, when the app has a database. */
+  /**
+   * The database queries of each step (D3): set by the runner, when the app has a database or
+   * sent database spans (D6d; those queries carry `system`).
+   */
   readonly queries?: RunQueries;
+  /** The server's outgoing calls of each step (spec §13 D6e), from spans. */
+  readonly serverCalls?: RunServerCalls;
+  /** What spans the run had (D6f): set when the side had a receiver. */
+  readonly spans?: SpanSummary;
+}
+
+/** The spans of one run, in short (D6f). */
+export interface SpanSummary {
+  /** Spans received in the run's window. */
+  readonly count: number;
+  /** Each database system seen, and whose spans were kept: `app` or `pairrun`. */
+  readonly systems: Readonly<Record<string, 'app' | 'pairrun'>>;
+  /** Whose call spans were kept, when there were any. */
+  readonly calls?: 'app' | 'pairrun';
 }
 
 export class RunCollector {

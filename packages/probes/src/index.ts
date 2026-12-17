@@ -5,6 +5,7 @@ export {
   type CollectableContext,
   type CollectableRequest,
   type RunMetrics,
+  type SpanSummary,
 } from './collector.js';
 export {
   harDocument,
@@ -57,6 +58,9 @@ export type {
   StepEvidence,
 } from './evidence.js';
 export type {
+  CallCount,
+  RunServerCalls,
+  StepCalls,
   QueryCount,
   QueryFrame,
   QueryMark,
@@ -69,6 +73,7 @@ export {
   isSessionStatement,
   normalizeSql,
   sqlRoute,
+  sourceFromTags,
   sqlSource,
   type SqlSource,
 } from './normalize-sql.js';
@@ -88,3 +93,24 @@ export {
 export { pageScript, REPORT_BINDING, type PageMetricReport } from './page-script.js';
 export { BYTES_PER_MB, measureHeap, type HeapSession } from './memory.js';
 export { isLockfile, LOCKFILES } from './lockfiles.js';
+export {
+  decodeTraceJson,
+  decodeTraceProtobuf,
+  encodeTraceJson,
+  OtlpDecodeError,
+  SPAN_KIND,
+  type Span,
+  type SpanValue,
+} from './otlp.js';
+export {
+  callKey,
+  mergeRunQueries,
+  PAIRRUN_SCOPE,
+  queryShape,
+  relativeSpanPath,
+  spanSystem,
+  spansToRun,
+  type SpanRun,
+  type SpanRunOptions,
+  type SpanSource,
+} from './spans.js';

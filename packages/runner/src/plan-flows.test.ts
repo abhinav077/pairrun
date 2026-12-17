@@ -315,13 +315,89 @@ describe('recordCoverage', () => {
     });
     expect(file).toBe(join(folder, `coverage-${commits.main}.json`));
     expect(parseCoverage(file ?? '')).toEqual({
-      schema: 1,
+      schema: 2,
       commit: commits.main,
       created: '2026-12-15T12:00:00.000Z',
       allFlows: ['broken', 'browse', 'login', 'old'],
       shipped: ['src/Grid.tsx', 'src/LoginForm.tsx', 'src/Unused.tsx'],
       flows: { browse: ['src/Grid.tsx'], old: ['src/Unused.tsx'] },
     });
+  });
+
+  it("records each flow's server coverage with the build's (spec B6h)", async () => {
+    const served = (ran: Record<string, [number, number][]>): RunRecord['serverCoverage'] => ({
+      ran,
+      loaded: ['src/page.tsx', 'src/Grid.tsx'],
+    });
+    const withServer = (
+      flow: string,
+      server: RunRecord['serverCoverage'] | undefined,
+    ): RunRecord => ({
+      ...run(flow, 'base', 'diagnostic', ['src/Grid.tsx']),
+      ...(server === undefined ? {} : { serverCoverage: server }),
+    });
+    const runs = [
+      withServer('browse', served({ 'src/page.tsx': [[1, 1]] })),
+      withServer('browse', served({ 'src/page.tsx': [[1, 1]], 'src/Grid.tsx': [[2, 2]] })),
+      withServer('login', served({})),
+      withServer('login', undefined),
+    ];
+    const record = (folder: string, build?: RunRecord['serverCoverage']) =>
+      recordCoverage({
+        root: repo,
+        commit: commits.main,
+        appPath: '.',
+        coverageDir: folder,
+        allFlows: ['browse', 'login'],
+        runs,
+        shipped: [],
+        ...(build === undefined ? {} : { build }),
+        now: new Date('2026-12-17T12:00:00Z'),
+      });
+    const folder = coverageDir();
+    const file = await record(folder, {
+      ran: { 'src/Unused.tsx': [[1, 2]] },
+      loaded: ['src/Unused.tsx'],
+    });
+    expect(parseCoverage(file ?? '')?.server).toEqual({
+      loaded: ['src/Grid.tsx', 'src/Unused.tsx', 'src/page.tsx'],
+      build: { 'src/Unused.tsx': [[1, 2]] },
+      // login is left out: one of its runs had no server coverage.
+      flows: { browse: { 'src/Grid.tsx': [[2, 2]], 'src/page.tsx': [[1, 1]] } },
+    });
+    // A restored build: the earlier file of the same commit has what the build ran.
+    expect(parseCoverage((await record(folder)) ?? '')?.server?.build).toEqual({
+      'src/Unused.tsx': [[1, 2]],
+    });
+    // Nothing to go on: no server section.
+    expect(parseCoverage((await record(coverageDir())) ?? '')?.server).toBeUndefined();
+  });
+
+  it('runs only the flows a server change reaches, from git (spec B6h)', async () => {
+    const withServer: CoverageFile = {
+      ...coverage(commits.main),
+      schema: 2,
+      server: {
+        loaded: ['src/page.tsx'],
+        build: {},
+        flows: { browse: { 'src/page.tsx': [[1, 1]] }, login: {} },
+      },
+    };
+    const result = await plan(commits.main, commits.later, coverageDir(withServer));
+    expect(result.selection).toEqual({
+      reason: 'selected',
+      coverageFrom: commits.main,
+      reached: ['browse'],
+      notReached: ['login'],
+    });
+    const atLoad: CoverageFile = {
+      ...withServer,
+      server: { loaded: ['src/page.tsx'], build: {}, flows: { browse: {}, login: {} } },
+    };
+    const all = await plan(commits.main, commits.later, coverageDir(atLoad));
+    expect(all.line).toBe(
+      'src/page.tsx:1 runs when the module loads, or ran in no flow, so every flow ran',
+    );
   });
 
   it('writes nothing when no flow could be recorded', async () => {

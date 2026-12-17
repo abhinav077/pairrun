@@ -165,3 +165,7 @@ Usual causes: random or time-based content (ads, "recommended for you", A/B test
 ## PR053
 
 **Third-party sites are blocked** (info). pairrun blocks every site other than your app, so a slow ad or analytics script can't make one side look slower. doctor lists the sites the pages asked for. If a page needs one to work (a font, a payment widget), add it to `network.allow` in `pairrun.yml`.
+
+## PR054
+
+**No OpenTelemetry spans arrived** (warning). pairrun listens for the app's spans (traces) to count queries in databases other than Postgres and the server's own calls to other services. It gives the app `OTEL_EXPORTER_OTLP_ENDPOINT` and the other standard `OTEL_*` variables, and for Node apps its preload makes the spans itself. doctor warns when the flows passed but no span arrived from an app that should send them: one that depends on `@opentelemetry/` packages, or uses a database driver the preload wraps (`mysql2`, `mysql`, `better-sqlite3`, `sqlite3`, `pg`). If the app sets up OpenTelemetry itself, let `OTEL_EXPORTER_OTLP_ENDPOINT` choose where spans go (no address written in the code) and keep the traces exporter on. If the start command replaces `NODE_OPTIONS`, keep what's already in it. `app.otel: false` turns the receiver off and stops the warning.

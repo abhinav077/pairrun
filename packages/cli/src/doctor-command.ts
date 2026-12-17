@@ -514,6 +514,9 @@ async function trialRunIn(
   } else if (probe?.on === true) {
     passed.push('database queries are counted');
   }
+  const spans = spanProblem(result, resolve(cwd, dirname(configFile)));
+  if (spans === 'ok') passed.push('server spans arrive (OpenTelemetry)');
+  else if (spans !== undefined) problems.push({ code: 'PR054', detail: spans });
   if (result.config.app.mode === 'commands') {
     if (result.frontEndFiles?.length === 0) {
       problems.push({
@@ -538,6 +541,51 @@ async function trialRunIn(
   if (blocked.length > 0)
     problems.push({ code: 'PR053', detail: `Blocked: ${blocked.join(', ')}.` });
   return { problems, passed };
+}
+
+/** Packages whose calls pairrun's Node preload turns into spans (D6c). */
+const WRAPPED_DRIVERS = ['mysql2', 'mysql', 'better-sqlite3', 'sqlite3', 'pg'];
+
+/**
+ * PR054 (D6f): the receiver ran and the flows passed, but no span arrived from an app that
+ * should send them: one that sets up OpenTelemetry itself, or uses a driver the preload wraps.
+ * `ok` when spans arrived (a plain string, like the details); undefined when there's nothing to say.
+ */
+export function spanProblem(
+  result: Extract<CompareRefsResult, { kind: 'compared' }>,
+  appDir: string,
+): string | undefined {
+  const probe = result.otelProbe;
+  if (probe === undefined) return undefined;
+  if (!probe.on)
+    return probe.reason === undefined ? undefined : `The receiver didn't start: ${probe.reason}.`;
+  const runs = result.comparison.runs.filter(
+    (run) => run.failure === undefined && run.metrics !== undefined,
+  );
+  if (runs.some((run) => (run.metrics?.spans?.count ?? 0) > 0)) return 'ok';
+  if (runs.length === 0) return undefined;
+  let names: string[];
+  try {
+    const manifest = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    names = ['dependencies', 'devDependencies'].flatMap((key) => {
+      const deps = manifest[key];
+      return typeof deps === 'object' && deps !== null ? Object.keys(deps) : [];
+    });
+  } catch {
+    return undefined;
+  }
+  const otel = names.filter((name) => name.startsWith('@opentelemetry/'));
+  const drivers = names.filter((name) => WRAPPED_DRIVERS.includes(name));
+  if (otel.length > 0) {
+    return `The app depends on ${otel.slice(0, 3).join(', ')}, but no span reached pairrun's receiver while the flows ran.`;
+  }
+  if (drivers.length > 0) {
+    return `The app uses ${drivers.join(', ')}, whose queries pairrun's preload turns into spans, but none arrived while the flows ran (is NODE_OPTIONS replaced by the start command?).`;
+  }
+  return undefined;
 }
 
 /**

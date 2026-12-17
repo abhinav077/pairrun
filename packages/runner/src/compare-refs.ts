@@ -166,11 +166,15 @@ export interface SelectionSummary {
   readonly coverageFrom?: string;
   readonly ran: readonly string[];
   readonly notRun: readonly string[];
+  /** The coverage used had server coverage (B6h). */
+  readonly server?: true;
   /** For `all-unknown`: the first change pairrun couldn't vouch for, and how many there were. */
   readonly unknown?: {
     readonly path: string;
     readonly why: UnknownWhy;
     readonly via?: string;
+    /** For the server reasons (B6h): the changed line. */
+    readonly line?: number;
     readonly count: number;
   };
   /** For `not-covered` and `ignored`: the changed files. */
@@ -249,6 +253,11 @@ export type CompareRefsResult =
        * database.
        */
       readonly databaseProbe?: DatabaseProbe;
+      /**
+       * Whether the OpenTelemetry receivers ran (D6f): off with the first side's reason when one
+       * couldn't start. Missing when `app.otel: false`.
+       */
+      readonly otelProbe?: DatabaseProbe;
     })
   | (CompareRefsSetup & {
       /** Nothing to measure (B6e): the PR changes only ignored files, or files no flow loads. */
@@ -457,6 +466,8 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         ...(side === 'base' && configFrom === 'pr'
           ? { servicesFallbackDir: join(workDir, 'pr', appPath) }
           : {}),
+        // B6h: what base's build runs, for the coverage file full runs write.
+        ...(side === 'base' && mode === 'full' ? { buildCoverage: true } : {}),
         study: {
           pause: settings.pause,
           ...(split === undefined ? {} : { cpus: split.apps }),
@@ -562,13 +573,14 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       ...('coverageFrom' in selection ? { coverageFrom: selection.coverageFrom } : {}),
       ran: flows.map((flow) => flow.name),
       notRun: chosen.notRun.map((flow) => flow.name),
+      ...(plan.coverage?.server === undefined ? {} : { server: true as const }),
       ...(selection.reason === 'all-unknown'
         ? { unknown: { ...selection.unknown, count: selection.unknownCount } }
         : {}),
     };
     if (chosen.notRun.length > 0) {
       log(
-        `pairrun: running ${String(flows.length)} of ${String(loaded.flows.length)} flows (${selectionSummary.ran.join(', ')}): the others don't load anything this PR changed`,
+        `pairrun: running ${String(flows.length)} of ${String(loaded.flows.length)} flows (${selectionSummary.ran.join(', ')}): the others don't ${selectionSummary.server === true ? 'run' : 'load'} anything this PR changed`,
       );
     }
     const memoryFlow =
@@ -671,6 +683,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const probes = { base: sides.base.databaseProbe, pr: sides.pr.databaseProbe };
     for (const note of probeNotes(probes, probesAtStart)) log(note);
     const databaseProbe = comparisonProbe(probes.base, probes.pr);
+    const otelProbe = comparisonProbe(sides.base.otelProbe, sides.pr.otelProbe);
     // For the cause finder (F6), read before the worktrees go.
     const diff = await prDiff(repo.root, baseSha, prSha).catch(() => undefined);
     // F10: the lockfiles it changed, at both commits, for the dependency bumps.
@@ -696,6 +709,9 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         runs: comparison.runs,
         shipped: shippedSources(join(workDir, 'base', appPath)),
         ...(plan.coverage === undefined ? {} : { earlier: plan.coverage }),
+        ...(sides.base.buildServerCoverage === undefined
+          ? {}
+          : { build: sides.base.buildServerCoverage }),
         now: new Date(),
       }).then(
         (file) => {
@@ -719,6 +735,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       appDir: appPath === '.' ? '' : appPath,
       ...(shipped.length === 0 ? {} : { frontEndFiles: shipped }),
       ...(databaseProbe === undefined ? {} : { databaseProbe }),
+      ...(otelProbe === undefined ? {} : { otelProbe }),
     };
   } catch (error) {
     // After Ctrl-C, whatever failed was most likely stopped: say so, not that it broke.

@@ -234,6 +234,22 @@ describe('formatComment', () => {
     );
   });
 
+  it('says where the server spans came from (spec §13 D6f)', () => {
+    const analysis = analysisWith({ results: [lcp({ verdict: 'pass' })] });
+    const side = { spans: 10, systems: ['sqlite'], calls: true, from: 'pairrun' } as const;
+    expect(formatComment(analysis, { ...commits, otel: { base: side, pr: side } })).toContain(
+      "Server spans: SQLite queries and outgoing calls from OpenTelemetry (pairrun's Node preload).",
+    );
+    const app = { spans: 3, systems: ['mysql'], calls: false, from: 'app' } as const;
+    expect(formatComment(analysis, { ...commits, otel: { base: app, pr: side } })).toContain(
+      "Server spans: MySQL, SQLite queries and outgoing calls from OpenTelemetry (the app's own OpenTelemetry and pairrun's Node preload).",
+    );
+    const none = { spans: 0, systems: [], calls: false } as const;
+    expect(formatComment(analysis, { ...commits, otel: { base: none, pr: none } })).not.toContain(
+      'Server spans',
+    );
+  });
+
   it('says what was compared for two commits, and the notes', () => {
     const analysis = analysisWith({
       results: [lcp({ verdict: 'pass' })],
@@ -365,6 +381,29 @@ describe('flow selection (B6)', () => {
         selection: { reason: 'no-coverage', ran: ['login'], notRun: [] },
       }),
     ).toContain("All flows ran: there's no flow coverage for this merge base yet");
+    // B6h: a server line, named with its line number.
+    expect(
+      formatComment(pass, {
+        ...commits,
+        selection: {
+          reason: 'all-unknown',
+          ran: ['login'],
+          notRun: [],
+          server: true,
+          unknown: { path: 'src/lib/money.ts', why: 'server-module-level', line: 2, count: 1 },
+        },
+      }),
+    ).toContain(
+      'All flows ran: `src/lib/money.ts:2` runs when the module loads, or ran in no flow, so any flow could be affected.',
+    );
+    expect(
+      formatComment(pass, {
+        ...commits,
+        selection: { reason: 'selected', ran: ['browse'], notRun: ['login'], server: true },
+      }),
+    ).toContain(
+      "Ran 1 of 2 flows (browse): the others (login) don't run anything this PR changed (browser and server coverage).",
+    );
     // Selection off (A/A, two URLs): nothing to say.
     expect(formatComment(pass, commits)).not.toContain('flows ran');
   });
@@ -597,6 +636,22 @@ describe('formatting helpers', () => {
     expect(text).toContain(
       "Database queries are counted per flow step from Postgres's statement log; a query's shape is its text with the values stripped. The time after a count (`24× · 14 ms`) is how long those queries kept the page waiting: each query's own time plus the wait until the next one, up to 10 ms.",
     );
+    // Queries from spans (D6): SQLite only, then Postgres spans (the log was off).
+    const side = (systems: string[]) => ({ spans: 9, systems, calls: false, from: 'app' }) as const;
+    expect(
+      formatComment(analysis, {
+        ...context,
+        otel: { base: side(['sqlite']), pr: side(['sqlite']) },
+      }),
+    ).toContain(
+      "counted per flow step from the server spans above (and from Postgres's statement log for a Postgres database);",
+    );
+    expect(
+      formatComment(analysis, {
+        ...context,
+        otel: { base: side(['postgresql']), pr: side(['postgresql']) },
+      }),
+    ).toContain('counted per flow step from the server spans above;');
     // Without query data, the comment says nothing about the database.
     const without = formatComment(analysisWith({ results: [lcp({ verdict: 'pass' })] }), context);
     expect(without).not.toContain('Database queries');
@@ -635,6 +690,42 @@ describe('formatting helpers', () => {
     expect(text).toContain(
       `| ✅ | search | Queries in all | 1,500 → 13,845 (see the table above) | ${rule} |`,
     );
+  });
+
+  it("names another database's queries and the server's outgoing calls (spec §13 D3.5, D6e)", () => {
+    const text = formatComment(
+      analysisWith({
+        outcome: 'regression',
+        findings: [
+          finding({
+            type: 'query-n-plus-one',
+            verdict: 'regression',
+            subject: 'select * from tags where memo_id = ?',
+            system: 'sqlite',
+            pr: '12×',
+          }),
+          finding({
+            type: 'server-n-plus-one',
+            verdict: 'regression',
+            subject: 'GET api.github.com/users/:id',
+            pr: '8×',
+          }),
+          finding({
+            type: 'more-server-calls',
+            subject: 'Server calls',
+            base: '2×',
+            pr: '9×',
+            extraQueries: 7,
+          }),
+        ],
+      }),
+      context,
+    );
+    expect(text).toContain('| N+1 queries (SQLite) |');
+    expect(text).toMatch(
+      /\| Server calls \| 1× \| 8× \| `GET api\.github\.com\/users\/:id` \| N\+1 server calls \|/,
+    );
+    expect(text).toMatch(/\| \+7 calls \| More server calls \|/);
   });
 
   it('shows a query as it is written: operators kept, a long one cut in the middle', () => {

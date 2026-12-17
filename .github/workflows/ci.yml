@@ -644,6 +644,10 @@ jobs:
           sed -i 's/Buy a gift card/Buy one/' examples/shop/src/components/GiftCardForm.tsx
           git diff --quiet && { echo "GiftCardForm.tsx didn't change"; exit 1; }
           commit 'Change the gift-card form'
+          git switch --quiet --create hero-text warmed
+          sed -i 's/made to last\./made to last for years./' examples/shop/src/app/page.tsx
+          git diff --quiet && { echo "page.tsx didn't change"; exit 1; }
+          commit "Change the home page's text"
           git switch --quiet --detach warmed
       - name: warm builds the commit and records which files each flow loads
         run: |
@@ -661,6 +665,12 @@ jobs:
             if (loads.length !== 1 || loads[0][0] !== "login") throw new Error(`only login should load the form: ${loads}`);
             if (!coverage.shipped.includes(gift)) throw new Error("the gift-card form should ship");
             if (Object.values(coverage.flows).some((files) => files.includes(gift))) throw new Error("no flow should load the gift-card form");
+            // M20 (B6h): the server functions each flow ran. The home page renders in browse only.
+            const page = "examples/shop/src/app/page.tsx";
+            if (coverage.schema !== 2 || coverage.server === undefined) throw new Error("no server coverage");
+            const renders = Object.entries(coverage.server.flows).filter(([, files]) => files[page] !== undefined);
+            console.log("flows that render the home page:", renders.map(([flow]) => flow));
+            if (renders.length !== 1 || renders[0][0] !== "browse") throw new Error("only browse should render the home page");
           ' "$RUNNER_TEMP/coverage"
       - name: A PR that changes the login form runs only the login flow, on the saved build
         run: |
@@ -676,6 +686,20 @@ jobs:
             if (r.reusedBaseBuild !== true) throw new Error("base should come from the saved build");
             const flows = new Set(r.runs.map((run) => run.flow));
             if (flows.size !== 1 || !flows.has("login")) throw new Error(`runs of ${[...flows]}`);
+          '
+      - name: A PR that changes the home page's text runs only browse, from server coverage (M20)
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base warmed --pr hero-text --config "$CONFIG" --quick --pairs 1 \
+            --build-cache "$RUNNER_TEMP/builds" --coverage-cache "$RUNNER_TEMP/coverage" --json > hero.json
+          echo "exit code $?"
+          node -e '
+            const r = JSON.parse(require("node:fs").readFileSync("hero.json", "utf8"));
+            console.log(JSON.stringify(r.selection));
+            if (r.selection?.reason !== "selected" || r.selection.server !== true) throw new Error("server coverage should have chosen the flows");
+            if (JSON.stringify(r.selection.ran) !== JSON.stringify(["browse"])) throw new Error(`ran ${r.selection.ran}`);
+            const flows = new Set(r.runs.map((run) => run.flow));
+            if (flows.size !== 1 || !flows.has("browse")) throw new Error(`runs of ${[...flows]}`);
           '
       - name: A PR that changes the styles runs every flow, and says why
         run: |
@@ -715,6 +739,112 @@ jobs:
           set -o pipefail
           docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
           { pgrep --list-full --full '[n]ext start|[n]ext-server' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # M20: the OpenTelemetry probe (D6). sqlite-notes keeps its notes in node:sqlite and calls a
+  # ratings service, with no OpenTelemetry setup: pairrun's Node preload makes the spans. A
+  # branch plants an N+1 query and an N+1 outgoing call; both must be found with their lines.
+  # Then the shop's queries are counted twice, from Postgres's log and from spans (log off):
+  # every step of every flow must give the same count.
+  otel:
+    name: OpenTelemetry probe (sqlite-notes, shop log vs spans)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Plant an N+1 query and an N+1 call in the notes app, and turn the shop's log off
+        run: |
+          commit() { git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message "$1"; }
+          here=$(git rev-parse HEAD)
+          git switch --create notes-n-plus-one
+          sed -i 's/const tags = tagsFor(notes);/const tags = Object.fromEntries(notes.map((note) => [note.id, tagsOf(note.id)]));/' \
+            examples/sqlite-notes/server.js
+          sed -i 's/const stars = await ratingsFor(notes);/const stars = Object.fromEntries(await Promise.all(notes.map(async (note) => [note.id, await ratingOf(note.id)])));/' \
+            examples/sqlite-notes/server.js
+          [ "$(git diff --numstat | cut -f1)" = "2" ] || { echo "both lines should change"; git diff; exit 1; }
+          commit 'Plant the N+1s'
+          git switch --quiet --create log-off "$here"
+          sed -i 's/^    url_env: DATABASE_URL$/    url_env: DATABASE_URL\n    queries: false/' examples/shop/pairrun.yml
+          git diff --quiet && { echo "pairrun.yml didn't change"; exit 1; }
+          commit "Count the shop's queries from spans only"
+          git switch --quiet --detach "$here"
+      - name: The notes app's N+1 query and N+1 call are found from spans, with their lines
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr notes-n-plus-one --config examples/sqlite-notes/pairrun.yml \
+            --quick --pairs 2 --out "$RUNNER_TEMP/notes" --json > notes.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          cp "$(find "$RUNNER_TEMP/notes" -name comment.md | head -n 1)" notes.md
+          cat notes.md
+          jq '{otel, notes, findings: [.findings[] | {type, flow, step, verdict, system, subject, base, pr, cause}]}' notes.json
+          [ "$code" -eq 1 ]
+          jq --exit-status '
+            .otel.pr.systems == ["sqlite"] and .otel.pr.calls == true and .otel.pr.from == "pairrun"
+            and any(.findings[]; .type == "query-n-plus-one" and .system == "sqlite" and .flow == "notes"
+              and .verdict == "regression" and .subject == "select name from tags where note_id = ?"
+              and .cause.file == "examples/sqlite-notes/server.js" and .cause.how == "stack")
+            and any(.findings[]; .type == "server-n-plus-one" and .flow == "notes"
+              and .verdict == "regression" and .subject == "GET 127.0.0.1/ratings/:id"
+              and .cause.file == "examples/sqlite-notes/server.js" and .cause.how == "stack")
+            and all(.findings[]; .flow == "notes")
+          ' notes.json
+          grep -F '| N+1 queries (SQLite) |' notes.md
+          grep -F '| N+1 server calls |' notes.md
+          grep -F "Server spans: SQLite queries and outgoing calls from OpenTelemetry (pairrun's Node preload)." notes.md
+      - name: "The shop's queries: Postgres's log and the spans give the same count in every step"
+        run: |
+          pnpm --silent pairrun compare --base HEAD --pr HEAD --config examples/shop/pairrun.yml \
+            --quick --pairs 1 --json > from-log.json || true
+          pnpm --silent pairrun compare --base log-off --pr log-off --config examples/shop/pairrun.yml \
+            --quick --pairs 1 --json > from-spans.json || true
+          node -e '
+            const fs = require("node:fs");
+            const counts = (file) => {
+              const out = {};
+              for (const run of JSON.parse(fs.readFileSync(file, "utf8")).runs) {
+                if (run.kind !== "timing" || run.metrics?.queries === undefined) continue;
+                for (const step of run.metrics.queries.steps) {
+                  const n = step.queries.reduce((sum, q) => sum + q.count, 0);
+                  (out[`${run.flow} · ${step.step}`] ??= []).push(n);
+                }
+              }
+              return out;
+            };
+            const log = counts("from-log.json");
+            const spans = counts("from-spans.json");
+            const keys = [...new Set([...Object.keys(log), ...Object.keys(spans)])].sort();
+            let same = keys.length >= 10;
+            for (const key of keys) {
+              const [a, b] = [JSON.stringify(log[key] ?? []), JSON.stringify(spans[key] ?? [])];
+              if (a !== b) same = false;
+              console.log(`${a === b ? "same" : "DIFF"}  ${key}: log ${a}, spans ${b}`);
+            }
+            const otel = JSON.parse(fs.readFileSync("from-spans.json", "utf8")).otel;
+            if (JSON.stringify(otel?.pr?.systems) !== JSON.stringify(["postgresql"])) throw new Error(`spans: ${JSON.stringify(otel)}`);
+            if (!same) throw new Error("the log and the spans disagree");
+          '
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          { pgrep --list-full --full '[n]ext start|[n]ext-server|[s]qlite-notes' || [ $? -eq 1 ]; } | tee --append leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
 

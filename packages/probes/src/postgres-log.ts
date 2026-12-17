@@ -190,9 +190,11 @@ const MARK_SLACK_MS = 1;
 const REQUEST_LEAD_MS = 20;
 
 /** One counted query of the run. */
-interface Query {
+export interface Query {
   /** Its shape (normalize-sql.ts). */
   readonly sql: string;
+  /** The database, for queries from spans (spec §13 D6d). */
+  readonly system?: string;
   /** Start and end in ms since 1970, by the database's clock. */
   readonly start: number;
   readonly end: number;
@@ -410,7 +412,7 @@ function clockOffset(found: readonly FoundMark[]): number {
  * while it is open, and the 20 ms don't make the next request count as in
  * flight while the one before it is still running.
  */
-function requestRoute(
+export function requestRoute(
   time: number,
   requests: readonly RequestWindow[] | undefined,
 ): string | undefined {
@@ -429,17 +431,25 @@ function requestRoute(
   return inFlight?.length === 1 ? inFlight[0]?.key : undefined;
 }
 
-/** One step's queries, grouped by shape. */
-function stepQueries(step: string, queries: readonly Query[]): StepQueries {
+/** One step's queries, grouped by shape (and database, for queries from spans). */
+export function stepQueries(step: string, queries: readonly Query[]): StepQueries {
   const byShape = new Map<string, Query[]>();
   for (const query of queries) {
-    const list = byShape.get(query.sql);
-    if (list === undefined) byShape.set(query.sql, [query]);
+    const key = `${query.system ?? ''}\u0000${query.sql}`;
+    const list = byShape.get(key);
+    if (list === undefined) byShape.set(key, [query]);
     else list.push(query);
   }
   const counts = [...byShape.entries()]
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([sql, list]): QueryCount => {
+    .sort(([a], [b]) => {
+      const [, sqlA = ''] = a.split('\u0000');
+      const [, sqlB = ''] = b.split('\u0000');
+      return sqlA < sqlB ? -1 : sqlA > sqlB ? 1 : a < b ? -1 : a > b ? 1 : 0;
+    })
+    .map(([, list]): QueryCount => {
+      const first = list[0];
+      const sql = first?.sql ?? '';
+      const system = first?.system;
       const routes = new Set(
         list.flatMap((query) => (query.route === undefined ? [] : [query.route])),
       );
@@ -455,6 +465,7 @@ function stepQueries(step: string, queries: readonly Query[]): StepQueries {
         ...(stack.length === 0 ? {} : { stack }),
         ...(otherStacks.length === 0 ? {} : { otherStacks }),
         ...(packages.length === 0 ? {} : { packages }),
+        ...(system === undefined ? {} : { system }),
       };
     });
   return { step, queries: counts, ms: took(queries) };

@@ -8,6 +8,7 @@ import {
   causePackageText,
   QUERY_COUNT_MIN,
   QUERY_COUNT_SHARE,
+  systemName,
   type AppFailure,
   type Cause,
   type ComparisonAnalysis,
@@ -58,8 +59,25 @@ export interface CommentContext {
   };
   /** B6f: which flows ran and why, when pairrun chose them from the PR's changes. */
   readonly selection?: CommentSelection;
+  /** D6f: the spans each side's runs had. Missing when no side had a receiver. */
+  readonly otel?: OtelContext;
   /** Added by the report workflow (G1, G6, I3): how the result is used on the PR. */
   readonly github?: GithubContext;
+}
+
+/** One side's spans over its measured runs (spec §13 D6f). */
+export interface SideOtel {
+  readonly spans: number;
+  /** Databases seen in spans, sorted. */
+  readonly systems: readonly string[];
+  readonly calls: boolean;
+  /** Whose spans were kept: the app's own, pairrun's preload, or some of each. */
+  readonly from?: 'app' | 'pairrun' | 'both';
+}
+
+export interface OtelContext {
+  readonly base: SideOtel;
+  readonly pr: SideOtel;
 }
 
 /** Which flows ran (B6f). */
@@ -69,12 +87,21 @@ export interface CommentSelection {
   readonly coverageFrom?: string;
   readonly ran: readonly string[];
   readonly notRun: readonly string[];
+  /** The coverage used had server coverage (B6h). */
+  readonly server?: true;
   /** For `all-unknown`: the first change pairrun couldn't vouch for, and how many there were. */
   readonly unknown?: {
     readonly path: string;
-    readonly why: 'not-in-coverage' | 'server-importer' | 'too-many-importers';
+    readonly why:
+      | 'not-in-coverage'
+      | 'server-importer'
+      | 'too-many-importers'
+      | 'server-module-level'
+      | 'server-build';
     /** For `server-importer`: the file that isn't browser code. */
     readonly via?: string;
+    /** For the server reasons (B6h): the changed line. */
+    readonly line?: number;
     readonly count: number;
   };
 }
@@ -83,6 +110,8 @@ const UNKNOWN_WORDS: Record<NonNullable<CommentSelection['unknown']>['why'], str
   'not-in-coverage': "isn't in the browser coverage (server code, styles, config or a new file)",
   'server-importer': 'is also imported by server code',
   'too-many-importers': "has importers pairrun couldn't follow",
+  'server-module-level': 'runs when the module loads, or ran in no flow',
+  'server-build': 'ran during the build',
 };
 
 /** The runner's StopInfo (E7b), as the comment needs it. */
@@ -271,9 +300,12 @@ function causeLines(analysis: ComparisonAnalysis): string[] {
   for (const finding of analysis.findings) {
     if (finding.cause === undefined) continue;
     const [, label] = FINDING_WORDS[finding.type];
-    const what = finding.errorKind === undefined ? label : ERROR_WORDS[finding.errorKind];
+    const what =
+      finding.errorKind === undefined ? withSystem(label, finding) : ERROR_WORDS[finding.errorKind];
     const subject =
-      finding.type === 'transfer-size' || finding.type === 'more-queries'
+      finding.type === 'transfer-size' ||
+      finding.type === 'more-queries' ||
+      finding.type === 'more-server-calls'
         ? ''
         : ` \`${escapeCode(shorten(finding.subject))}\``;
     entries.push({
@@ -526,7 +558,14 @@ const FINDING_WORDS: Readonly<Record<Finding['type'], readonly [string, string]>
   'new-error': ['Errors', 'New error'],
   'query-n-plus-one': ['Database', 'N+1 queries'],
   'more-queries': ['Database', 'More queries'],
+  'server-n-plus-one': ['Server calls', 'N+1 server calls'],
+  'more-server-calls': ['Server calls', 'More server calls'],
 };
+
+/** `N+1 queries (MySQL)` for a finding from another database's spans (D3.5). */
+function withSystem(label: string, finding: Finding): string {
+  return finding.system === undefined ? label : `${label} (${systemName(finding.system)})`;
+}
 
 const ERROR_WORDS = {
   exception: 'New uncaught exception',
@@ -551,9 +590,11 @@ function findingRow(finding: Finding): Row {
       ? '—'
       : finding.type === 'more-queries'
         ? `+${plural(finding.extraQueries ?? 0, 'query', 'queries')}${during}`
-        : finding.type === 'query-n-plus-one'
-          ? `\`${escapeCode(shortenMiddle(finding.subject)) || '(empty statement)'}\`${during}`
-          : `\`${escapeCode(shorten(finding.subject))}\`${during}`;
+        : finding.type === 'more-server-calls'
+          ? `+${plural(finding.extraQueries ?? 0, 'call')}${during}`
+          : finding.type === 'query-n-plus-one'
+            ? `\`${escapeCode(shortenMiddle(finding.subject)) || '(empty statement)'}\`${during}`
+            : `\`${escapeCode(shorten(finding.subject))}\`${during}`;
   return {
     icon: meta.icon,
     order: meta.order,
@@ -563,7 +604,7 @@ function findingRow(finding: Finding): Row {
       escape(finding.base),
       escape(finding.pr),
       subject,
-      finding.errorKind === undefined ? label : ERROR_WORDS[finding.errorKind],
+      finding.errorKind === undefined ? withSystem(label, finding) : ERROR_WORDS[finding.errorKind],
     ],
   };
 }
@@ -692,12 +733,15 @@ function countPassedRow(result: CountResult, findings: readonly Finding[]): Row 
   const n = (value: number): string => value.toLocaleString('en-US');
   const span = ([min, max]: readonly [number, number]): string =>
     min === max ? n(min) : `${n(min)}–${n(max)}`;
-  const queries = result.metric === 'Queries';
+  const explaining: readonly Finding['type'][] =
+    result.metric === 'Queries'
+      ? ['query-n-plus-one', 'more-queries']
+      : result.metric === 'Server calls'
+        ? ['server-n-plus-one', 'more-server-calls']
+        : [];
   const explained =
-    !queries ||
-    findings.some(
-      (f) => f.flow === result.flow && (f.type === 'query-n-plus-one' || f.type === 'more-queries'),
-    );
+    explaining.length === 0 ||
+    findings.some((f) => f.flow === result.flow && explaining.includes(f.type));
   const change =
     result.base === undefined || result.pr === undefined
       ? `${span(result.baseRange)} → ${span(result.prRange)}, varies between runs`
@@ -710,9 +754,12 @@ function countPassedRow(result: CountResult, findings: readonly Finding[]): Row 
                 ? ', below the limit'
                 : ', fewer (every run)'
           }`;
-  const couldCatch = queries
-    ? `+${String(QUERY_COUNT_MIN)} queries or +${String(Math.round(QUERY_COUNT_SHARE * 100))}% in a step, in every run`
-    : 'any change in every run';
+  const couldCatch =
+    result.metric === 'Queries'
+      ? `+${String(QUERY_COUNT_MIN)} queries or +${String(Math.round(QUERY_COUNT_SHARE * 100))}% in a step, in every run`
+      : result.metric === 'Server calls'
+        ? `+${String(QUERY_COUNT_MIN)} calls or +${String(Math.round(QUERY_COUNT_SHARE * 100))}% in a step, in every run`
+        : 'any change in every run';
   return {
     icon: '✅',
     order: 0,
@@ -769,6 +816,8 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
   }
   const blocked = context.blockedHosts ?? [];
   const ran = analysis.appFailure === undefined && analysis.notRun === undefined;
+  const spans = ran ? otelLine(context.otel) : undefined;
+  if (spans !== undefined) lines.push(spans);
   if (blocked.length > 0 && ran) {
     const shown = blocked.slice(0, 5).map((host) => `\`${escapeCode(host)}\``);
     const more = blocked.length > 5 ? `, and ${String(blocked.length - 5)} more` : '';
@@ -793,7 +842,7 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
   }
   if (hasQueries(analysis)) {
     lines.push(
-      "Database queries are counted per flow step from Postgres's statement log; a query's shape is its text with the values stripped. The time after a count (`24× · 14 ms`) is how long those queries kept the page waiting: each query's own time plus the wait until the next one, up to 10 ms.",
+      `Database queries are counted per flow step ${queriesFrom(ran ? context.otel : undefined)}; a query's shape is its text with the values stripped. The time after a count (\`24× · 14 ms\`) is how long those queries kept the page waiting: each query's own time plus the wait until the next one, up to 10 ms.`,
     );
   }
   const github = context.github;
@@ -835,7 +884,7 @@ function selectionLines(context: CommentContext): string[] {
     const total = selection.ran.length + selection.notRun.length;
     const names = selection.ran.map((name) => escape(name)).join(', ');
     return [
-      `Ran ${String(selection.ran.length)} of ${plural(total, 'flow')} (${names}): the others (${selection.notRun.map((name) => escape(name)).join(', ')}) don't load anything this PR changed (browser coverage${coverageFrom(context)}).`,
+      `Ran ${String(selection.ran.length)} of ${plural(total, 'flow')} (${names}): the others (${selection.notRun.map((name) => escape(name)).join(', ')}) don't ${selection.server === true ? 'run' : 'load'} anything this PR changed (${selection.server === true ? 'browser and server coverage' : 'browser coverage'}${coverageFrom(context)}).`,
     ];
   }
   const unknown = selection.unknown;
@@ -843,7 +892,7 @@ function selectionLines(context: CommentContext): string[] {
     const via = unknown.via === undefined ? '' : ` (\`${escapeCode(unknown.via)}\`)`;
     const more = unknown.count > 1 ? ` (and ${String(unknown.count - 1)} more)` : '';
     return [
-      `All flows ran: \`${escapeCode(unknown.path)}\` ${UNKNOWN_WORDS[unknown.why]}${via}${more}, so any flow could be affected.`,
+      `All flows ran: \`${escapeCode(unknown.line === undefined ? unknown.path : `${unknown.path}:${String(unknown.line)}`)}\` ${UNKNOWN_WORDS[unknown.why]}${via}${more}, so any flow could be affected.`,
     ];
   }
   if (selection.reason === 'no-coverage') {
@@ -1050,4 +1099,38 @@ export function escape(text: string): string {
       .replace(/:\/\//g, `:${ZWSP}//`)
       .replace(/\bwww\./gi, (m) => `${m.slice(0, 3)}${ZWSP}.`)
   );
+}
+
+/**
+ * Where the database queries were counted from (D6): Postgres's statement log, the server
+ * spans (Postgres spans count only when the log was off), or both.
+ */
+function queriesFrom(otel: OtelContext | undefined): string {
+  const systems = new Set(otel === undefined ? [] : [...otel.base.systems, ...otel.pr.systems]);
+  if (systems.size === 0) return "from Postgres's statement log";
+  if (systems.has('postgresql')) return 'from the server spans above';
+  return "from the server spans above (and from Postgres's statement log for a Postgres database)";
+}
+
+/**
+ * "Server spans: SQLite queries and outgoing calls from OpenTelemetry (pairrun's Node
+ * preload)." (D6f), or undefined when neither side's spans gave anything.
+ */
+function otelLine(otel: OtelContext | undefined): string | undefined {
+  if (otel === undefined) return undefined;
+  const systems = [...new Set([...otel.base.systems, ...otel.pr.systems])];
+  const calls = otel.base.calls || otel.pr.calls;
+  if (systems.length === 0 && !calls) return undefined;
+  const parts = [
+    ...(systems.length === 0 ? [] : [`${systems.map(systemName).join(', ')} queries`]),
+    ...(calls ? ['outgoing calls'] : []),
+  ];
+  const from = new Set([otel.base.from, otel.pr.from].filter((f) => f !== undefined));
+  const source =
+    from.size === 1 && from.has('app')
+      ? "the app's own OpenTelemetry"
+      : from.size === 1 && from.has('pairrun')
+        ? "pairrun's Node preload"
+        : "the app's own OpenTelemetry and pairrun's Node preload";
+  return `Server spans: ${parts.join(' and ')} from OpenTelemetry (${source}).`;
 }

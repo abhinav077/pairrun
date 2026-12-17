@@ -41,7 +41,9 @@ export type FindingType =
   | 'render-blocking'
   | 'new-error'
   | 'query-n-plus-one'
-  | 'more-queries';
+  | 'more-queries'
+  | 'server-n-plus-one'
+  | 'more-server-calls';
 
 /** `regression` blocks; `warning` doesn't; `info` is only worth knowing (a removed request). */
 export type FindingVerdict = 'regression' | 'warning' | 'info';
@@ -66,7 +68,15 @@ export interface Finding {
   readonly header?: 'Cache-Control' | 'ETag';
   /** For the database findings (D3; query-findings.ts): the request the queries ran during. */
   readonly route?: string;
-  /** For the database findings: how many more queries the PR's typical run made than base's. */
+  /**
+   * For database findings from spans (spec §13 D3.5, D6d): the database, `mysql`, `sqlite`…
+   * Missing for the Postgres log's.
+   */
+  readonly system?: string;
+  /**
+   * For the database findings: how many more queries the PR's typical run made than base's
+   * (for the server-call findings, D6e: how many more calls).
+   */
   readonly extraQueries?: number;
   /** For the database findings: how much longer they took, in ms (D3's "took"). */
   readonly extraMs?: number;

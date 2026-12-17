@@ -12,13 +12,28 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 
-/** The coverage file's format. A file with another number is not used. */
-export const COVERAGE_SCHEMA = 1;
+import type { LineRange, ServerCoverage } from './server-coverage.js';
+
+/** The coverage file's format. Schema 1 files (no server coverage) are still read; others aren't. */
+export const COVERAGE_SCHEMA = 2;
 /** Coverage files kept per folder, newest first. */
 export const COVERAGE_FILES_KEPT = 5;
 
+/** Per repository path, the lines of every server function that ran (B6h). */
+export type FileRanges = Readonly<Record<string, readonly LineRange[]>>;
+
+/** Which server functions ran (B6h), for plain-command Node apps. */
+export interface ServerSection {
+  /** Repository paths of every server file that was loaded. */
+  readonly loaded: readonly string[];
+  /** What ran during the build (pages rendered at build time). */
+  readonly build: FileRanges;
+  /** Per flow whose diagnostic runs all had server coverage. */
+  readonly flows: Readonly<Record<string, FileRanges>>;
+}
+
 export interface CoverageFile {
-  readonly schema: typeof COVERAGE_SCHEMA;
+  readonly schema: 1 | typeof COVERAGE_SCHEMA;
   /** The commit the flows ran on. */
   readonly commit: string;
   /** When it was written (ISO 8601). */
@@ -29,6 +44,8 @@ export interface CoverageFile {
   readonly shipped: readonly string[];
   /** Per flow whose diagnostic runs passed: the repository paths it loaded. */
   readonly flows: Readonly<Record<string, readonly string[]>>;
+  /** Server coverage (B6h); missing for schema 1 files, Compose apps, and when it wasn't sure. */
+  readonly server?: ServerSection;
 }
 
 export interface CoverageInput {
@@ -43,6 +60,12 @@ export interface CoverageInput {
   readonly shipped: readonly string[];
   /** Per recorded flow, the source paths it loaded (the evidence's `loaded`). */
   readonly loaded: ReadonlyMap<string, readonly string[]>;
+  /** Server coverage (B6h) in source paths, as ServerCoverageMapper gives them. */
+  readonly server?: {
+    readonly loaded: readonly string[];
+    readonly build: ServerCoverage['ran'];
+    readonly flows: ReadonlyMap<string, ServerCoverage['ran']>;
+  };
 }
 
 /** Builds a coverage file, resolving the maps' source paths to tracked files. */
@@ -65,6 +88,7 @@ export function buildCoverage(input: CoverageInput): CoverageFile {
     }
     flows[flow] = [...files].sort();
   }
+  const { server } = input;
   return {
     schema: COVERAGE_SCHEMA,
     commit: input.commit,
@@ -72,7 +96,42 @@ export function buildCoverage(input: CoverageInput): CoverageFile {
     allFlows: [...new Set(input.allFlows)].sort(),
     shipped: [...shipped].sort(),
     flows,
+    ...(server === undefined
+      ? {}
+      : {
+          server: {
+            loaded: [
+              ...new Set(server.loaded.flatMap((path) => resolver.resolve(path) ?? [])),
+            ].sort(),
+            build: resolveRanges(server.build, resolver),
+            flows: Object.fromEntries(
+              [...server.flows]
+                .sort(([a], [b]) => a.localeCompare(b))
+                .map(([flow, ran]) => [flow, resolveRanges(ran, resolver)]),
+            ),
+          },
+        }),
   };
+}
+
+/** Source paths' ranges as repository paths'; a path no tracked file fits is left out. */
+function resolveRanges(ran: ServerCoverage['ran'], resolver: SourceResolver): FileRanges {
+  const out = new Map<string, Map<string, LineRange>>();
+  for (const [source, ranges] of Object.entries(ran)) {
+    const file = resolver.resolve(source);
+    if (file === undefined) continue;
+    let kept = out.get(file);
+    if (kept === undefined) out.set(file, (kept = new Map<string, LineRange>()));
+    for (const range of ranges) kept.set(`${String(range[0])}:${String(range[1])}`, range);
+  }
+  return Object.fromEntries(
+    [...out]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([file, ranges]) => [
+        file,
+        [...ranges.values()].sort((a, b) => a[0] - b[0] || b[1] - a[1]),
+      ]),
+  );
 }
 
 /**
@@ -85,10 +144,26 @@ export function mergeCoverage(
 ): CoverageFile {
   if (earlier?.commit !== fresh.commit) return fresh;
   const flows: Record<string, readonly string[]> = { ...earlier.flows, ...fresh.flows };
+  const server = mergeServer(fresh.server, earlier.server);
   return {
     ...fresh,
     allFlows: [...new Set([...fresh.allFlows, ...earlier.allFlows])].sort(),
     shipped: [...new Set([...fresh.shipped, ...earlier.shipped])].sort(),
+    flows: Object.fromEntries(Object.entries(flows).sort(([a], [b]) => a.localeCompare(b))),
+    ...(server === undefined ? {} : { server }),
+  };
+}
+
+/** The same commit's server sections: the fresh build's, every flow either recorded. */
+function mergeServer(
+  fresh: ServerSection | undefined,
+  earlier: ServerSection | undefined,
+): ServerSection | undefined {
+  if (fresh === undefined || earlier === undefined) return fresh ?? earlier;
+  const flows = { ...earlier.flows, ...fresh.flows };
+  return {
+    loaded: [...new Set([...fresh.loaded, ...earlier.loaded])].sort(),
+    build: fresh.build,
     flows: Object.fromEntries(Object.entries(flows).sort(([a], [b]) => a.localeCompare(b))),
   };
 }
@@ -166,7 +241,7 @@ export function parseCoverage(path: string): CoverageFile | undefined {
   const strings = (value: unknown): value is string[] =>
     Array.isArray(value) && value.every((item) => typeof item === 'string');
   if (
-    d['schema'] !== COVERAGE_SCHEMA ||
+    (d['schema'] !== COVERAGE_SCHEMA && d['schema'] !== 1) ||
     typeof d['commit'] !== 'string' ||
     !/^[0-9a-f]{7,64}$/.test(d['commit']) ||
     typeof d['created'] !== 'string' ||
@@ -178,7 +253,41 @@ export function parseCoverage(path: string): CoverageFile | undefined {
   ) {
     return undefined;
   }
+  // A schema 1 file has no server section; a broken one is dropped, never trusted.
+  if (d['schema'] === 1 || (d['server'] !== undefined && !isServerSection(d['server']))) {
+    const rest: Record<string, unknown> = { ...d };
+    delete rest['server'];
+    return rest as unknown as CoverageFile;
+  }
   return data as CoverageFile;
+}
+
+function isServerSection(value: unknown): value is ServerSection {
+  if (typeof value !== 'object' || value === null) return false;
+  const v = value as Record<string, unknown>;
+  const fileRanges = (ranges: unknown): boolean =>
+    typeof ranges === 'object' &&
+    ranges !== null &&
+    !Array.isArray(ranges) &&
+    Object.values(ranges).every(
+      (list) =>
+        Array.isArray(list) &&
+        list.every(
+          (range) =>
+            Array.isArray(range) &&
+            range.length === 2 &&
+            range.every((n) => Number.isInteger(n) && (n as number) > 0) &&
+            (range[0] as number) <= (range[1] as number),
+        ),
+    );
+  return (
+    Array.isArray(v['loaded']) &&
+    v['loaded'].every((path) => typeof path === 'string') &&
+    fileRanges(v['build']) &&
+    typeof v['flows'] === 'object' &&
+    v['flows'] !== null &&
+    Object.values(v['flows']).every(fileRanges)
+  );
 }
 
 /**

@@ -115,6 +115,12 @@ interface AppCommon {
    * the file turns it off; missing means on.
    */
   readonly querySource?: false;
+  /**
+   * From `otel` (spec §13 D6f): whether each side gets an OpenTelemetry receiver, the app the
+   * `OTEL_*` variables that point at it, and pairrun's preload makes spans. Set only when the
+   * file turns it off; missing means on.
+   */
+  readonly otel?: false;
 }
 
 /** Plain commands (spec A9): `app.start` is set. */
@@ -260,6 +266,7 @@ const APP_KEYS = [
   'database',
   'reset',
   'query_source',
+  'otel',
 ] as const;
 const DATABASE_KEYS = ['service', 'url_env', 'queries'] as const;
 const FLOW_KEYS = ['file', 'url', 'memory'] as const;
@@ -627,6 +634,7 @@ function readAppCommon(r: Reader, app: AppFields): AppCommon {
     secrets: readEnvNames(r, app.get('secrets')) ?? [],
     ...(hasKeys(reset) ? { reset } : {}),
     ...(readBlocking(r, app.get('query_source')) === false ? { querySource: false as const } : {}),
+    ...(readBlocking(r, app.get('otel')) === false ? { otel: false as const } : {}),
   };
 }
 
@@ -1054,7 +1062,7 @@ function readRun(r: Reader, entry: Entry | undefined): PairrunConfig['run'] {
 }
 
 /** `on`/`off` as in the spec's example, or true/false. YAML reads `on` and `off` as text. */
-/** `on`/`off` or true/false (`blocking`, `app.query_source`). */
+/** `on`/`off` or true/false (`blocking`, `app.query_source`, `app.otel`). */
 function readBlocking(r: Reader, entry: Entry | undefined): boolean | undefined {
   if (entry === undefined) return undefined;
   const value = scalarValue(entry.value);

@@ -4,7 +4,7 @@
  * (G12) both read them.
  */
 
-import type { Cause, ComparisonAnalysis, Finding } from '@pairrun/analysis';
+import { systemName, type Cause, type ComparisonAnalysis, type Finding } from '@pairrun/analysis';
 import { logShiftToPercent } from '@pairrun/stats';
 
 export interface Problem {
@@ -159,6 +159,8 @@ function findingText(finding: Finding): string {
     'render-blocking': 'Large render-blocking file',
     'query-n-plus-one': 'N+1 queries',
     'more-queries': 'More queries',
+    'server-n-plus-one': 'N+1 server calls',
+    'more-server-calls': 'More server calls',
     'new-error': {
       exception: 'New uncaught exception',
       rejection: 'New unhandled promise rejection',
@@ -174,12 +176,15 @@ function findingText(finding: Finding): string {
       ? ` (${finding.pr})`
       : ` (${finding.base} → ${finding.pr})`;
   const subject =
-    finding.type === 'transfer-size' || finding.type === 'more-queries'
+    finding.type === 'transfer-size' ||
+    finding.type === 'more-queries' ||
+    finding.type === 'more-server-calls'
       ? ''
       : finding.type === 'query-n-plus-one'
         ? `: ${shortenMiddle(finding.subject, 200)}`
         : `: ${shorten(finding.subject, 200)}`;
-  return `${what} in "${where}"${subject}${change}`;
+  const named = finding.system === undefined ? what : `${what} (${systemName(finding.system)})`;
+  return `${named} in "${where}"${subject}${change}`;
 }
 
 function shorten(text: string, max: number): string {

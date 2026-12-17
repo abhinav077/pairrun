@@ -42,6 +42,7 @@ import {
   unpauseContainers,
   withBuildCache,
   withImageNodeOptions,
+  withOtel,
   withQuerySource,
   type ComposeModel,
   type ComposeService,
@@ -1287,3 +1288,47 @@ describe.skipIf(!composeAvailable)(
     });
   },
 );
+
+describe('withOtel', () => {
+  const model = {
+    services: {
+      app: {
+        image: 'app',
+        environment: { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://collector:4318', KEEP: 'x' },
+      },
+      db: { image: 'postgres' },
+    },
+  };
+  it("points the app's exporter at pairrun and lets the container reach this machine", () => {
+    const next = withOtel(model, 'app', {
+      OTEL_EXPORTER_OTLP_ENDPOINT: 'http://host.docker.internal:4000',
+    });
+    expect(next.services['app']?.environment).toEqual({
+      OTEL_EXPORTER_OTLP_ENDPOINT: 'http://host.docker.internal:4000',
+      KEEP: 'x',
+    });
+    expect(next.services['app']?.['extra_hosts']).toEqual(['host.docker.internal:host-gateway']);
+    expect(next.services['db']).toBe(model.services.db);
+  });
+  it('keeps the extra hosts the service has, in either form', () => {
+    const list = withOtel(
+      { services: { app: { extra_hosts: ['api.test:10.0.0.1', 'host.docker.internal:1.2.3.4'] } } },
+      'app',
+      {},
+    );
+    expect(list.services['app']?.['extra_hosts']).toEqual([
+      'api.test:10.0.0.1',
+      'host.docker.internal:host-gateway',
+    ]);
+    const map = withOtel(
+      { services: { app: { extra_hosts: { 'api.test': '10.0.0.1' } } } },
+      'app',
+      {},
+    );
+    expect(map.services['app']?.['extra_hosts']).toEqual({
+      'api.test': '10.0.0.1',
+      'host.docker.internal': 'host-gateway',
+    });
+    expect(withOtel(model, 'missing', {})).toBe(model);
+  });
+});

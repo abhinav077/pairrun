@@ -337,6 +337,63 @@ export function withQuerySource(model: ComposeModel, service: string, file: stri
 }
 
 /**
+ * The app service's OpenTelemetry settings (spec §13 D6b): `env` written into its
+ * `environment` (over what the Compose file sets), and `host.docker.internal` resolving to
+ * this machine, so the app's exporter reaches pairrun's receiver. A pure function; the model
+ * is returned as it is when the service isn't in it.
+ */
+export function withOtel(
+  model: ComposeModel,
+  service: string,
+  env: Readonly<Record<string, string>>,
+): ComposeModel {
+  const app = model.services[service];
+  if (app === undefined) return model;
+  const own = app['extra_hosts'];
+  const hostEntry = 'host.docker.internal:host-gateway';
+  const extraHosts: unknown =
+    own === undefined || own === null
+      ? [hostEntry]
+      : Array.isArray(own)
+        ? [
+            ...(own as unknown[]).filter(
+              (entry) => !String(entry).startsWith('host.docker.internal'),
+            ),
+            hostEntry,
+          ]
+        : { ...(own as Record<string, unknown>), 'host.docker.internal': 'host-gateway' };
+  return {
+    ...model,
+    services: {
+      ...model.services,
+      [service]: {
+        ...app,
+        environment: { ...app.environment, ...env },
+        extra_hosts: extraHosts,
+      },
+    },
+  };
+}
+
+/**
+ * The address containers reach this machine at (`host-gateway`): the default bridge
+ * network's gateway, from `docker network inspect bridge`. Undefined when it can't be read.
+ */
+export async function bridgeGateway(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | undefined> {
+  const result = await runDocker(
+    ['network', 'inspect', 'bridge', '--format', '{{range .IPAM.Config}}{{.Gateway}} {{end}}'],
+    { env, scrub: unchanged, timeoutMs: QUERY_TIMEOUT_MS, keepStdout: true },
+  );
+  if (!succeeded(result)) return undefined;
+  return result.stdout
+    .trim()
+    .split(/\s+/)
+    .find((address) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(address));
+}
+
+/**
  * The preload after the image's own `NODE_OPTIONS` (spec F1b, "after any value already there").
  * A value in the Compose file's `environment` replaces the image's `ENV`, so when the service
  * sets no `NODE_OPTIONS` itself, withQuerySource() alone would drop one the image bakes in (say

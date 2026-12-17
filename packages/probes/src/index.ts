@@ -5,6 +5,7 @@ export {
   type CollectableContext,
   type CollectableRequest,
   type RunMetrics,
+  type SpanSummary,
 } from './collector.js';
 export {
   harDocument,

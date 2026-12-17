@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { encodeTraceJson, SPAN_KIND, type Span } from '@pairrun/probes';
 
-import { COVERAGE_PATH, grpcMessages, OtelReceiver } from './otel-receiver.js';
+import { COVERAGE_PATH, grpcMessages, OtelReceiver, otelEnvironment } from './otel-receiver.js';
 
 const receivers: OtelReceiver[] = [];
 afterEach(async () => {
@@ -335,5 +335,17 @@ describe('grpcMessages', () => {
     const one = Buffer.from([0, 0, 0, 0, 2, 7, 8, 0, 0, 0, 0, 0]);
     expect(grpcMessages(one, undefined).map((m) => [...m])).toEqual([[7, 8], []]);
     expect(() => grpcMessages(Buffer.from([0, 0, 0, 0, 9, 1]), undefined)).toThrow();
+  });
+});
+
+describe('otelEnvironment', () => {
+  it('points every exporter setting at the receiver', () => {
+    const env = otelEnvironment('host.docker.internal', 4318);
+    expect(env).toMatchObject({
+      OTEL_EXPORTER_OTLP_ENDPOINT: 'http://host.docker.internal:4318',
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'http://host.docker.internal:4318/v1/traces',
+      OTEL_TRACES_SAMPLER: 'always_on',
+      PAIRRUN_OTEL_URL: 'http://host.docker.internal:4318',
+    });
   });
 });

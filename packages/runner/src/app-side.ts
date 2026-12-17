@@ -17,7 +17,14 @@
  * exists, so a failure or Ctrl-C still stops it.
  */
 
-import { existsSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import type { AppConfig } from '@pairrun/config';
@@ -35,7 +42,9 @@ import {
   studyModel,
   unpauseContainers,
   withBuildCache,
+  bridgeGateway,
   withImageNodeOptions,
+  withOtel,
   withQuerySource,
   type ComposeModel,
 } from './compose.js';
@@ -65,6 +74,7 @@ import {
   withStatementLog,
   type QueryLog,
 } from './query-log.js';
+import { OtelReceiver, otelEnvironment } from './otel-receiver.js';
 import { SOURCE_ROOT_ENV, withPreload, writeQuerySourcePreload } from './query-source.js';
 import { onCpus } from './study.js';
 
@@ -187,6 +197,12 @@ export class AppSide {
   #probeOff: string | undefined;
   /** The query-source preload's file, once written (F1b). */
   #preload: string | undefined;
+  /** This side's OpenTelemetry receiver (D6), once started. */
+  #otel: OtelReceiver | undefined;
+  /** Why there's no receiver, when app.otel is on but it couldn't start. */
+  #otelOff: string | undefined;
+  /** How the app reaches the receiver: `127.0.0.1`, or `host.docker.internal` in Compose. */
+  #otelHost = '127.0.0.1';
 
   constructor(options: AppSideOptions) {
     this.side = options.side;
@@ -211,6 +227,21 @@ export class AppSide {
     return this.#probeOff === undefined ? { on: false } : { on: false, reason: this.#probeOff };
   }
 
+  /**
+   * Whether this side has an OpenTelemetry receiver (D6f): undefined when `app.otel` is off,
+   * else on, or off with the reason.
+   */
+  get otelProbe(): DatabaseProbe | undefined {
+    if (this.#options.app.otel === false) return undefined;
+    if (this.#otel !== undefined) return { on: true };
+    return this.#otelOff === undefined ? { on: false } : { on: false, reason: this.#otelOff };
+  }
+
+  /** The receiver, for server coverage (B6h); undefined when there is none. */
+  get otelReceiver(): OtelReceiver | undefined {
+    return this.#otel;
+  }
+
   /** The app's address once it has started, e.g. `http://localhost:41234`. */
   get url(): string {
     if (this.#url === undefined) throw new Error(`pairrun: the ${this.side} app hasn't started`);
@@ -223,6 +254,7 @@ export class AppSide {
    */
   async prepare(): Promise<void> {
     const { app, appDir, env, workDir } = this.#options;
+    await this.#startOtel();
     const file = app.mode === 'compose' ? app.compose : app.services;
     if (file === undefined) {
       if (app.database !== undefined) {
@@ -290,7 +322,12 @@ export class AppSide {
     const withPreloadFile = app.mode === 'compose' && preload !== undefined;
     this.#preloadImagePending =
       withPreloadFile && probed.services[app.service]?.environment?.['NODE_OPTIONS'] == null;
-    this.#model = withPreloadFile ? withQuerySource(probed, app.service, preload) : probed;
+    const preloaded = withPreloadFile ? withQuerySource(probed, app.service, preload) : probed;
+    const receiver = this.#otel;
+    this.#model =
+      app.mode === 'compose' && receiver !== undefined
+        ? withOtel(preloaded, app.service, otelEnvironment(this.#otelHost, receiver.port))
+        : preloaded;
     this.#warnings = isolated.warnings;
     this.#project = new ComposeProject(
       this.#options.project,
@@ -336,6 +373,11 @@ export class AppSide {
       const project = this.#compose();
       try {
         this.#url = `http://127.0.0.1:${String(await project.hostPort(app.service, app.port))}`;
+        // Inside its container the app is itself at its own port.
+        this.#otel?.setAppHosts([
+          `localhost:${String(app.port)}`,
+          `${app.service}:${String(app.port)}`,
+        ]);
       } catch (error) {
         throw this.#stageError('start', `the "${app.service}" service can't be reached`, error);
       }
@@ -361,7 +403,7 @@ export class AppSide {
     const cpus = this.#options.study?.cpus;
     const child = startProcess(cpus === undefined ? app.start : onCpus(cpus, app.start), {
       cwd: appDir,
-      env: { ...this.#appEnv(), ...this.#querySourceEnv(), PORT: String(port) },
+      env: { ...this.#appEnv(), ...this.#querySourceEnv(), ...this.#otelEnv(), PORT: String(port) },
     });
     this.#process = child;
     const pidFile = pidFileOf(workDir, this.side);
@@ -371,6 +413,7 @@ export class AppSide {
       rmSync(pidFile, { force: true });
     });
     this.#url = `http://localhost:${String(port)}`;
+    this.#otel?.setAppHosts([`localhost:${String(port)}`]);
     try {
       await waitForReady(`${this.#url}${app.ready}`, {
         isAlive: () => child.isRunning(),
@@ -434,6 +477,7 @@ export class AppSide {
       serverCpu: () => this.#serverCpu(),
       // Called inside the measured part of a run: beginRun() starts no process.
       queries: () => this.#queryLog?.beginRun(),
+      spans: () => this.#otel?.beginRun({ logOn: this.#queryLog !== undefined }),
     };
   }
 
@@ -792,7 +836,9 @@ export class AppSide {
    */
   #querySourceFile(): string | undefined {
     const { app, cleanup, workDir } = this.#options;
-    if (app.querySource === false || app.database?.queries !== true) return undefined;
+    if (app.querySource === false) return undefined;
+    // Wanted by the database probe (F1b's comments) or by the receiver (D6c's spans).
+    if (app.database?.queries !== true && this.#otel === undefined) return undefined;
     if (this.#preload === undefined) {
       const dir = join(workDir, `${this.side}-preload`);
       cleanup.add(`remove the ${this.side} query-source preload`, () => {
@@ -813,6 +859,57 @@ export class AppSide {
       NODE_OPTIONS: withPreload(this.#appEnv()['NODE_OPTIONS'], file),
       ...(sourceRoot === undefined ? {} : { [SOURCE_ROOT_ENV]: sourceRoot }),
     };
+  }
+
+  /** What `app.start` gets for the receiver (plain commands, D6b). */
+  #otelEnv(): NodeJS.ProcessEnv {
+    const receiver = this.#otel;
+    return receiver === undefined ? {} : otelEnvironment(this.#otelHost, receiver.port);
+  }
+
+  /**
+   * Starts this side's OpenTelemetry receiver (D6), unless `app.otel` is off. With Compose it
+   * also listens on the Docker bridge's gateway, so containers reach it; without that address
+   * there's no receiver, with the reason. Never fails the side.
+   */
+  async #startOtel(): Promise<void> {
+    const { app, appDir, cleanup, env, sourceRoot } = this.#options;
+    if (app.otel === false || this.#otel !== undefined) return;
+    const hosts = ['127.0.0.1'];
+    if (app.mode === 'compose') {
+      const gateway = await bridgeGateway(env).catch(() => undefined);
+      if (gateway === undefined) {
+        this.#otelOff =
+          "pairrun couldn't find Docker's bridge address, so the app's containers can't reach its OpenTelemetry receiver";
+        return;
+      }
+      hosts.push(gateway);
+      this.#otelHost = 'host.docker.internal';
+    }
+    try {
+      const receiver = await OtelReceiver.start({
+        hosts,
+        run: {
+          logOn: false,
+          roots: [
+            appDir,
+            ...(sourceRoot === undefined ? [] : [sourceRoot]),
+            '/app',
+            '/usr/src/app',
+          ],
+          topFolders: topFolders(appDir),
+        },
+      });
+      if (app.mode === 'compose' && receiver.hosts.length < hosts.length) {
+        await receiver.close();
+        this.#otelOff = `pairrun couldn't listen on Docker's bridge address (${hosts[1] ?? ''}), so the app's containers can't reach its OpenTelemetry receiver`;
+        return;
+      }
+      this.#otel = receiver;
+      cleanup.add(`stop the ${this.side} OpenTelemetry receiver`, () => receiver.close());
+    } catch (error) {
+      this.#otelOff = `pairrun couldn't start its OpenTelemetry receiver: ${describe(error)}`;
+    }
   }
 
   /** The app's environment: pairrun's, plus the database URL under `url_env` (plain commands). */
@@ -915,5 +1012,19 @@ export function stopLeftoverApp(pidFile: string, worktree: string): void {
     } catch {
       // already gone
     }
+  }
+}
+
+/** The app folder's own top-level folders (for paths in the app's spans, D6d). */
+function topFolders(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter(
+        (entry) =>
+          entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== 'node_modules',
+      )
+      .map((entry) => entry.name);
+  } catch {
+    return [];
   }
 }

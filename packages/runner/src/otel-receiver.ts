@@ -213,7 +213,7 @@ export class OtelReceiver {
   }
 
   /** Starts recording one run. Only one run records at a time. */
-  beginRun(): SpanRecorder {
+  beginRun(overrides: { readonly logOn?: boolean } = {}): SpanRecorder {
     const spans: Span[] = [];
     this.#recording = spans;
     const marks: QueryMark[] = [];
@@ -238,7 +238,13 @@ export class OtelReceiver {
             ...this.#appHosts,
             ...(this.#options.run.ownHosts ?? []),
           ];
-          return spansToRun(spans, { ...this.#options.run, marks, requests, ownHosts: own });
+          return spansToRun(spans, {
+            ...this.#options.run,
+            ...overrides,
+            marks,
+            requests,
+            ownHosts: own,
+          });
         } catch {
           return undefined;
         }
@@ -491,4 +497,27 @@ function replaying(socket: Socket, first: Buffer): Duplex {
   socket.on('end', () => stream.push(null));
   socket.on('close', () => stream.destroy());
   return stream;
+}
+
+/** The variable pairrun's preload reads the receiver's address from (D6c). */
+export const OTEL_URL_ENV = 'PAIRRUN_OTEL_URL';
+
+/**
+ * What the app gets so its OpenTelemetry exporter sends to the receiver (spec §13 D6b):
+ * `host` is how the app reaches this machine (`127.0.0.1`, or `host.docker.internal`).
+ */
+export function otelEnvironment(host: string, port: number): Record<string, string> {
+  const base = `http://${host}:${String(port)}`;
+  return {
+    OTEL_EXPORTER_OTLP_ENDPOINT: base,
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `${base}/v1/traces`,
+    OTEL_EXPORTER_OTLP_PROTOCOL: 'http/protobuf',
+    OTEL_TRACES_EXPORTER: 'otlp',
+    OTEL_TRACES_SAMPLER: 'always_on',
+    OTEL_BSP_SCHEDULE_DELAY: '100',
+    OTEL_METRICS_EXPORTER: 'none',
+    OTEL_LOGS_EXPORTER: 'none',
+    OTEL_SDK_DISABLED: 'false',
+    [OTEL_URL_ENV]: base,
+  };
 }

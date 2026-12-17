@@ -549,12 +549,12 @@ const WRAPPED_DRIVERS = ['mysql2', 'mysql', 'better-sqlite3', 'sqlite3', 'pg'];
 /**
  * PR054 (D6f): the receiver ran and the flows passed, but no span arrived from an app that
  * should send them: one that sets up OpenTelemetry itself, or uses a driver the preload wraps.
- * `ok` when spans arrived; undefined when there's nothing to say.
+ * `ok` when spans arrived (a plain string, like the details); undefined when there's nothing to say.
  */
 export function spanProblem(
   result: Extract<CompareRefsResult, { kind: 'compared' }>,
   appDir: string,
-): string | 'ok' | undefined {
+): string | undefined {
   const probe = result.otelProbe;
   if (probe === undefined) return undefined;
   if (!probe.on)
@@ -564,7 +564,7 @@ export function spanProblem(
   );
   if (runs.some((run) => (run.metrics?.spans?.count ?? 0) > 0)) return 'ok';
   if (runs.length === 0) return undefined;
-  let names: string[] = [];
+  let names: string[];
   try {
     const manifest = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as Record<
       string,

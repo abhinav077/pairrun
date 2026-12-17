@@ -209,6 +209,18 @@ export function sqlSource(sql: string): SqlSource | undefined {
     }
   }
   if (rawFrames === undefined && rawPackages === undefined) return undefined;
+  return sourceFromTags(rawFrames, rawPackages);
+}
+
+/**
+ * The frames and packages of a source tag's decoded values (F1b): one `path:line` per line,
+ * package names separated by commas. Also used for the same values in pairrun's own spans
+ * (spec §13 D6c). Absolute paths and paths that climb out (`..`) are dropped.
+ */
+export function sourceFromTags(
+  rawFrames: string | undefined,
+  rawPackages: string | undefined,
+): SqlSource {
   const frames = (rawFrames ?? '')
     .split('\n')
     .flatMap((text) => {

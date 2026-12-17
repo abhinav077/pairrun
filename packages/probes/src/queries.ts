@@ -32,6 +32,11 @@ export interface QueryCount {
   readonly otherStacks?: readonly (readonly QueryFrame[])[];
   /** npm packages on those queries' stacks (F1b, F10), innermost first. */
   readonly packages?: readonly string[];
+  /**
+   * The database, for queries that came from spans (spec §13 D6d): `mysql`, `sqlite`,
+   * `mongodb`… Missing for the Postgres log's queries.
+   */
+  readonly system?: string;
 }
 
 /** One line of a query's stack (F1b). */
@@ -84,4 +89,30 @@ export interface QueryMark {
   /** When pairrun sent it and got its answer, in ms since 1970 (pairrun's clock). */
   readonly sentAt: number;
   readonly answeredAt?: number;
+}
+
+/** One outgoing call of the app's server, by key, in one step (spec §13 D6e). */
+export interface CallCount {
+  /** `METHOD host[:port]/normalised-path`. */
+  readonly key: string;
+  readonly count: number;
+  /** Measured like QueryCount.ms. */
+  readonly ms: number;
+  readonly route?: string;
+  readonly stack?: readonly QueryFrame[];
+  readonly otherStacks?: readonly (readonly QueryFrame[])[];
+  readonly packages?: readonly string[];
+}
+
+/** The outgoing calls of one step. */
+export interface StepCalls {
+  readonly step: string;
+  /** Sorted by `key`. */
+  readonly calls: readonly CallCount[];
+  readonly ms: number;
+}
+
+/** The server's outgoing calls in one run (spec §13 D6e). */
+export interface RunServerCalls {
+  readonly steps: readonly StepCalls[];
 }

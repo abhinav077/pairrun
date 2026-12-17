@@ -420,6 +420,11 @@ describe('outcome and summary', () => {
     expect(bare.notes).toEqual(['a note', "Database queries weren't counted."]);
     expect(comment(bare)).toContain("ℹ️ Database queries weren't counted.\n");
     expect(JSON.stringify(analysisJson(bare))).toContain("Database queries weren't counted.");
+    // Off, but the spans counted them (D6d).
+    expect(withProbeNote(analysis, { on: false, reason }, true).notes).toEqual([
+      'a note',
+      `The database's log wasn't read: ${reason}. Its queries were counted from OpenTelemetry spans.`,
+    ]);
     // On, or an app without a database: nothing to say.
     for (const probe of [{ on: true }, undefined]) {
       const same = withProbeNote(analysis, probe);

@@ -575,7 +575,10 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   const { dropPairs } = analyzed;
   const diff = result.diff === undefined ? undefined : parseDiff(result.diff);
   const withNotes = withStopNote(
-    withOtelNote(withProbeNote(analyzed.analysis, result.databaseProbe), result.otelProbe),
+    withOtelNote(
+      withProbeNote(analyzed.analysis, result.databaseProbe, spanSystems(comparison.runs)),
+      result.otelProbe,
+    ),
     comparison,
   );
   // F10: the packages the PR bumped, from the lockfiles it changed.
@@ -638,13 +641,18 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
 export function withProbeNote(
   analysis: ComparisonAnalysis,
   probe: { readonly on: boolean; readonly reason?: string } | undefined,
+  /** The runs' queries came from OpenTelemetry spans instead (D6d). */
+  fromSpans = false,
 ): ComparisonAnalysis {
   if (probe === undefined || probe.on) return analysis;
+  const reason = probe.reason === undefined ? '' : `: ${probe.reason}`;
   return {
     ...analysis,
     notes: [
       ...analysis.notes,
-      `Database queries weren't counted${probe.reason === undefined ? '.' : `: ${probe.reason}`}`,
+      fromSpans
+        ? `The database's log wasn't read${reason}. Its queries were counted from OpenTelemetry spans.`
+        : `Database queries weren't counted${reason === '' ? '.' : reason}`,
     ],
   };
 }
@@ -659,6 +667,13 @@ export function withOtelNote(
     ...analysis,
     notes: [...analysis.notes, `Server spans weren't collected: ${probe.reason}`],
   };
+}
+
+/** Whether any measured run's queries came from a database's spans (D6d). */
+function spanSystems(runs: readonly RunRecord[]): boolean {
+  return runs.some(
+    (run) => run.kind === 'timing' && Object.keys(run.metrics?.spans?.systems ?? {}).length > 0,
+  );
 }
 
 /**

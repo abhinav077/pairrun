@@ -38,7 +38,7 @@ import { flowIssues, type FlowIssue, type FlowOutcome } from './flow-issues.js';
 import { median } from './median.js';
 import { analyzeMemory, type MemoryResult, type MemorySamples } from './memory.js';
 import { networkFindings, unsettledSteps, type Finding } from './network-findings.js';
-import { queryFindings, totalQueries } from './query-findings.js';
+import { callFindings, queryFindings, totalCalls, totalQueries } from './query-findings.js';
 
 export { median };
 
@@ -142,7 +142,7 @@ export interface TimingResult {
 export interface CountResult {
   readonly kind: 'count';
   readonly flow: string;
-  readonly metric: 'Requests' | 'Queries';
+  readonly metric: 'Requests' | 'Queries' | 'Server calls';
   readonly runs: number;
   /** Set when every run on each side had the same count. */
   readonly base?: number;
@@ -153,7 +153,7 @@ export interface CountResult {
   /**
    * `warning` only when the count changed in every run and no finding says why (results
    * saved before M6 have no steps to look in). Otherwise the findings carry the verdicts.
-   * Always `pass` for `Queries`.
+   * Always `pass` for `Queries` and `Server calls`.
    */
   readonly verdict: 'warning' | 'pass';
 }
@@ -391,6 +391,36 @@ export function analyzeComparison(
       ),
     );
     queryCounts.push(...queryCountResult(flow, dbBase, dbPr));
+    if (database.oneSided.length > 0) {
+      databaseNotes.push(
+        `"${flow}": ${database.oneSided.map(systemName).join(', ')} queries came from only one side's spans (its OpenTelemetry setup differs between the two commits), so they weren't compared.`,
+      );
+    }
+    // The server's outgoing calls (D6e), over the pairs where both runs had a receiver.
+    const hasSpans = (run: SampleRun): boolean => run.metrics.spans !== undefined;
+    const callPairs = pairs.filter(([b, p]) => hasSpans(b) && hasSpans(p));
+    if (callPairs.length > 0) {
+      const callBase = callPairs.map(([b]) => b.metrics);
+      const callPr = callPairs.map(([, p]) => p.metrics);
+      const calls = callFindings(flow, callBase, callPr);
+      if (calls.oneSided) {
+        databaseNotes.push(
+          `"${flow}": the server's outgoing calls came from only one side's spans, so they weren't compared.`,
+        );
+      }
+      const singleCall = callPairs.length < 2;
+      if (singleCall && calls.findings.some((f) => f.verdict === 'regression')) {
+        databaseNotes.push(
+          `"${flow}": its server's outgoing calls could be compared on only 1 run per side, so those findings are warnings and don't block.`,
+        );
+      }
+      findings.push(
+        ...calls.findings.map((f): Finding =>
+          singleCall && f.verdict === 'regression' ? { ...f, verdict: 'warning' } : f,
+        ),
+      );
+      if (!calls.oneSided) queryCounts.push(...callCountResult(flow, callBase, callPr));
+    }
     if (database.perFlow) {
       databaseNotes.push(
         `"${flow}": a step marker was missing from the database log in at least one run, so its queries were compared for the whole flow, not per step. N+1 queries can't be judged that way; extra queries show as a warning.`,
@@ -625,6 +655,54 @@ function queryCountResult(
       verdict: 'pass',
     },
   ];
+}
+
+/**
+ * How many outgoing calls the flow's server made in all (D6e), over the pairs where both runs
+ * had a receiver; no row when no run made any. Never warns by itself.
+ */
+function callCountResult(
+  flow: string,
+  base: readonly RunMetrics[],
+  pr: readonly RunMetrics[],
+): CountResult[] {
+  if (![...base, ...pr].some((run) => run.serverCalls !== undefined)) return [];
+  const totals = (runs: readonly RunMetrics[]): number[] =>
+    runs.map((run) => (run.serverCalls === undefined ? 0 : totalCalls(run.serverCalls)));
+  const baseCounts = totals(base);
+  const prCounts = totals(pr);
+  const comparison = compareCounts(baseCounts, prCounts);
+  return [
+    {
+      kind: 'count',
+      flow,
+      metric: 'Server calls',
+      runs: base.length,
+      ...(comparison.kind === 'exact' ? { base: comparison.base, pr: comparison.pr } : {}),
+      baseRange: [Math.min(...baseCounts), Math.max(...baseCounts)],
+      prRange: [Math.min(...prCounts), Math.max(...prCounts)],
+      verdict: 'pass',
+    },
+  ];
+}
+
+/** `mysql` → `MySQL`, for notes and labels (D3.5). */
+export function systemName(system: string): string {
+  const names: Readonly<Record<string, string>> = {
+    mysql: 'MySQL',
+    mariadb: 'MariaDB',
+    sqlite: 'SQLite',
+    postgresql: 'Postgres',
+    mongodb: 'MongoDB',
+    redis: 'Redis',
+    mssql: 'SQL Server',
+    oracle: 'Oracle',
+    elasticsearch: 'Elasticsearch',
+    cassandra: 'Cassandra',
+    clickhouse: 'ClickHouse',
+    dynamodb: 'DynamoDB',
+  };
+  return names[system] ?? system;
 }
 
 /**

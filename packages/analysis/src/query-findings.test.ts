@@ -5,6 +5,7 @@ import {
   analyzeComparison,
   commonLoadStep,
   crossProbeLink,
+  callFindings,
   queryFindings,
   totalQueries,
   type Finding,
@@ -53,6 +54,7 @@ describe('queryFindings', () => {
     );
     expect(queryFindings('browse', base, pr)).toEqual({
       perFlow: false,
+      oneSided: [],
       // The shop step's queries took 14.4 ms where base's took 0.8 ms.
       stepExtraMs: new Map([
         ['open shop', 13.6],
@@ -369,6 +371,7 @@ describe('queryFindings', () => {
     expect(queryFindings('browse', none, loop)).toEqual({
       findings: [],
       perFlow: false,
+      oneSided: [],
       stepExtraMs: new Map(),
     });
     expect(queryFindings('browse', loop, none).findings).toEqual([]);
@@ -767,5 +770,133 @@ describe('analyzeComparison with database queries', () => {
     expect(analysis.findings).toEqual([]);
     // Nothing went wrong there, so there's nothing to say.
     expect(analysis.notes).toEqual([]);
+  });
+});
+
+describe('queries from spans (spec §13 D6d)', () => {
+  const mysql = (sql: string, count: number): QuerySpec => ({ sql, count, system: 'mysql' });
+  const withSpans = (systems: string[], ...steps: StepQueries[]): RunMetrics => ({
+    ...run(...steps),
+    spans: { count: 1, systems: Object.fromEntries(systems.map((s) => [s, 'pairrun' as const])) },
+  });
+
+  it('finds an N+1 in another database and names it', () => {
+    const base = [1, 2, 3].map(() =>
+      withSpans(['mysql'], step('open', [mysql('select * from tags where id = ?', 1)])),
+    );
+    const pr = [1, 2, 3].map(() =>
+      withSpans(['mysql'], step('open', [mysql('select * from tags where id = ?', 9)])),
+    );
+    const [finding, ...rest] = queryFindings('notes', base, pr).findings;
+    expect(rest).toEqual([]);
+    expect(finding).toMatchObject({
+      type: 'query-n-plus-one',
+      system: 'mysql',
+      subject: 'select * from tags where id = ?',
+    });
+  });
+
+  it('keeps the same text in two databases apart', () => {
+    const shape = 'select * from t where id = ?';
+    const base = thrice(
+      step('s', [
+        { sql: shape, count: 6 },
+        { sql: shape, count: 1, system: 'sqlite' },
+      ]),
+    );
+    const pr = thrice(
+      step('s', [
+        { sql: shape, count: 6 },
+        { sql: shape, count: 6, system: 'sqlite' },
+      ]),
+    );
+    expect(queryFindings('f', base, pr).findings.map((f) => [f.type, f.system])).toEqual([
+      ['query-n-plus-one', 'sqlite'],
+    ]);
+  });
+
+  it("doesn't compare a database only one side's spans saw", () => {
+    const base = [1, 2].map(() => withSpans([], step('s', ['select 1'])));
+    const pr = [1, 2].map(() =>
+      withSpans(['mysql'], step('s', ['select 1', mysql('select * from x where id = ?', 9)])),
+    );
+    const result = queryFindings('f', base, pr);
+    expect(result.oneSided).toEqual(['mysql']);
+    expect(result.findings).toEqual([]);
+  });
+});
+
+describe('callFindings (spec §13 D6e)', () => {
+  const calls = (count: number, extra = 0): RunMetrics => ({
+    cls: 0,
+    requests: 0,
+    spans: { count: 1, systems: {}, calls: 'pairrun' },
+    serverCalls: {
+      steps: [
+        {
+          step: 'open',
+          calls: [
+            { key: 'GET api.test/users/:id', count, ms: count },
+            // Each extra call to its own address: more calls, but no loop.
+            ...Array.from({ length: extra }, (_, i) => ({
+              key: `GET api.test/other/${String(i)}`,
+              count: 1,
+              ms: 1,
+            })),
+          ],
+          ms: count,
+        },
+      ],
+    },
+  });
+  it('finds N+1 server calls and more calls', () => {
+    const nPlusOne = callFindings('f', [calls(1), calls(1)], [calls(8), calls(8)]);
+    expect(nPlusOne.findings).toMatchObject([
+      {
+        type: 'server-n-plus-one',
+        verdict: 'regression',
+        subject: 'GET api.test/users/:id',
+        base: '1× · 1 ms',
+        pr: '8× · 8 ms',
+      },
+    ]);
+    const more = callFindings('f', [calls(2), calls(2)], [calls(2, 6), calls(2, 6)]);
+    expect(more.findings).toMatchObject([
+      { type: 'more-server-calls', verdict: 'warning', subject: 'Server calls', extraQueries: 6 },
+    ]);
+  });
+  it('compares nothing when only one side had call spans', () => {
+    const none: RunMetrics = { cls: 0, requests: 0, spans: { count: 0, systems: {} } };
+    expect(callFindings('f', [none, none], [calls(8), calls(8)])).toEqual({
+      findings: [],
+      oneSided: true,
+    });
+    expect(callFindings('f', [none], [none])).toEqual({ findings: [], oneSided: false });
+  });
+  it('blocks only with 2 pairs, and counts calls, in the analysis', () => {
+    const sample = (side: 'base' | 'pr', pair: number, metrics: RunMetrics): SampleRun => ({
+      flow: 'f',
+      side,
+      pair,
+      metrics,
+    });
+    const analysis = analyzeComparison(
+      [
+        sample('base', 0, calls(1)),
+        sample('pr', 0, calls(8)),
+        sample('base', 1, calls(1)),
+        sample('pr', 1, calls(8)),
+      ],
+      { mode: 'quick', seed: 'test' },
+    );
+    expect(analysis.findings.find((f) => f.type === 'server-n-plus-one')?.verdict).toBe(
+      'regression',
+    );
+    expect(
+      analysis.results.find((r) => r.kind === 'count' && r.metric === 'Server calls'),
+    ).toMatchObject({
+      base: 1,
+      pr: 8,
+    });
   });
 });

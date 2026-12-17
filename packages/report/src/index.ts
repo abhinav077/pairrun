@@ -10,6 +10,8 @@ export {
   MAX_VISIBLE_ROWS,
   type CommentContext,
   type CommentSelection,
+  type OtelContext,
+  type SideOtel,
   type ComparedCommits,
   type ComparedUrls,
   type GithubContext,

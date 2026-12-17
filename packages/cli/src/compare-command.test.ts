@@ -1,4 +1,5 @@
 import {
+  analyzeComparison,
   notRunAnalysis,
   type ComparisonAnalysis,
   type Finding,
@@ -14,7 +15,9 @@ import {
   commentSelection,
   decideAt,
   evidenceByFlow,
+  otelContext,
   stoppedEarly,
+  withOtelNote,
   withProbeNote,
 } from './compare-command.js';
 import { ConfigError, EXIT, exitCodeFor, main, parseCompareArgs, summaryLine } from './index.js';
@@ -530,6 +533,63 @@ describe('evidenceByFlow', () => {
       { flow: 'a', base: [evidence('one')], pr: [evidence('two')] },
       { flow: 'b', base: [], pr: [evidence('three')] },
     ]);
+  });
+});
+
+describe('server spans (spec §13 D6e, D6f)', () => {
+  const record = (
+    side: 'base' | 'pr',
+    kind: 'timing' | 'diagnostic',
+    spans?: NonNullable<RunRecord['metrics']>['spans'],
+  ): RunRecord => ({
+    flow: 'f',
+    side,
+    kind,
+    pair: 0,
+    sequence: 0,
+    metrics: {
+      cls: 0,
+      requests: 1,
+      steps: [],
+      ...(spans === undefined ? {} : { spans }),
+      serverCalls: {
+        steps: [{ step: 'open', calls: [{ key: 'GET a.test/x', count: 3, ms: 2 }], ms: 2 }],
+      },
+    },
+    steps: [],
+    duration: 1,
+    blockedHosts: [],
+  });
+
+  it("sums each side's spans over the measured runs, and says whose they were", () => {
+    expect(otelContext([record('base', 'timing'), record('pr', 'timing')])).toBeUndefined();
+    expect(
+      otelContext([
+        record('base', 'timing', { count: 4, systems: { sqlite: 'pairrun' } }),
+        record('base', 'timing', { count: 6, systems: { sqlite: 'pairrun' }, calls: 'pairrun' }),
+        record('pr', 'timing', { count: 5, systems: { mysql: 'app', sqlite: 'pairrun' } }),
+        record('pr', 'diagnostic', { count: 99, systems: { redis: 'app' } }),
+      ]),
+    ).toEqual({
+      base: { spans: 10, systems: ['sqlite'], calls: true, from: 'pairrun' },
+      pr: { spans: 5, systems: ['mysql', 'sqlite'], calls: false, from: 'both' },
+    });
+  });
+
+  it("hands the server's calls to the cause finder as queries", () => {
+    const [flow] = evidenceByFlow([record('pr', 'diagnostic')]);
+    expect(flow?.calls?.pr[0]?.steps[0]?.queries).toEqual([
+      { sql: 'GET a.test/x', count: 3, ms: 2 },
+    ]);
+  });
+
+  it('notes a receiver that could not start', () => {
+    const analysis = analyzeComparison([], { seed: 's' });
+    expect(withOtelNote(analysis, { on: false, reason: 'no free port' }).notes).toContain(
+      "Server spans weren't collected: no free port",
+    );
+    expect(withOtelNote(analysis, { on: false }).notes).toEqual(analysis.notes);
+    expect(withOtelNote(analysis, { on: true }).notes).toEqual(analysis.notes);
   });
 });
 

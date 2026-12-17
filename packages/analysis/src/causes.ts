@@ -85,6 +85,11 @@ export interface FlowEvidence {
    * gave them (F1b): where a database finding's queries came from.
    */
   readonly queries?: { readonly base: readonly RunQueries[]; readonly pr: readonly RunQueries[] };
+  /**
+   * Each run's outgoing server calls (spec §13 D6e), as queries keyed by the call's key, with
+   * the stacks pairrun's preload or the app's spans gave them.
+   */
+  readonly calls?: { readonly base: readonly RunQueries[]; readonly pr: readonly RunQueries[] };
 }
 
 /** F9 for one flow: what got slower, seen side by side. */
@@ -140,7 +145,12 @@ export function attachCauses(analysis: ComparisonAnalysis, input: CauseInput): C
   const findings = analysis.findings.map((finding) => {
     if (finding.verdict === 'info') return finding;
     const runs = evidenceOf(finding.flow);
-    const queries = byFlow.get(finding.flow)?.queries;
+    const evidence = byFlow.get(finding.flow);
+    // The server-call findings read their calls the way query findings read queries.
+    const queries =
+      finding.type === 'server-n-plus-one' || finding.type === 'more-server-calls'
+        ? evidence?.calls
+        : evidence?.queries;
     const cause = decide(
       finder.forFinding(finding, runs, queries),
       packageStacks(finding, runs, queries),
@@ -303,8 +313,10 @@ function packageStacks(
     );
   switch (finding.type) {
     case 'query-n-plus-one':
+    case 'server-n-plus-one':
       return ofQueries((sql) => sql === finding.subject);
-    case 'more-queries': {
+    case 'more-queries':
+    case 'more-server-calls': {
       const grown = grownShapes(queries, finding.step);
       return ofQueries((sql) => grown.includes(sql));
     }
@@ -426,7 +438,13 @@ class CauseFinder {
         const stacks = queryStacks(queries, finding.step, (sql) => sql === finding.subject);
         return this.fromStacks(stacks) ?? this.fromWords(finding.subject);
       }
-      case 'more-queries': {
+      case 'server-n-plus-one': {
+        // D6e: the calls' stacks, then the call's path in the diff's words.
+        const stacks = queryStacks(queries, finding.step, (key) => key === finding.subject);
+        return this.fromStacks(stacks) ?? this.fromWords(finding.subject);
+      }
+      case 'more-queries':
+      case 'more-server-calls': {
         const grown = grownShapes(queries, finding.step);
         return this.fromStacks(queryStacks(queries, finding.step, (sql) => grown.includes(sql)));
       }

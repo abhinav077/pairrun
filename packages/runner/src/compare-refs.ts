@@ -249,6 +249,11 @@ export type CompareRefsResult =
        * database.
        */
       readonly databaseProbe?: DatabaseProbe;
+      /**
+       * Whether the OpenTelemetry receivers ran (D6f): off with the first side's reason when one
+       * couldn't start. Missing when `app.otel: false`.
+       */
+      readonly otelProbe?: DatabaseProbe;
     })
   | (CompareRefsSetup & {
       /** Nothing to measure (B6e): the PR changes only ignored files, or files no flow loads. */
@@ -671,6 +676,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const probes = { base: sides.base.databaseProbe, pr: sides.pr.databaseProbe };
     for (const note of probeNotes(probes, probesAtStart)) log(note);
     const databaseProbe = comparisonProbe(probes.base, probes.pr);
+    const otelProbe = comparisonProbe(sides.base.otelProbe, sides.pr.otelProbe);
     // For the cause finder (F6), read before the worktrees go.
     const diff = await prDiff(repo.root, baseSha, prSha).catch(() => undefined);
     // F10: the lockfiles it changed, at both commits, for the dependency bumps.
@@ -719,6 +725,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       appDir: appPath === '.' ? '' : appPath,
       ...(shipped.length === 0 ? {} : { frontEndFiles: shipped }),
       ...(databaseProbe === undefined ? {} : { databaseProbe }),
+      ...(otelProbe === undefined ? {} : { otelProbe }),
     };
   } catch (error) {
     // After Ctrl-C, whatever failed was most likely stopped: say so, not that it broke.

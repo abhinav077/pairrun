@@ -37,7 +37,7 @@ import {
   type TimingMetricName,
 } from '@pairrun/analysis';
 import type { NoiseLevels, NoiseMetric, ThresholdFloors } from '@pairrun/config';
-import type { RunQueries } from '@pairrun/probes';
+import type { RunQueries, RunServerCalls } from '@pairrun/probes';
 import {
   formatComment,
   htmlReport,
@@ -45,6 +45,8 @@ import {
   type CommentContext,
   type CommentSelection,
   type HtmlRun,
+  type OtelContext,
+  type SideOtel,
   type HtmlScreenshot,
 } from '@pairrun/report';
 import {
@@ -573,7 +575,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   const { dropPairs } = analyzed;
   const diff = result.diff === undefined ? undefined : parseDiff(result.diff);
   const withNotes = withStopNote(
-    withProbeNote(analyzed.analysis, result.databaseProbe),
+    withOtelNote(withProbeNote(analyzed.analysis, result.databaseProbe), result.otelProbe),
     comparison,
   );
   // F10: the packages the PR bumped, from the lockfiles it changed.
@@ -597,8 +599,10 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     run.kind === 'timing' && run.resetMs !== undefined ? [run.resetMs] : [],
   );
   const medianResetMs = resets.length === 0 ? undefined : median(resets);
+  const otel = otelContext(comparison.runs);
   const json = {
     ...setup,
+    ...(otel === undefined ? {} : { otel }),
     pairs: comparison.pairs,
     ...(comparison.stop === undefined ? {} : { stop: comparison.stop }),
     browser: result.browser,
@@ -610,6 +614,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   };
   const rawPath = shownPath(args, saveResult(dir, json));
   const context: CommentContext = {
+    ...(otel === undefined ? {} : { otel }),
     pairs: comparison.pairs,
     ...(comparison.stop === undefined ? {} : { stop: comparison.stop }),
     browser: result.browser,
@@ -642,6 +647,53 @@ export function withProbeNote(
       `Database queries weren't counted${probe.reason === undefined ? '.' : `: ${probe.reason}`}`,
     ],
   };
+}
+
+/** The analysis, with a note when a side's OpenTelemetry receiver couldn't start (D6f). */
+export function withOtelNote(
+  analysis: ComparisonAnalysis,
+  probe: { readonly on: boolean; readonly reason?: string } | undefined,
+): ComparisonAnalysis {
+  if (probe === undefined || probe.on || probe.reason === undefined) return analysis;
+  return {
+    ...analysis,
+    notes: [...analysis.notes, `Server spans weren't collected: ${probe.reason}`],
+  };
+}
+
+/**
+ * Each side's spans over its measured runs (D6f), or undefined when no run had a receiver.
+ */
+export function otelContext(runs: readonly RunRecord[]): OtelContext | undefined {
+  const measured = runs.filter((run) => run.kind === 'timing' && run.metrics?.spans !== undefined);
+  if (measured.length === 0) return undefined;
+  const side = (name: 'base' | 'pr'): SideOtel => {
+    const own = measured.filter((run) => run.side === name);
+    const systems = new Set<string>();
+    const from = new Set<'app' | 'pairrun'>();
+    let spans = 0;
+    let calls = false;
+    for (const run of own) {
+      const summary = run.metrics?.spans;
+      if (summary === undefined) continue;
+      spans += summary.count;
+      for (const [system, source] of Object.entries(summary.systems)) {
+        systems.add(system);
+        from.add(source);
+      }
+      if (summary.calls !== undefined) {
+        calls = true;
+        from.add(summary.calls);
+      }
+    }
+    return {
+      spans,
+      systems: [...systems].sort(),
+      calls,
+      ...(from.size === 0 ? {} : { from: from.size === 2 ? 'both' : [...from][0] }),
+    };
+  };
+  return { base: side('base'), pr: side('pr') };
 }
 
 /**
@@ -857,24 +909,40 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
     readonly base: NonNullable<RunRecord['evidence']>[];
     readonly pr: NonNullable<RunRecord['evidence']>[];
     readonly queries: { readonly base: RunQueries[]; readonly pr: RunQueries[] };
+    readonly calls: { readonly base: RunQueries[]; readonly pr: RunQueries[] };
   }
   const flows = new Map<string, Entry>();
   for (const run of runs) {
     const queries = run.failure === undefined ? run.metrics?.queries : undefined;
-    if (run.evidence === undefined && queries === undefined) continue;
+    const calls = run.failure === undefined ? run.metrics?.serverCalls : undefined;
+    if (run.evidence === undefined && queries === undefined && calls === undefined) continue;
     let entry = flows.get(run.flow);
     if (entry === undefined) {
-      flows.set(run.flow, (entry = { base: [], pr: [], queries: { base: [], pr: [] } }));
+      entry = { base: [], pr: [], queries: { base: [], pr: [] }, calls: { base: [], pr: [] } };
+      flows.set(run.flow, entry);
     }
     if (run.evidence !== undefined) entry[run.side].push(run.evidence);
     if (queries !== undefined) entry.queries[run.side].push(queries);
+    if (calls !== undefined) entry.calls[run.side].push(callsAsQueries(calls));
   }
-  return [...flows].map(([flow, { base, pr, queries }]) => ({
+  return [...flows].map(([flow, { base, pr, queries, calls }]) => ({
     flow,
     base,
     pr,
     ...(queries.pr.length === 0 ? {} : { queries }),
+    ...(calls.pr.length === 0 ? {} : { calls }),
   }));
+}
+
+/** A run's server calls in the shape of queries, with their stacks (for the cause finder). */
+function callsAsQueries(calls: RunServerCalls): RunQueries {
+  return {
+    steps: calls.steps.map((step) => ({
+      step: step.step,
+      ms: step.ms,
+      queries: step.calls.map(({ key, ...rest }) => ({ sql: key, ...rest })),
+    })),
+  };
 }
 
 /** Which flows ran (B6f), as the comment shows it; nothing when selection was off. */

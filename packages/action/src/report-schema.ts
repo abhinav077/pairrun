@@ -77,7 +77,7 @@ const range = z.tuple([z.number(), z.number()]);
 const countResult = z.object({
   kind: z.literal('count'),
   flow: text(),
-  metric: z.enum(['Requests', 'Queries']),
+  metric: z.enum(['Requests', 'Queries', 'Server calls']),
   runs: count(),
   base: optional(z.number()),
   pr: optional(z.number()),
@@ -102,6 +102,8 @@ const finding = z.object({
     'new-error',
     'query-n-plus-one',
     'more-queries',
+    'server-n-plus-one',
+    'more-server-calls',
   ]),
   flow: text(),
   step: text(),
@@ -112,6 +114,7 @@ const finding = z.object({
   errorKind: optional(z.enum(['exception', 'rejection', 'console', 'http', 'failed-request'])),
   header: optional(z.enum(['Cache-Control', 'ETag'])),
   route: optional(text()),
+  system: optional(text()),
   extraQueries: optional(z.number()),
   extraMs: optional(z.number()),
   cause: optional(cause),
@@ -178,7 +181,14 @@ export const analysisSchema = z.object({
 });
 
 const commit = z.object({ ref: text(), sha: text(64) });
-export const contextSchema = z.object({
+export const sideOtel = z.object({
+  spans: count(),
+  systems: list(text(64)),
+  calls: z.boolean(),
+  from: optional(z.enum(['app', 'pairrun', 'both'])),
+});
+
+const contextSchema = z.object({
   pairs: count(),
   stop: optional(
     z.object({
@@ -219,6 +229,12 @@ export const contextSchema = z.object({
       date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       ageDays: z.number().int().nonnegative(),
       setupChanged: z.boolean(),
+    }),
+  ),
+  otel: optional(
+    z.object({
+      base: sideOtel,
+      pr: sideOtel,
     }),
   ),
   selection: optional(

@@ -234,6 +234,22 @@ describe('formatComment', () => {
     );
   });
 
+  it('says where the server spans came from (spec §13 D6f)', () => {
+    const analysis = analysisWith({ results: [lcp({ verdict: 'pass' })] });
+    const side = { spans: 10, systems: ['sqlite'], calls: true, from: 'pairrun' } as const;
+    expect(formatComment(analysis, { ...commits, otel: { base: side, pr: side } })).toContain(
+      "Server spans: SQLite queries and outgoing calls from OpenTelemetry (pairrun's Node preload).",
+    );
+    const app = { spans: 3, systems: ['mysql'], calls: false, from: 'app' } as const;
+    expect(formatComment(analysis, { ...commits, otel: { base: app, pr: side } })).toContain(
+      "Server spans: MySQL, SQLite queries and outgoing calls from OpenTelemetry (the app's own OpenTelemetry and pairrun's Node preload).",
+    );
+    const none = { spans: 0, systems: [], calls: false } as const;
+    expect(formatComment(analysis, { ...commits, otel: { base: none, pr: none } })).not.toContain(
+      'Server spans',
+    );
+  });
+
   it('says what was compared for two commits, and the notes', () => {
     const analysis = analysisWith({
       results: [lcp({ verdict: 'pass' })],
@@ -635,6 +651,42 @@ describe('formatting helpers', () => {
     expect(text).toContain(
       `| ✅ | search | Queries in all | 1,500 → 13,845 (see the table above) | ${rule} |`,
     );
+  });
+
+  it("names another database's queries and the server's outgoing calls (spec §13 D3.5, D6e)", () => {
+    const text = formatComment(
+      analysisWith({
+        outcome: 'regression',
+        findings: [
+          finding({
+            type: 'query-n-plus-one',
+            verdict: 'regression',
+            subject: 'select * from tags where memo_id = ?',
+            system: 'sqlite',
+            pr: '12×',
+          }),
+          finding({
+            type: 'server-n-plus-one',
+            verdict: 'regression',
+            subject: 'GET api.github.com/users/:id',
+            pr: '8×',
+          }),
+          finding({
+            type: 'more-server-calls',
+            subject: 'Server calls',
+            base: '2×',
+            pr: '9×',
+            extraQueries: 7,
+          }),
+        ],
+      }),
+      context,
+    );
+    expect(text).toContain('| N+1 queries (SQLite) |');
+    expect(text).toMatch(
+      /\| Server calls \| 1× \| 8× \| `GET api\.github\.com\/users\/:id` \| N\+1 server calls \|/,
+    );
+    expect(text).toMatch(/\| \+7 calls \| More server calls \|/);
   });
 
   it('shows a query as it is written: operators kept, a long one cut in the middle', () => {

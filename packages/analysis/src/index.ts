@@ -6,6 +6,7 @@ export {
   notRunAnalysis,
   commonLoadStep,
   crossProbeLink,
+  systemName,
   LINK_SHARE,
   median,
   TIMING_METRICS,
@@ -97,7 +98,9 @@ export {
 export {
   QUERY_COUNT_MIN,
   QUERY_COUNT_SHARE,
+  callFindings,
   queryFindings,
+  totalCalls,
   totalQueries,
   type QueryFindings,
 } from './query-findings.js';

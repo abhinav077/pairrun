@@ -22,7 +22,13 @@
  * one), so the extra queries can only show as "more queries", a warning.
  */
 
-import type { QueryCount, RunMetrics, RunQueries, StepQueries } from '@pairrun/probes';
+import type {
+  QueryCount,
+  RunMetrics,
+  RunQueries,
+  RunServerCalls,
+  StepQueries,
+} from '@pairrun/probes';
 
 import { median } from './median.js';
 import { N_PLUS_ONE_BASE, N_PLUS_ONE_MIN, times, type Finding } from './network-findings.js';
@@ -43,6 +49,33 @@ export interface QueryFindings {
    * most the database can have added to the step. The cross-probe sentence (F5) is capped by it.
    */
   readonly stepExtraMs: ReadonlyMap<string, number>;
+  /**
+   * Databases whose queries came from only one side's spans (D6d: an app that adds or removes
+   * its instrumentation), so they weren't compared. Sorted.
+   */
+  readonly oneSided: readonly string[];
+}
+
+/** The two kinds of counted things: queries (D3) and the server's outgoing calls (D6e). */
+interface Kind {
+  readonly nPlusOne: 'query-n-plus-one' | 'server-n-plus-one';
+  readonly more: 'more-queries' | 'more-server-calls';
+  readonly subject: string;
+}
+const QUERIES: Kind = {
+  nPlusOne: 'query-n-plus-one',
+  more: 'more-queries',
+  subject: 'Database queries',
+};
+const CALLS: Kind = {
+  nPlusOne: 'server-n-plus-one',
+  more: 'more-server-calls',
+  subject: 'Server calls',
+};
+
+/** A shape's key: the database and the shape, so two databases' same text stay apart. */
+function shapeKey(query: QueryCount): string {
+  return `${query.system ?? ''}\u0000${query.sql}`;
 }
 
 /**
@@ -55,10 +88,14 @@ export function queryFindings(
   pr: readonly RunMetrics[],
 ): QueryFindings {
   // Results saved before M7, or an app without a database, have no queries: nothing to compare.
-  const baseQueries = queriesOf(base);
-  const prQueries = queriesOf(pr);
+  // A database only one side's spans ever saw isn't compared (D6d).
+  const oneSided = oneSidedSystems(base, pr);
+  const keep = (runs: readonly RunMetrics[]): RunMetrics[] =>
+    oneSided.length === 0 ? [...runs] : runs.map((run) => withoutSystems(run, oneSided));
+  const baseQueries = queriesOf(keep(base));
+  const prQueries = queriesOf(keep(pr));
   if (baseQueries === undefined || prQueries === undefined) {
-    return { findings: [], perFlow: false, stepExtraMs: new Map() };
+    return { findings: [], perFlow: false, stepExtraMs: new Map(), oneSided };
   }
 
   // One run without step markers means no run's steps can be lined up with it.
@@ -73,13 +110,104 @@ export function queryFindings(
   for (const step of stepNames([...baseRuns, ...prRuns])) {
     const base = baseRuns.map((steps) => stepOf(steps, step));
     const pr = prRuns.map((steps) => stepOf(steps, step));
-    findings.push(...stepFindings(flow, step, base, pr, perFlow));
+    findings.push(...stepFindings(flow, step, base, pr, perFlow, QUERIES));
     stepExtraMs.set(
       step,
       Math.max(0, tenth(median(pr.map((s) => s.ms)) - median(base.map((s) => s.ms)))),
     );
   }
-  return { findings, perFlow, stepExtraMs };
+  return { findings, perFlow, stepExtraMs, oneSided };
+}
+
+/**
+ * The server's outgoing-call findings of one flow (spec §13 D6e): D3's rules on calls. Runs
+ * without call data are left out; when only one side's runs ever had call spans, nothing is
+ * compared (`oneSided`).
+ */
+export function callFindings(
+  flow: string,
+  base: readonly RunMetrics[],
+  pr: readonly RunMetrics[],
+): { readonly findings: Finding[]; readonly oneSided: boolean } {
+  const seen = (runs: readonly RunMetrics[]): boolean =>
+    runs.some((run) => run.spans?.calls !== undefined || run.serverCalls !== undefined);
+  const baseSeen = seen(base);
+  const prSeen = seen(pr);
+  if (baseSeen !== prSeen) return { findings: [], oneSided: true };
+  const asQueries = (runs: readonly RunMetrics[]): RunQueries[] =>
+    runs.flatMap((run) => (run.serverCalls === undefined ? [] : [callsAsQueries(run.serverCalls)]));
+  const baseRuns = asQueries(base);
+  const prRuns = asQueries(pr);
+  if (baseRuns.length === 0 || prRuns.length === 0) return { findings: [], oneSided: false };
+  const findings: Finding[] = [];
+  for (const step of stepNames([...baseRuns, ...prRuns].map((r) => r.steps))) {
+    findings.push(
+      ...stepFindings(
+        flow,
+        step,
+        baseRuns.map((r) => stepOf(r.steps, step)),
+        prRuns.map((r) => stepOf(r.steps, step)),
+        false,
+        CALLS,
+      ),
+    );
+  }
+  return { findings, oneSided: false };
+}
+
+/** Calls in the shape of queries, so the same rules count them. */
+function callsAsQueries(calls: RunServerCalls): RunQueries {
+  return {
+    steps: calls.steps.map((step) => ({
+      step: step.step,
+      ms: step.ms,
+      queries: step.calls.map((call) => ({
+        sql: call.key,
+        count: call.count,
+        ms: call.ms,
+        ...(call.route === undefined ? {} : { route: call.route }),
+      })),
+    })),
+  };
+}
+
+/** How many outgoing calls a run made in all. */
+export function totalCalls(calls: RunServerCalls): number {
+  return calls.steps.reduce(
+    (sum, step) => sum + step.calls.reduce((n, call) => n + call.count, 0),
+    0,
+  );
+}
+
+/** Databases (from spans) one side's runs saw and the other's never did. */
+function oneSidedSystems(base: readonly RunMetrics[], pr: readonly RunMetrics[]): string[] {
+  const seen = (runs: readonly RunMetrics[]): Set<string> => {
+    const systems = new Set<string>();
+    for (const run of runs) {
+      for (const system of Object.keys(run.spans?.systems ?? {})) systems.add(system);
+      for (const step of run.queries?.steps ?? []) {
+        for (const query of step.queries) if (query.system !== undefined) systems.add(query.system);
+      }
+    }
+    return systems;
+  };
+  const b = seen(base);
+  const p = seen(pr);
+  return [...new Set([...b, ...p])].filter((system) => b.has(system) !== p.has(system)).sort();
+}
+
+function withoutSystems(run: RunMetrics, systems: readonly string[]): RunMetrics {
+  if (run.queries === undefined) return run;
+  return {
+    ...run,
+    queries: {
+      ...run.queries,
+      steps: run.queries.steps.map((step) => ({
+        ...step,
+        queries: step.queries.filter((q) => q.system === undefined || !systems.includes(q.system)),
+      })),
+    },
+  };
 }
 
 /** How many queries a run made in all. */
@@ -107,11 +235,18 @@ function wholeFlow(queries: RunQueries): StepQueries {
     ms: number;
     readonly routes: Set<string | undefined>;
   }
-  const bySql = new Map<string, Merged>();
+  const bySql = new Map<string, Merged & { readonly sql: string; readonly system?: string }>();
   for (const step of queries.steps) {
     for (const query of step.queries) {
-      const entry: Merged = bySql.get(query.sql) ?? { count: 0, ms: 0, routes: new Set() };
-      bySql.set(query.sql, entry);
+      const key = shapeKey(query);
+      const entry = bySql.get(key) ?? {
+        sql: query.sql,
+        ...(query.system === undefined ? {} : { system: query.system }),
+        count: 0,
+        ms: 0,
+        routes: new Set<string | undefined>(),
+      };
+      bySql.set(key, entry);
       entry.count += query.count;
       entry.ms += query.ms;
       entry.routes.add(query.route);
@@ -119,10 +254,11 @@ function wholeFlow(queries: RunQueries): StepQueries {
   }
   const merged = [...bySql.entries()]
     .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([sql, entry]): QueryCount => {
+    .map(([, entry]): QueryCount => {
       const [route] = entry.routes;
       return {
-        sql,
+        sql: entry.sql,
+        ...(entry.system === undefined ? {} : { system: entry.system }),
         count: entry.count,
         ms: entry.ms,
         ...(entry.routes.size === 1 && route !== undefined ? { route } : {}),
@@ -207,10 +343,11 @@ function stepFindings(
   pr: readonly StepQueries[],
   /** The step is a whole flow added up (a step marker was missing): no N+1 can be judged. */
   merged: boolean,
+  kind: Kind,
 ): Finding[] {
-  const find = (side: readonly StepQueries[], sql: string): (QueryCount | undefined)[] =>
-    side.map((s) => s.queries.find((q) => q.sql === sql));
-  const shapes = [...new Set([...base, ...pr].flatMap((s) => s.queries.map((q) => q.sql)))].sort();
+  const find = (side: readonly StepQueries[], key: string): (QueryCount | undefined)[] =>
+    side.map((s) => s.queries.find((q) => shapeKey(q) === key));
+  const shapes = [...new Set([...base, ...pr].flatMap((s) => s.queries.map(shapeKey)))].sort();
   const findings: Finding[] = [];
 
   const nPlusOne = merged
@@ -222,21 +359,23 @@ function stepFindings(
           pr: find(pr, sql).map((q) => q?.count ?? 0),
         })),
       );
-  for (const sql of shapes) {
-    if (!nPlusOne.has(sql)) continue;
-    const b = find(base, sql);
-    const p = find(pr, sql);
+  for (const key of shapes) {
+    if (!nPlusOne.has(key)) continue;
+    const b = find(base, key);
+    const p = find(pr, key);
+    const shape = p.find((q) => q !== undefined) ?? b.find((q) => q !== undefined);
     const baseCounts = b.map((q) => q?.count ?? 0);
     const prCounts = p.map((q) => q?.count ?? 0);
     const baseMs = b.map((q) => q?.ms ?? 0);
     const prMs = p.map((q) => q?.ms ?? 0);
     const route = agreedRoute(p);
     findings.push({
-      type: 'query-n-plus-one',
+      type: kind.nPlusOne,
       flow,
       step,
       verdict: 'regression',
-      subject: sql,
+      subject: shape?.sql ?? key,
+      ...(shape?.system === undefined ? {} : { system: shape.system }),
       base: describe(baseCounts, baseMs),
       pr: describe(prCounts, prMs),
       ...(route === undefined ? {} : { route }),
@@ -245,7 +384,8 @@ function stepFindings(
   }
 
   // Query count (D3.1), without the shapes reported just above: they'd be counted twice.
-  const rest = (s: StepQueries): QueryCount[] => s.queries.filter((q) => !nPlusOne.has(q.sql));
+  const rest = (s: StepQueries): QueryCount[] =>
+    s.queries.filter((q) => !nPlusOne.has(shapeKey(q)));
   const baseCounts = base.map((s) => countOf(rest(s)));
   const prCounts = pr.map((s) => countOf(rest(s)));
   const more = Math.min(...prCounts) - Math.max(...baseCounts);
@@ -260,7 +400,7 @@ function stepFindings(
     const restMs = (s: StepQueries): number => {
       const sum = (queries: readonly QueryCount[]): number =>
         queries.reduce((total, q) => total + q.ms, 0);
-      const reported = sum(s.queries.filter((q) => nPlusOne.has(q.sql)));
+      const reported = sum(s.queries.filter((q) => nPlusOne.has(shapeKey(q))));
       const left = s.ms - reported;
       // The N+1 shapes overlapped the others, so their own times add up to more than the
       // step's: only then fall back to the remaining shapes' own times.
@@ -270,11 +410,11 @@ function stepFindings(
     const prMs = pr.map(restMs);
     const route = agreedRoute(pr.flatMap(rest));
     findings.push({
-      type: 'more-queries',
+      type: kind.more,
       flow,
       step,
       verdict: 'warning',
-      subject: 'Database queries',
+      subject: kind.subject,
       base: describe(baseCounts, baseMs),
       pr: describe(prCounts, prMs),
       ...(route === undefined ? {} : { route }),

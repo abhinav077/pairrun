@@ -134,3 +134,10 @@ export {
   type SettingEffect,
   type VerdictCounts,
 } from './noise-report.js';
+export {
+  eachText,
+  SLOW_QUERY_MIN_EXTRA_MS,
+  SLOW_QUERY_MIN_PAIRS,
+  SLOW_QUERY_RATIO,
+  slowQueryFindings,
+} from './slow-queries.js';

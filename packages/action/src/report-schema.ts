@@ -40,7 +40,7 @@ const cause = z.object({
   file: text(),
   line: z.number().int().positive(),
   label: z.enum(['in-diff', 'called-from-diff', 'likely']),
-  how: z.enum(['stack', 'url', 'ran', 'words', 'package']),
+  how: z.enum(['stack', 'url', 'ran', 'words', 'package', 'index']),
   seen: optional(z.object({ file: text(), line: z.number().int().positive() })),
   package: optional(
     z.object({
@@ -104,6 +104,7 @@ const finding = z.object({
     'more-queries',
     'server-n-plus-one',
     'more-server-calls',
+    'slow-query',
   ]),
   flow: text(),
   step: text(),
@@ -117,6 +118,13 @@ const finding = z.object({
   system: optional(text()),
   extraQueries: optional(z.number()),
   extraMs: optional(z.number()),
+  slower: optional(z.number().nonnegative()),
+  plan: optional(
+    z.object({
+      newFullScans: list(z.object({ relation: text(), was: text() }), 50),
+      text: text(LONG_TEXT),
+    }),
+  ),
   cause: optional(cause),
 });
 
@@ -237,6 +245,7 @@ const contextSchema = z.object({
       pr: sideOtel,
     }),
   ),
+  queryPlans: optional(z.object({ shapes: count() })),
   selection: optional(
     z.object({
       reason: z.enum(['off', 'no-coverage', 'all-unknown', 'selected', 'not-covered', 'ignored']),

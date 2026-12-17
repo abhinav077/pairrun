@@ -43,7 +43,8 @@ export type FindingType =
   | 'query-n-plus-one'
   | 'more-queries'
   | 'server-n-plus-one'
-  | 'more-server-calls';
+  | 'more-server-calls'
+  | 'slow-query';
 
 /** `regression` blocks; `warning` doesn't; `info` is only worth knowing (a removed request). */
 export type FindingVerdict = 'regression' | 'warning' | 'info';
@@ -80,6 +81,17 @@ export interface Finding {
   readonly extraQueries?: number;
   /** For the database findings: how much longer they took, in ms (D3's "took"). */
   readonly extraMs?: number;
+  /** For `slow-query` (spec §13 D3.3): PR's median time per execution over base's. */
+  readonly slower?: number;
+  /**
+   * For `slow-query` (D3.4): how Postgres's plan changed, when both sides' plans were read and
+   * differ. A new full scan makes the finding block.
+   */
+  readonly plan?: {
+    readonly newFullScans: readonly { readonly relation: string; readonly was: string }[];
+    /** In words: "full scan on `reviews` (was index `reviews_product_id_idx`)". */
+    readonly text: string;
+  };
   /** The changed line it most likely came from (F2, F6), when the PR's diff is known. */
   readonly cause?: Cause;
 }

@@ -58,7 +58,7 @@ export interface Cause {
   readonly line: number;
   readonly label: CauseLabel;
   /** How it was found. */
-  readonly how: 'stack' | 'url' | 'ran' | 'words' | 'package';
+  readonly how: 'stack' | 'url' | 'ran' | 'words' | 'package' | 'index';
   /** The dependency bump it is (F10): the line is the one the bump is tied to. */
   readonly package?: CausePackage;
   /** Where the browser saw it, when that's another line: the frame that sent or threw. */
@@ -314,6 +314,7 @@ function packageStacks(
   switch (finding.type) {
     case 'query-n-plus-one':
     case 'server-n-plus-one':
+    case 'slow-query':
       return ofQueries((sql) => sql === finding.subject);
     case 'more-queries':
     case 'more-server-calls': {
@@ -340,6 +341,15 @@ function packageStacks(
 }
 
 /** Causes from the PR's dependency bumps (F10). */
+/** A line that drops an index: SQL, Drizzle/knex-style calls, Rails and Alembic migrations. */
+const DROP_INDEX = /\bdrop\s+index\b|\bdropIndex\b|\bremove_index\b|\bdrop_index\b/i;
+
+/** True when `name` is in `text` as a whole word (quotes and dots around it are fine). */
+function containsWord(text: string, name: string): boolean {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^A-Za-z0-9_])${escaped}($|[^A-Za-z0-9_])`).test(text);
+}
+
 class BumpCauses {
   readonly #byName: ReadonlyMap<string, Bump>;
   /** Direct dependencies first, then by name: the order a choice between bumps follows. */
@@ -438,6 +448,14 @@ class CauseFinder {
         const stacks = queryStacks(queries, finding.step, (sql) => sql === finding.subject);
         return this.fromStacks(stacks) ?? this.fromWords(finding.subject);
       }
+      case 'slow-query': {
+        // D3.4: a new full scan points at the line that dropped the index first, then the
+        // queries' own stacks (F1c), as for an N+1.
+        const stacks = queryStacks(queries, finding.step, (sql) => sql === finding.subject);
+        return (
+          this.#droppedIndex(finding) ?? this.fromStacks(stacks) ?? this.fromWords(finding.subject)
+        );
+      }
       case 'server-n-plus-one': {
         // D6e: the calls' stacks, then the call's path in the diff's words.
         const stacks = queryStacks(queries, finding.step, (key) => key === finding.subject);
@@ -481,6 +499,32 @@ class CauseFinder {
     }
     if (result.metric === 'TTFB' || result.metric === 'Server CPU') return undefined;
     return this.fromRan(runs, undefined);
+  }
+
+  /**
+   * D3.4: for a slower query whose plan has a new full scan, an added line that drops an index
+   * (SQL `DROP INDEX`, `dropIndex`, `remove_index`, `drop_index`), naming the index base used,
+   * or failing that the table now scanned in full.
+   */
+  #droppedIndex(finding: Finding): Cause | undefined {
+    const scans = finding.plan?.newFullScans ?? [];
+    if (scans.length === 0) return undefined;
+    const indexes = scans.flatMap((scan) =>
+      [...scan.was.matchAll(/index `([^`]+)`/g)].flatMap((m) => (m[1] === undefined ? [] : [m[1]])),
+    );
+    const tables = scans.map((scan) => scan.relation.split('.').at(-1) ?? scan.relation);
+    const drops: { file: string; line: number; text: string }[] = [];
+    for (const file of this.#files) {
+      for (const added of file.added) {
+        if (DROP_INDEX.test(added.text)) drops.push({ file: file.path, ...added });
+      }
+    }
+    const naming = (names: readonly string[]) =>
+      drops.find((drop) => names.some((name) => containsWord(drop.text, name)));
+    const found = naming(indexes) ?? naming(tables);
+    return found === undefined
+      ? undefined
+      : { file: found.file, line: found.line, label: 'in-diff', how: 'index' };
   }
 
   /** A request finding: who sent it, then where its address is written, then what ran. */

@@ -8,6 +8,8 @@ import {
   causePackageText,
   QUERY_COUNT_MIN,
   QUERY_COUNT_SHARE,
+  SLOW_QUERY_MIN_EXTRA_MS,
+  SLOW_QUERY_RATIO,
   systemName,
   type AppFailure,
   type Cause,
@@ -61,6 +63,8 @@ export interface CommentContext {
   readonly selection?: CommentSelection;
   /** D6f: the spans each side's runs had. Missing when no side had a receiver. */
   readonly otel?: OtelContext;
+  /** How many query shapes got a plan from both sides (spec §13 D3.4). */
+  readonly queryPlans?: { readonly shapes: number };
   /** Added by the report workflow (G1, G6, I3): how the result is used on the PR. */
   readonly github?: GithubContext;
 }
@@ -560,7 +564,23 @@ const FINDING_WORDS: Readonly<Record<Finding['type'], readonly [string, string]>
   'more-queries': ['Database', 'More queries'],
   'server-n-plus-one': ['Server calls', 'N+1 server calls'],
   'more-server-calls': ['Server calls', 'More server calls'],
+  'slow-query': ['Database', 'Slower query'],
 };
+
+/** A slower query's plan change (D3.4): " · full scan on `reviews` (was index `…`)". */
+function planPart(finding: Finding): string {
+  if (finding.plan === undefined) return '';
+  // The text marks names with backticks: those parts become code, the rest plain text.
+  const parts = finding.plan.text
+    .split('`')
+    .map((part, i) => (i % 2 === 1 ? `\`${escapeCode(part)}\`` : escape(part)));
+  return ` · ${parts.join('')}`;
+}
+
+/** `40×`, `1.6×`: how many times slower per execution (D3.3). */
+export function slowerText(slower: number): string {
+  return `${String(slower >= 10 ? Math.round(slower) : Math.round(slower * 10) / 10)}×`;
+}
 
 /** `N+1 queries (MySQL)` for a finding from another database's spans (D3.5). */
 function withSystem(label: string, finding: Finding): string {
@@ -592,8 +612,8 @@ function findingRow(finding: Finding): Row {
         ? `+${plural(finding.extraQueries ?? 0, 'query', 'queries')}${during}`
         : finding.type === 'more-server-calls'
           ? `+${plural(finding.extraQueries ?? 0, 'call')}${during}`
-          : finding.type === 'query-n-plus-one'
-            ? `\`${escapeCode(shortenMiddle(finding.subject)) || '(empty statement)'}\`${during}`
+          : finding.type === 'query-n-plus-one' || finding.type === 'slow-query'
+            ? `\`${escapeCode(shortenMiddle(finding.subject)) || '(empty statement)'}\`${during}${planPart(finding)}`
             : `\`${escapeCode(shorten(finding.subject))}\`${during}`;
   return {
     icon: meta.icon,
@@ -602,7 +622,9 @@ function findingRow(finding: Finding): Row {
       escape(finding.step === '' ? finding.flow : `${finding.flow} · ${finding.step}`),
       metric,
       escape(finding.base),
-      escape(finding.pr),
+      escape(
+        finding.slower === undefined ? finding.pr : `${finding.pr} (${slowerText(finding.slower)})`,
+      ),
       subject,
       finding.errorKind === undefined ? withSystem(label, finding) : ERROR_WORDS[finding.errorKind],
     ],
@@ -844,6 +866,12 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
     lines.push(
       `Database queries are counted per flow step ${queriesFrom(ran ? context.otel : undefined)}; a query's shape is its text with the values stripped. The time after a count (\`24× · 14 ms\`) is how long those queries kept the page waiting: each query's own time plus the wait until the next one, up to 10 ms.`,
     );
+    if (analysis.mode !== 'quick') {
+      const plans = context.queryPlans?.shapes ?? 0;
+      lines.push(
+        `A query is slower when its time per execution is at least ${String(Math.round((SLOW_QUERY_RATIO - 1) * 100))}% longer over the pairs (the interval's lower end) and costs at least ${String(SLOW_QUERY_MIN_EXTRA_MS)} ms more per run; that warns, and blocks when Postgres's plan for it has a new full scan.${plans > 0 ? ` Query plans from Postgres's \`EXPLAIN\` (never run) for ${plural(plans, 'query shape')}; only table, index and scan names are kept.` : ''}`,
+      );
+    }
   }
   const github = context.github;
   if (github !== undefined) {

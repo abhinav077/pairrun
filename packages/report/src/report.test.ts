@@ -13,6 +13,7 @@ import {
   formatChange,
   formatComment,
   formatValue,
+  problems,
   stopWords,
   type CommentContext,
 } from './index.js';
@@ -726,6 +727,55 @@ describe('formatting helpers', () => {
       /\| Server calls \| 1× \| 8× \| `GET api\.github\.com\/users\/:id` \| N\+1 server calls \|/,
     );
     expect(text).toMatch(/\| \+7 calls \| More server calls \|/);
+  });
+
+  it('shows a slower query with its time per execution, how many times slower and its plan (spec §13 D3.3, D3.4)', () => {
+    const subject = 'select avg("rating") from "reviews" where "product_id" in (…)';
+    const slow = finding({
+      type: 'slow-query',
+      verdict: 'regression',
+      subject,
+      base: '0.4 ms each',
+      pr: '16 ms each',
+      slower: 40,
+      extraQueries: 0,
+      extraMs: 15.6,
+      plan: {
+        newFullScans: [{ relation: 'reviews', was: 'index `reviews_product_id_idx`' }],
+        text: 'full scan on `reviews` (was index `reviews_product_id_idx`)',
+      },
+      cause: { file: 'drizzle/0001_drop.sql', line: 2, label: 'in-diff', how: 'index' },
+    });
+    const analysis = analysisWith({
+      outcome: 'regression',
+      findings: [slow],
+      results: [
+        {
+          kind: 'count',
+          flow: 'browse',
+          metric: 'Queries',
+          runs: 8,
+          base: 30,
+          pr: 30,
+          baseRange: [30, 30],
+          prRange: [30, 30],
+          verdict: 'pass',
+        },
+      ],
+    });
+    const text = formatComment(analysis, { ...context, queryPlans: { shapes: 3 } });
+    expect(text).toContain(
+      '| ⛔ | browse · open shop | Database | 0.4 ms each | 16 ms each (40×) | `select avg("rating") from "reviews" where "product_id" in (…)` · full scan on `reviews` (was index `reviews_product_id_idx`) | Slower query |',
+    );
+    expect(text).toContain(
+      '📍 **browse · open shop** · Slower query `select avg("rating") from "reviews" where "product_id" in (…)` → `drizzle/0001_drop.sql:2` *(in your diff)*',
+    );
+    expect(text).toContain(
+      "Query plans from Postgres's `EXPLAIN` (never run) for 3 query shapes; only table, index and scan names are kept.",
+    );
+    expect(problems(analysis).map((p) => p.text)).toEqual([
+      `Slower query in "browse · open shop": ${subject} (0.4 ms each → 16 ms each; full scan on \`reviews\` (was index \`reviews_product_id_idx\`))`,
+    ]);
   });
 
   it('shows a query as it is written: operators kept, a long one cut in the middle', () => {

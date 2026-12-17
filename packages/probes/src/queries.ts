@@ -16,6 +16,12 @@ export interface QueryCount {
    * wall time, trips to the database included.
    */
   readonly ms: number;
+  /**
+   * Its executions' own durations added up, in ms (spec §13 D3.3): no gaps between them, and
+   * two that overlap both count. `execMs / count` is the time per execution, which D3.3
+   * compares. Missing in results saved before M21.
+   */
+  readonly execMs?: number;
   /** The request it ran during (`GET /products/:id`), or its sqlcommenter route (spec F1). */
   readonly route?: string;
   /**

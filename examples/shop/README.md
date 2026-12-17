@@ -136,6 +136,8 @@ A full run also checks memory growth on `browse`. On a branch with `'memory-leak
 
 `--config examples/shop/pairrun.compose.yml` does the same with Docker Compose. Each side is its own Compose project, with no fixed ports or names, so it doesn't clash with a shop you started yourself.
 
+`--config examples/shop/pairrun.scaled.yml` seeds 200 times the data (`seed_scale: 200`: about 100,000 orders from other shoppers, on no page) and runs only the account flow. With it, a PR that drops an index shows as a slower query with a full scan; `node scripts/ci-plants.ts drop-index` makes such a PR (a migration that drops `orders_user_id_idx`).
+
 Good to know:
 
 - pairrun compares commits, not your working folder: commit your changes first. `--pr` is `HEAD` unless you say otherwise.

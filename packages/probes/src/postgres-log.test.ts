@@ -323,8 +323,26 @@ describe('runQueries', () => {
       marker(1020, 1),
     ];
     expect(runQueries(statements, { run: RUN, marks: marksFor('a') })).toEqual({
-      steps: [{ step: 'a', queries: [{ sql: 'select ?', count: 1, ms: 1 }], ms: 1 }],
+      steps: [{ step: 'a', queries: [{ sql: 'select ?', count: 1, ms: 1, execMs: 1 }], ms: 1 }],
     });
+  });
+
+  it('keeps the latest text of each shape the app sent, for EXPLAIN (D3.4), and none of the session’s or pairrun’s', () => {
+    const statements = [
+      marker(1000, 0),
+      query(1010, 1, 'BEGIN'),
+      query(1011, 1, 'select * from t where id = 1'),
+      query(1012, 1, 'select * from t where id = 2'),
+      { ...query(1013, 1, 'select * from u'), application: PAIRRUN_APPLICATION },
+      query(1014, 1, 'select * from v where id = $1'),
+      marker(1020, 1),
+    ];
+    const samples = new Map<string, string>();
+    runQueries(statements, { run: RUN, marks: marksFor('a'), samples });
+    expect([...samples]).toEqual([
+      ['select * from t where id = ?', 'select * from t where id = 2'],
+      ['select * from v where id = ?', 'select * from v where id = $1'],
+    ]);
   });
 
   it('adds parse and bind time to the next query on the same connection only', () => {
@@ -347,8 +365,8 @@ describe('runQueries', () => {
     expect(result?.steps[0]?.queries).toEqual([
       // 2 + 3 + 1 = 6 ms from 1006 to 1012: charged to the next start (1019.5), at most 10 ms
       // past its end: 13.5. Then the last one: 1.5.
-      { sql: 'select a from t', count: 2, ms: 15 },
-      { sql: 'select c from t', count: 1, ms: 1 },
+      { sql: 'select a from t', count: 2, ms: 15, execMs: 7.5 },
+      { sql: 'select c from t', count: 1, ms: 1, execMs: 1 },
     ]);
   });
 
@@ -375,7 +393,7 @@ describe('runQueries', () => {
         { step: 'one', queries: [], ms: 0 },
         {
           step: 'two',
-          queries: [{ sql: 'select * from s where id = ?', count: 1, ms: 0.25 }],
+          queries: [{ sql: 'select * from s where id = ?', count: 1, ms: 0.25, execMs: 0.25 }],
           ms: 0.25,
         },
       ],
@@ -401,9 +419,9 @@ describe('runQueries', () => {
     // With the 3 ms added, the first would seem to start before the run's first marker.
     expect(runQueries(statements, { run: RUN, marks: marksFor('one') })?.steps[0]?.queries).toEqual(
       [
-        { sql: 'select ? from b', count: 1, ms: 0.2 },
-        { sql: 'select ? from c', count: 1, ms: 1.5 },
-        { sql: 'select ? from e', count: 1, ms: 1 },
+        { sql: 'select ? from b', count: 1, ms: 0.2, execMs: 0.2 },
+        { sql: 'select ? from c', count: 1, ms: 1.5, execMs: 1.5 },
+        { sql: 'select ? from e', count: 1, ms: 1, execMs: 1 },
       ],
     );
   });
@@ -437,7 +455,7 @@ describe('runQueries', () => {
     expect(runQueries(statements, { run: RUN, marks: marksFor('list', 'next') })).toEqual({
       steps: [
         // 2.2, then for each batch the wait before it (9, 10 and at most 10 ms) and its 1 ms.
-        { step: 'list', queries: [{ sql: select, count: 1, ms: 34.2 }], ms: 34.2 },
+        { step: 'list', queries: [{ sql: select, count: 1, ms: 34.2, execMs: 5.2 }], ms: 34.2 },
         { step: 'next', queries: [], ms: 0 },
       ],
     });
@@ -475,9 +493,9 @@ describe('runQueries', () => {
         {
           step: '',
           queries: [
-            { sql: 'select a', count: 1, ms: 1 },
-            { sql: 'select b', count: 1, ms: 1 },
-            { sql: 'select c', count: 1, ms: 1 },
+            { sql: 'select a', count: 1, ms: 1, execMs: 1 },
+            { sql: 'select b', count: 1, ms: 1, execMs: 1 },
+            { sql: 'select c', count: 1, ms: 1, execMs: 1 },
           ],
           // Each waits for the next one's start, at most 10 ms past its own end: 11 + 11 + 1.
           ms: 23,
@@ -561,9 +579,9 @@ describe('runQueries', () => {
         {
           step: 'add to cart',
           queries: [
-            { sql: 'select * from stock', count: 1, ms: 1 },
+            { sql: 'select * from stock', count: 1, ms: 1, execMs: 1 },
             // 1109→1110, then the gap to the next is cut at 10 ms past its end: 11; plus 2.
-            { sql: 'select ? from cart', count: 2, ms: 13 },
+            { sql: 'select ? from cart', count: 2, ms: 13, execMs: 3 },
           ],
           // 11, then 1408→1419 (the next start): 11, then 1.
           ms: 23,
@@ -606,9 +624,9 @@ describe('runQueries', () => {
       step: 'a',
       queries: [
         // (1011 − 1005) + (1022 − 1011) + 2
-        { sql: 'select * from a where id = ?', count: 3, ms: 19 },
-        { sql: 'select * from b', count: 1, ms: 4 },
-        { sql: 'select * from c', count: 1, ms: 5.25 },
+        { sql: 'select * from a where id = ?', count: 3, ms: 19, execMs: 8 },
+        { sql: 'select * from b', count: 1, ms: 4, execMs: 4 },
+        { sql: 'select * from c', count: 1, ms: 5.25, execMs: 5.25 },
       ],
       // 0.25 + (1011 − 1005.25) + (1022 − 1011) + (1040 − 1026) + 2
       ms: 33,
@@ -630,10 +648,10 @@ describe('runQueries', () => {
     expect(runQueries(statements, { run: RUN, marks: marksFor('a') })?.steps[0]).toEqual({
       step: 'a',
       queries: [
-        { sql: 'select ? from fast', count: 1, ms: 1 },
-        { sql: 'select ? from slow', count: 1, ms: 500 },
-        { sql: 'select ? from tail', count: 1, ms: 30 },
-        { sql: 'select ? from twice', count: 2, ms: 100 },
+        { sql: 'select ? from fast', count: 1, ms: 1, execMs: 1 },
+        { sql: 'select ? from slow', count: 1, ms: 500, execMs: 500 },
+        { sql: 'select ? from tail', count: 1, ms: 30, execMs: 30 },
+        { sql: 'select ? from twice', count: 2, ms: 100, execMs: 110 },
       ],
       // 500, then the wait to 1600 (cut at 10), then 1600 → 1720.
       ms: 630,

@@ -161,6 +161,7 @@ function findingText(finding: Finding): string {
     'more-queries': 'More queries',
     'server-n-plus-one': 'N+1 server calls',
     'more-server-calls': 'More server calls',
+    'slow-query': 'Slower query',
     'new-error': {
       exception: 'New uncaught exception',
       rejection: 'New unhandled promise rejection',
@@ -174,13 +175,15 @@ function findingText(finding: Finding): string {
     finding.type === 'new-domain' ||
     (finding.type === 'render-blocking' && finding.base === '—')
       ? ` (${finding.pr})`
-      : ` (${finding.base} → ${finding.pr})`;
+      : finding.type === 'slow-query'
+        ? ` (${finding.base} → ${finding.pr}${finding.plan === undefined ? '' : `; ${finding.plan.text}`})`
+        : ` (${finding.base} → ${finding.pr})`;
   const subject =
     finding.type === 'transfer-size' ||
     finding.type === 'more-queries' ||
     finding.type === 'more-server-calls'
       ? ''
-      : finding.type === 'query-n-plus-one'
+      : finding.type === 'query-n-plus-one' || finding.type === 'slow-query'
         ? `: ${shortenMiddle(finding.subject, 200)}`
         : `: ${shorten(finding.subject, 200)}`;
   const named = finding.system === undefined ? what : `${what} (${systemName(finding.system)})`;

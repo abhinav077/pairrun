@@ -52,6 +52,14 @@ For a Node app that uses node-postgres (`pg`, and what runs on it: Drizzle, Kyse
 
 Limits: a query built as an object and awaited (`await db.select()…` in Drizzle or knex) loses its caller in V8, so for those pairrun keeps the stack of one promise in four once it sees the first one. A query that runs a few times (an N+1, or one in every run) still gets its line; it costs about 1 ms per page on the example shop, the same on both sides. postgres.js, `pg-native` and Prisma's own engine aren't covered, and Next.js server code needs server source maps for the lines to point at your `src/` files: Next 16's Turbopack build writes them without any setting (as on the example shop), a webpack build needs `experimental.serverSourceMaps: true`. Without them the cause falls back to the words a query shares with a changed hunk.
 
+### Slower queries and query plans
+
+In a full run pairrun also times each query shape **per execution** (its own run time in the database, divided by how many times it ran), on every pair, like page timings. A shape is **slower** when, over at least 5 pairs that both ran it, its time per execution is at least 50% longer at the lower end of the 95% interval, and the PR's runs spend at least 2 ms more on it. Running a fast query more often isn't "slower": that's what the query counts above are for. Quick mode has no pairs, so no slower queries.
+
+For Postgres, pairrun then asks the database how it would run each shape that may have got slower (at most 10), on both sides, after the last run: `EXPLAIN` of the latest text the app sent (`GENERIC_PLAN` for queries with `$1` parameters, which needs Postgres 16; `EXPLAIN` never runs the query). Only the tables, the indexes and the kind of scan are kept, never the text or its values. A slower query whose plan now reads a table **in full** where base used an index blocks (⛔), and the cause is the line that dropped the index (`DROP INDEX`, `dropIndex`, `remove_index`) when the PR has one, else the line that sent the query. Any other plan change is shown on the warning. To keep plans the same on both sides, each side runs `ANALYZE` after the seed and the login, before saving the database's copy. `app.database.explain: false` turns plans and that `ANALYZE` off.
+
+A full scan costs nothing on a tiny database, so a seed with a few rows can't show one. `app.seed_scale` (below, in the real-apps guide) lets the seed make more rows.
+
 ## Server spans (OpenTelemetry)
 
 Each side gets its own OpenTelemetry receiver, a small listener in pairrun, and the app gets the standard variables that point at it (`OTEL_EXPORTER_OTLP_ENDPOINT` and the rest), so an app that already sends traces sends them to pairrun with no change. It accepts OTLP over HTTP and gRPC on one port; with Docker Compose the containers reach it through `host.docker.internal`.

@@ -17,7 +17,7 @@
  */
 
 import type { Cause, FlowDiagnostics } from './causes.js';
-import type { RunMetrics } from '@pairrun/probes';
+import { planKey, type QueryPlans, type RunMetrics } from '@pairrun/probes';
 import {
   analyzePairs,
   compareCounts,
@@ -39,6 +39,7 @@ import { median } from './median.js';
 import { analyzeMemory, type MemoryResult, type MemorySamples } from './memory.js';
 import { networkFindings, unsettledSteps, type Finding } from './network-findings.js';
 import { callFindings, queryFindings, totalCalls, totalQueries } from './query-findings.js';
+import { slowQueryFindings } from './slow-queries.js';
 
 export { median };
 
@@ -265,6 +266,8 @@ export interface AnalyzeComparisonOptions {
    * regression then needs p < 0.001 (Haybittle-Peto). Default false.
    */
   readonly interim?: boolean;
+  /** Postgres's plans for the shapes that may have got slower (spec §13 D3.4), from the runner. */
+  readonly queryPlans?: QueryPlans;
 }
 
 /**
@@ -390,6 +393,21 @@ export function analyzeComparison(
         single && f.verdict === 'regression' ? { ...f, verdict: 'warning' } : f,
       ),
     );
+    // Slower queries (D3.3): timing, so full mode only, over the same pairs.
+    if (!quick) {
+      const skip = new Set(
+        database.findings
+          .filter((f) => f.type === 'query-n-plus-one')
+          .map((f) => `${f.step}\u0000${planKey(f.subject, f.system)}`),
+      );
+      findings.push(
+        ...slowQueryFindings(flow, dbBase, dbPr, {
+          seed: options.seed,
+          skip,
+          ...(options.queryPlans === undefined ? {} : { plans: options.queryPlans }),
+        }),
+      );
+    }
     queryCounts.push(...queryCountResult(flow, dbBase, dbPr));
     if (database.oneSided.length > 0) {
       databaseNotes.push(
@@ -727,6 +745,7 @@ const LOAD_METRICS: readonly TimingMetricName[] = ['LCP', 'FCP', 'TTFB'];
 const DATABASE_FINDINGS: ReadonlySet<Finding['type']> = new Set([
   'query-n-plus-one',
   'more-queries',
+  'slow-query',
 ]);
 
 /**

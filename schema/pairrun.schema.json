@@ -54,6 +54,12 @@
           "type": "string",
           "minLength": 1
         },
+        "seed_scale": {
+          "description": "A whole number passed to the seed as PAIRRUN_SEED_SCALE, so it can make that many times more rows and slow queries show. The seed decides what it means; pairrun makes no rows itself.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        },
         "secrets": {
           "description": "Names of GitHub Actions secrets the app needs. Both sides get them as environment variables. Fork PRs get none.",
           "type": "array",
@@ -80,6 +86,10 @@
             },
             "queries": {
               "description": "Count the database's queries (adds logging flags to the database's command). Default true.",
+              "type": "boolean"
+            },
+            "explain": {
+              "description": "Run ANALYZE after the seed, and ask Postgres how it would run the queries that got slower (EXPLAIN, never run), so a dropped index shows as a full scan. Only table, index and scan names are kept. Default true.",
               "type": "boolean"
             }
           }

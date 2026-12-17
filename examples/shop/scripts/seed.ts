@@ -37,6 +37,24 @@ const DEMO_ORDERS = [
   },
 ];
 
+// pairrun's app.seed_scale (spec §13 A5): this many times the data, so slow queries show. Each
+// step above 1 adds ARCHIVE_USERS shoppers with ARCHIVE_ORDERS orders between them, one item
+// each. No page lists them: the shop looks the same, only its tables grow. Made in SQL with
+// generate_series, so the rows are the same on every run and 200× takes a few seconds.
+const ARCHIVE_USERS = 10;
+const ARCHIVE_ORDERS = 500;
+
+/** PAIRRUN_SEED_SCALE as a whole number from 1, or 1 when it isn't set. */
+function seedScale(): number {
+  const text = process.env.PAIRRUN_SEED_SCALE;
+  if (text === undefined || text === '') return 1;
+  const scale = Number(text);
+  if (!Number.isInteger(scale) || scale < 1) {
+    throw new Error(`PAIRRUN_SEED_SCALE must be a whole number from 1, not "${text}"`);
+  }
+  return scale;
+}
+
 // Found from this file's own location, so the seed works from any folder.
 const MIGRATIONS_FOLDER = path.join(import.meta.dirname, '..', 'drizzle');
 
@@ -143,9 +161,38 @@ try {
     }),
   );
 
+  // The archive (A5): other shoppers' past orders, made after the demo's, so the demo's ids
+  // stay 1 and 2. Their passwords can't be used to log in.
+  const extra = seedScale() - 1;
+  const archiveUsers = extra * ARCHIVE_USERS;
+  const archiveOrders = extra * ARCHIVE_ORDERS;
+  if (extra > 0) {
+    await client.query(
+      `INSERT INTO users (email, name, password_hash)
+       SELECT 'archive-' || i || '@example.com', 'Archive Shopper ' || i, 'archived'
+       FROM generate_series(1, $1::int) AS i ORDER BY i`,
+      [archiveUsers],
+    );
+    await client.query(
+      `INSERT INTO orders (user_id, cart_id, name, email, address, total_cents, created_at)
+       SELECT u.id, NULL, u.name, u.email, 'Archive Lane ' || (i % 97 + 1),
+              500 + (i * 37) % 20000, timestamptz '2025-01-01 00:00:00+00' + i * interval '7 minutes'
+       FROM generate_series(1, $1::int) AS i
+       JOIN users u ON u.email = 'archive-' || (i % $2::int + 1) || '@example.com'
+       ORDER BY i`,
+      [archiveOrders, archiveUsers],
+    );
+    await client.query(
+      `INSERT INTO order_items (order_id, product_id, quantity, price_cents)
+       SELECT o.id, (o.id % $1::int) + 1, 1, o.total_cents
+       FROM orders o WHERE o.address LIKE 'Archive Lane %'`,
+      [productRows.length],
+    );
+  }
+
   console.log(
     `Seeded ${categoryRows.length} categories, ${productRows.length} products, ` +
-      `${REVIEWS.length} reviews, 1 user, ${orderRows.length} orders.`,
+      `${REVIEWS.length} reviews, ${1 + archiveUsers} users, ${orderRows.length + archiveOrders} orders.`,
   );
 } catch (error) {
   console.error('Seeding failed:', error);

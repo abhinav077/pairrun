@@ -89,8 +89,9 @@ app:
   ready: /healthz
   services: docker-compose.db.yml
   seed: npm run seed
+  seed_scale: 50
   secrets: [STRIPE_TEST_KEY]
-  database: { service: db, url_env: DATABASE_URL, queries: true }
+  database: { service: db, url_env: DATABASE_URL, queries: true, explain: true }
   reset: { redis: redis-cli FLUSHALL }
 flows:
   - perf/checkout.spec.ts

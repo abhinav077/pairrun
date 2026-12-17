@@ -616,8 +616,12 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...comparisonJson(comparison, dropPairs),
   };
   const rawPath = shownPath(args, saveResult(dir, json));
+  const plannedShapes = Object.keys(comparison.queryPlans?.pr ?? {}).filter(
+    (key) => comparison.queryPlans?.base[key] !== undefined,
+  ).length;
   const context: CommentContext = {
     ...(otel === undefined ? {} : { otel }),
+    ...(plannedShapes === 0 ? {} : { queryPlans: { shapes: plannedShapes } }),
     pairs: comparison.pairs,
     ...(comparison.stop === undefined ? {} : { stop: comparison.stop }),
     browser: result.browser,
@@ -754,6 +758,7 @@ export function analyzeRuns(
     ...(floors === undefined ? {} : { floors }),
     ...(noise === undefined ? {} : { noise }),
     ...(interim ? { interim } : {}),
+    ...(result.queryPlans === undefined ? {} : { queryPlans: result.queryPlans }),
   });
   return { analysis, dropPairs };
 }
@@ -998,6 +1003,8 @@ function comparisonJson(
     runs: result.runs,
     // Every memory run's heap readings (D4.1), so the growth per loop can be traced.
     ...(result.memory === undefined ? {} : { memoryRuns: result.memory }),
+    // D3.4: tables, indexes and scan kinds only; never a query's text or values.
+    ...(result.queryPlans === undefined ? {} : { queryPlans: result.queryPlans }),
   };
 }
 

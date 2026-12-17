@@ -19,7 +19,7 @@ Commit the new files and open a pull request. The first PR gets a quick result a
 
 - **Page speed** (LCP, FCP, TTFB, CLS, CPU time) with paired statistics: a regression must be clearly beyond the noise, and a "pass" means the change is provably small, not just "nothing found".
 - **Requests and errors** per flow step: new and duplicate requests, N+1 API calls, bigger downloads, large render-blocking files, lost caching, new console errors and exceptions.
-- **Database queries** (Postgres): more queries, and N+1 queries per step, with the line of your code that sent them (Node apps on `pg`).
+- **Database queries** (Postgres): more queries, N+1 queries and slower queries per step, with the line of your code that sent them (Node apps on `pg`); a query that lost its index shows as a full scan in Postgres's plan.
 - **Server spans** (OpenTelemetry): N+1 queries in other databases (MySQL, SQLite, MongoDB, Redis…) and N+1 calls from your server to other services. Node apps need no setup; apps in other languages send their usual OpenTelemetry traces.
 - **Memory** that grows each time a flow repeats.
 - **The cause:** the changed line behind each problem, from stack traces, source maps and coverage, or the package a dependency update bumped.
@@ -72,11 +72,14 @@ app:
   # a command, run in their container before every run:
   reset:
     redis: redis-cli FLUSHALL
+  # More rows, so slow queries show: the seed gets PAIRRUN_SEED_SCALE=200 and decides what it means.
+  seed_scale: 200
 # If your Playwright config sets testIdAttribute, say the same here (init copies it):
 test_id_attribute: data-test
 ```
 
 - **`app.otel: false`** turns off pairrun's OpenTelemetry receiver and the spans its Node preload makes (see [How pairrun measures](guide/how-it-measures.md#server-spans-opentelemetry)).
+- **`app.seed_scale`** passes a number to the seed so it can make more rows; **`app.database.explain: false`** stops pairrun reading Postgres's query plans (see [How pairrun measures](guide/how-it-measures.md#slower-queries-and-query-plans)).
 - **`app.query_source: off`** stops pairrun adding its query-source file to the app's `NODE_OPTIONS` (it names the line that sent each database query; see [How pairrun measures](guide/how-it-measures.md#database-queries)).
 - **`app.reset`** runs while the app is paused, after the database reset. If login sessions live in that service, delete only what a run changes (cache keys, queues), or the saved login stops working.
 - **The saved login** (`auth.setup`) keeps cookies, localStorage and IndexedDB, and every run starts from it. Data in the browser's private file system (OPFS) can't be saved: pairrun says so after logging in, and the flows must set that data up themselves.

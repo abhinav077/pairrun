@@ -404,6 +404,11 @@ export class QueryLog {
   /** What docker said when a follower failed last, if it said anything. */
   #dockerSaid: string | undefined;
   #gaveUp: string | undefined;
+  /**
+   * The latest text the app sent for each shape (spec §13 D3.4), for EXPLAIN after the runs.
+   * In memory only, never saved: a text can hold values.
+   */
+  readonly #samples = new Map<string, string>();
 
   constructor(options: QueryLogOptions) {
     this.#options = options;
@@ -414,6 +419,11 @@ export class QueryLog {
       runQueries: options.reader?.runQueries ?? runQueries,
     };
     this.#follow();
+  }
+
+  /** The latest text the app sent for a shape, if the log has shown one (D3.4). */
+  sample(shape: string): string | undefined {
+    return this.#samples.get(shape);
   }
 
   /**
@@ -629,6 +639,7 @@ export class QueryLog {
         run: recording.run,
         marks: recording.marks.map((mark) => ({ ...mark })),
         requests,
+        samples: this.#samples,
       });
     } catch {
       return undefined;

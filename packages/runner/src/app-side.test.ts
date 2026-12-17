@@ -472,7 +472,9 @@ createServer((request, response) => {
 }).listen(Number(process.env.PORT));
 `;
     // Without $PORT the address is http://localhost:undefined/seeded, and fetch throws.
-    const SEED = `const response = await fetch(\`http://localhost:\${process.env.PORT}/seeded\`);
+    const SEED = `import { writeFileSync } from 'node:fs';
+writeFileSync('scale', String(process.env.PAIRRUN_SEED_SCALE));
+const response = await fetch(\`http://localhost:\${process.env.PORT}/seeded\`);
 if (!response.ok) process.exit(1);
 `;
     const SERVICES = `services:
@@ -481,11 +483,12 @@ if (!response.ok) process.exit(1);
     command: ${SLEEPER}
 `;
 
-    it("gives the seed the app's $PORT, and runs each reset before every run", async () => {
+    it("gives the seed the app's $PORT and PAIRRUN_SEED_SCALE, and runs each reset before every run", async () => {
       const { side, cleanup, log, appDir, workDir } = makeSide(
         commandsApp({
           start: 'node server.mjs',
           seed: 'node seed.mjs',
+          seedScale: 7,
           services: 'docker-compose.services.yml',
           reset: { cache: 'echo reset >> /tmp/resets' },
         }),
@@ -496,6 +499,7 @@ if (!response.ok) process.exit(1);
         await side.start();
         await side.seed();
         expect(existsSync(join(appDir, 'seeded'))).toBe(true);
+        expect(readFileSync(join(appDir, 'scale'), 'utf8')).toBe('7');
         await side.snapshot();
         const target = side.target();
         for (let run = 0; run < 2; run += 1) {

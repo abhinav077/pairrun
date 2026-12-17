@@ -79,6 +79,7 @@ import { OtelReceiver, otelEnvironment } from './otel-receiver.js';
 import { SOURCE_ROOT_ENV, withPreload, writeQuerySourcePreload } from './query-source.js';
 import { readV8CoverageDir, ServerCoverageMapper, type ServerCoverage } from './server-coverage.js';
 import { onCpus } from './study.js';
+import { analyzeDatabase, explainShapes, type SidePlans } from './query-plans.js';
 
 /** Where a side failed: building, starting, seeding, logging in (auth.setup), or during the runs. */
 export type Stage = 'build' | 'start' | 'seed' | 'login' | 'run';
@@ -177,7 +178,11 @@ export class AppSide {
   #model: ComposeModel | undefined;
   #process: AppProcess | undefined;
   #database: DatabaseSnapshots | undefined;
+  /** How pairrun reaches the app's own database (D3.4), once it has started. */
+  #access: PostgresAccess | undefined;
   #databaseUrl: string | undefined;
+  /** Why ANALYZE before the snapshot failed (D3.4b), for a note. */
+  #analyzeFailed: string | undefined;
   #url: string | undefined;
   /** With plain commands, the port the app listens on (`$PORT`), once it has started. */
   #port: number | undefined;
@@ -218,6 +223,38 @@ export class AppSide {
   constructor(options: AppSideOptions) {
     this.side = options.side;
     this.#options = options;
+  }
+
+  /** Why `ANALYZE` failed before the snapshot (D3.4b), when it did. */
+  get analyzeFailed(): string | undefined {
+    return this.#analyzeFailed;
+  }
+
+  /** Whether D3.4 and D3.4b are on: a Postgres database with `explain` not turned off. */
+  #explains(): boolean {
+    return this.#options.app.database?.explain !== false && this.#access !== undefined;
+  }
+
+  /**
+   * After the last run (D3.4): unfreezes the services, puts the database back to its seeded
+   * state, and asks Postgres for each shape's plan, from the latest text the app sent for it.
+   * undefined when plans are off or the statement log wasn't read (no texts).
+   */
+  async explain(shapes: readonly string[]): Promise<SidePlans | undefined> {
+    const access = this.#access;
+    const queryLog = this.#queryLog;
+    if (!this.#explains() || access === undefined || queryLog === undefined) return undefined;
+    if (shapes.length === 0) return { plans: {}, notes: [] };
+    try {
+      await unpauseContainers(this.#serviceContainers);
+      await this.#database?.reset();
+    } catch (error) {
+      return {
+        plans: {},
+        notes: [`couldn't reset the database to read query plans: ${describe(error)}`],
+      };
+    }
+    return explainShapes(access, shapes, (shape) => queryLog.sample(shape));
   }
 
   /**
@@ -481,15 +518,22 @@ export class AppSide {
   async seed(): Promise<void> {
     const { app, appDir } = this.#options;
     if (app.seed === undefined) return;
+    // A5: the seed decides what the number means.
+    const scale =
+      app.seedScale === undefined ? undefined : { PAIRRUN_SEED_SCALE: String(app.seedScale) };
     try {
       if (app.mode === 'compose') {
-        await this.#compose().exec(app.service, app.seed, { timeoutMs: SEED_TIMEOUT_MS });
+        await this.#compose().exec(app.service, app.seed, {
+          timeoutMs: SEED_TIMEOUT_MS,
+          ...(scale === undefined ? {} : { env: scale }),
+        });
       } else {
         await runCommand(app.seed, {
           cwd: appDir,
           env: {
             ...this.#appEnv(),
             ...(this.#port === undefined ? {} : { PORT: String(this.#port) }),
+            ...scale,
           },
           timeoutMs: SEED_TIMEOUT_MS,
           ...this.#signal(),
@@ -507,6 +551,10 @@ export class AppSide {
    */
   async snapshot(): Promise<void> {
     await this.#freezeApp();
+    // D3.4b: fresh planner statistics in the template, the same way on both sides.
+    if (this.#explains() && this.#access !== undefined) {
+      this.#analyzeFailed = await analyzeDatabase(this.#access);
+    }
     await this.#database?.snapshot();
     if (this.#pauses()) {
       await this.#freezeServices();
@@ -844,6 +892,7 @@ export class AppSide {
       };
       this.#databaseUrl = postgresUrl(access);
       this.#database = await DatabaseSnapshots.connect(access, this.#signal());
+      this.#access = access;
     } catch (error) {
       const tail = await this.#serviceLogs();
       throw (

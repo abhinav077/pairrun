@@ -33,6 +33,7 @@ import {
   SourceMaps,
   type RunEvidence,
   type RunMetrics,
+  type QueryPlans,
   type RunQueries,
   type SettleOptions,
   type SpanRun,
@@ -312,6 +313,11 @@ export interface ComparisonResult {
   readonly memory?: MemoryReport;
   /** The date every page started at (C8), in ms since 1970. */
   readonly startTime: number;
+  /**
+   * Postgres's plans for the query shapes that may have got slower (spec §13 D3.4), read after
+   * the last run. Missing when none qualified, plans are off, or the log wasn't read.
+   */
+  readonly queryPlans?: QueryPlans;
 }
 
 /** A flow whose failures pass this share of a side's timing runs is "flaky" (spec B). */

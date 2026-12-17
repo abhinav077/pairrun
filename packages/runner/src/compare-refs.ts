@@ -22,6 +22,7 @@ import { basename, join, posix, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { calibrationFingerprint, parseConfig, type PairrunConfig } from '@pairrun/config';
+import { planCandidates, type RunQueries } from '@pairrun/probes';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 
 import {
@@ -678,6 +679,9 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       throw error;
     }
     checkAborted();
+    // D3.4: the plans of the shapes that may have got slower, on both sides, while they're up.
+    if (!quick) comparison = await withQueryPlans(comparison, sides, log);
+    checkAborted();
     // Read again after the runs: a side stops counting queries part-way when its database's
     // log can no longer be read. That is said here too, so it isn't a silent gap in the report.
     const probes = { base: sides.base.databaseProbe, pr: sides.pr.databaseProbe };
@@ -750,6 +754,48 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       strays?.remove();
     }
   }
+}
+
+/**
+ * The comparison with the query plans of the shapes that may have got slower (spec §13 D3.4),
+ * read on both sides at once after the last run. Unchanged when no shape qualifies or plans
+ * are off. Notes go to the run log, never a query's text.
+ */
+async function withQueryPlans(
+  comparison: ComparisonResult,
+  sides: Readonly<Record<Side, AppSide>>,
+  log: (line: string) => void,
+): Promise<ComparisonResult> {
+  for (const side of ['base', 'pr'] as const) {
+    const failed = sides[side].analyzeFailed;
+    if (failed !== undefined) {
+      log(`pairrun: note: ANALYZE before the ${side} snapshot failed: ${failed}`);
+    }
+  }
+  const byFlow = new Map<
+    string,
+    { base: (RunQueries | undefined)[]; pr: (RunQueries | undefined)[] }
+  >();
+  for (const run of comparison.runs) {
+    if (run.kind !== 'timing') continue;
+    const entry = byFlow.get(run.flow) ?? { base: [], pr: [] };
+    entry[run.side].push(run.metrics?.queries);
+    byFlow.set(run.flow, entry);
+  }
+  const shapes = planCandidates([...byFlow.values()]);
+  if (shapes.length === 0) return comparison;
+  log(
+    `pairrun: reading the query plans of ${String(shapes.length)} query ${shapes.length === 1 ? 'shape' : 'shapes'} that may have got slower…`,
+  );
+  const [base, pr] = await Promise.all([sides.base.explain(shapes), sides.pr.explain(shapes)]);
+  for (const [side, plans] of [
+    ['base', base],
+    ['pr', pr],
+  ] as const) {
+    for (const note of plans?.notes ?? []) log(`pairrun: note: ${side}: ${note}`);
+  }
+  if (base === undefined || pr === undefined) return comparison;
+  return { ...comparison, queryPlans: { base: base.plans, pr: pr.plans } };
 }
 
 /**

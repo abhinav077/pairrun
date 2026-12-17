@@ -3,6 +3,7 @@
 //   node scripts/ci-plants.ts widget <dir> 1.0.0   # shop-widget 1.0.0, used on every page
 //   node scripts/ci-plants.ts widget <dir> 1.1.0   # the bump: package.json and lockfile only
 //   node scripts/ci-plants.ts big-stylesheet       # a 150 KB stylesheet in the layout
+//   node scripts/ci-plants.ts drop-index           # a migration that drops orders_user_id_idx (M21)
 //
 // shop-widget is a tiny npm package made here and packed into <dir> (outside the
 // repository), so a bump changes nothing but package.json and package-lock.json, like a
@@ -34,8 +35,11 @@ const WIDGET = {
 
 if (what === 'widget') widget(rest[0], rest[1]);
 else if (what === 'big-stylesheet') bigStylesheet();
+else if (what === 'drop-index') dropIndex();
 else {
-  console.error('Usage: node scripts/ci-plants.ts widget <dir> <1.0.0|1.1.0> | big-stylesheet');
+  console.error(
+    'Usage: node scripts/ci-plants.ts widget <dir> <1.0.0|1.1.0> | big-stylesheet | drop-index',
+  );
   process.exit(4);
 }
 
@@ -172,4 +176,34 @@ function bigStylesheet(): void {
   if (!layout.includes("import './big.css';")) throw new Error("couldn't import big.css");
   writeFileSync(layoutPath, layout);
   console.log(`Planted a ${String(Math.round(size / 1000))} KB stylesheet in the layout.`);
+}
+
+/**
+ * M21 (spec §13 D3.4): what a tidy-up PR might do, a migration that drops the index on
+ * orders.user_id, and the schema line that made it. The account page's order history then
+ * reads every order. On the tiny seed nothing shows; with app.seed_scale it's a full scan.
+ */
+function dropIndex(): void {
+  const tag = '0001_drop_orders_user_index';
+  writeFileSync(
+    join(shop, 'drizzle', `${tag}.sql`),
+    '-- Orders are looked up by id everywhere now.\nDROP INDEX IF EXISTS "orders_user_id_idx";\n',
+  );
+  const journalPath = join(shop, 'drizzle/meta/_journal.json');
+  const journal = JSON.parse(readFileSync(journalPath, 'utf8')) as {
+    entries: { idx: number; version: string; when: number; tag: string; breakpoints: boolean }[];
+  };
+  const last = journal.entries.at(-1);
+  if (last === undefined) throw new Error('drizzle/meta/_journal.json has no migrations');
+  journal.entries.push({ ...last, idx: last.idx + 1, when: last.when + 1000, tag });
+  writeFileSync(journalPath, `${JSON.stringify(journal, null, 2)}\n`);
+  const schemaPath = join(shop, 'src/db/schema.ts');
+  const before = readFileSync(schemaPath, 'utf8');
+  const after = before.replace(
+    "  (table) => [index('orders_user_id_idx').on(table.userId)],\n",
+    '',
+  );
+  if (after === before) throw new Error("couldn't find orders_user_id_idx in src/db/schema.ts");
+  writeFileSync(schemaPath, after);
+  console.log(`Planted ${tag}: orders.user_id has no index.`);
 }

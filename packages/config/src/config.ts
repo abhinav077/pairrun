@@ -89,6 +89,12 @@ interface AppCommon {
   readonly ready: string;
   /** A shell command that fills the database. */
   readonly seed?: string;
+  /**
+   * From `seed_scale` (spec §13 A5): a whole number from 1 to 10,000, passed to the seed as
+   * `PAIRRUN_SEED_SCALE`, so it can make more rows and slow queries show. The seed decides
+   * what it means. Missing when the file doesn't set it: the variable isn't set.
+   */
+  readonly seedScale?: number;
   readonly database?: {
     /** The Postgres service in the Compose file(s). */
     readonly service: string;
@@ -100,6 +106,11 @@ interface AppCommon {
      * and switch the query probe off. Default true.
      */
     readonly queries: boolean;
+    /**
+     * From `explain` (spec §13 D3.4c): whether pairrun runs `ANALYZE` before the snapshot and
+     * asks Postgres for the plans of the queries that got slower. Default true.
+     */
+    readonly explain: boolean;
   };
   /** Names of environment variables the app needs (I5). Default none. */
   readonly secrets: readonly string[];
@@ -262,13 +273,14 @@ const APP_KEYS = [
   'ready',
   'services',
   'seed',
+  'seed_scale',
   'secrets',
   'database',
   'reset',
   'query_source',
   'otel',
 ] as const;
-const DATABASE_KEYS = ['service', 'url_env', 'queries'] as const;
+const DATABASE_KEYS = ['service', 'url_env', 'queries', 'explain'] as const;
 const FLOW_KEYS = ['file', 'url', 'memory'] as const;
 const AUTH_KEYS = ['setup'] as const;
 const NETWORK_KEYS = ['allow'] as const;
@@ -625,11 +637,13 @@ function readApp(r: Reader, entry: Entry | undefined): AppConfig | undefined {
 /** The app settings both start modes share. */
 function readAppCommon(r: Reader, app: AppFields): AppCommon {
   const seed = r.text(app.get('seed'), 'a shell command, like npm run seed');
+  const seedScale = r.wholeNumber(app.get('seed_scale'), 1, 10_000);
   const database = readDatabase(r, app.get('database'));
   const reset = readReset(r, app.get('reset'), database?.service);
   return {
     ready: readAppPath(r, app.get('ready'), '/healthz') ?? DEFAULT_READY,
     ...(seed === undefined ? {} : { seed }),
+    ...(seedScale === undefined ? {} : { seedScale }),
     ...(database === undefined ? {} : { database }),
     secrets: readEnvNames(r, app.get('secrets')) ?? [],
     ...(hasKeys(reset) ? { reset } : {}),
@@ -774,7 +788,8 @@ function readDatabase(r: Reader, entry: Entry | undefined): AppCommon['database'
   const service = r.text(serviceEntry, 'the name of a service in the Compose file, like db');
   const urlEnv = readEnvName(r, database.get('url_env')) ?? DEFAULT_URL_ENV;
   const queries = r.flag(database.get('queries')) ?? true;
-  return service === undefined ? undefined : { service, urlEnv, queries };
+  const explain = r.flag(database.get('explain')) ?? true;
+  return service === undefined ? undefined : { service, urlEnv, queries, explain };
 }
 
 function readAttributeName(r: Reader, entry: Entry | undefined): string | undefined {

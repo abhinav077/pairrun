@@ -222,7 +222,7 @@ describe('AppSide without Docker', () => {
 });
 
 describe('AppSide.databaseProbe before anything starts', () => {
-  const DATABASE = { service: 'db', urlEnv: 'DATABASE_URL', queries: true };
+  const DATABASE = { service: 'db', urlEnv: 'DATABASE_URL', queries: true, explain: true };
   // Reading the Compose file needs no daemon, and with Compose mode prepare() starts nothing.
   const env = { ...process.env, DOCKER_HOST: 'unix:///nonexistent/docker.sock' };
   const composeFile = (db: string): string =>
@@ -329,7 +329,7 @@ describe.skipIf(!dockerAvailable)('AppSide with Docker Compose', { timeout: 120_
         commandsApp({
           start: 'node server.mjs',
           services: 'docker-compose.db.yml',
-          database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true },
+          database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true, explain: true },
         }),
         {
           'server.mjs': `import { createServer } from 'node:http';
@@ -450,7 +450,7 @@ createServer((request, response) => response.end('ok')).listen(Number(process.en
     const { side, cleanup, log, workDir } = makeSide(
       commandsApp({
         services: 'docker-compose.db.yml',
-        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true },
+        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true, explain: true },
       }),
       { 'docker-compose.db.yml': services },
     );

@@ -121,7 +121,7 @@ describe('parseConfig: valid files', () => {
         ready: '/healthz',
         services: 'docker-compose.db.yml',
         seed: 'npm run seed',
-        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true },
+        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true, explain: true },
         secrets: [],
       },
       flows: [
@@ -150,7 +150,29 @@ describe('parseConfig: valid files', () => {
       service: 'db',
       urlEnv: 'DATABASE_URL',
       queries: false,
+      explain: true,
     });
+  });
+
+  it('reads seed_scale and database.explain (spec §13 A5, D3.4c)', () => {
+    const text = SHOP_COMMANDS.replace(
+      '    service: db\n',
+      '    service: db\n    explain: false\n',
+    ).replace('  seed: npm run seed\n', '  seed: npm run seed\n  seed_scale: 200\n');
+    const { app, notes } = parseConfig(text);
+    expect(app.seedScale).toBe(200);
+    expect(app.database?.explain).toBe(false);
+    expect(notes).toEqual([]);
+    for (const bad of ['0', '10001', '2.5', 'many']) {
+      expect(() =>
+        parseConfig(
+          SHOP_COMMANDS.replace(
+            '  seed: npm run seed\n',
+            `  seed: npm run seed\n  seed_scale: ${bad}\n`,
+          ),
+        ),
+      ).toThrow(/seed_scale/);
+    }
   });
 
   it('reads a Docker Compose config', () => {
@@ -163,7 +185,7 @@ describe('parseConfig: valid files', () => {
         port: 3000,
         ready: '/healthz',
         seed: 'npm run seed',
-        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true },
+        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true, explain: true },
         secrets: [],
       },
       flows: [
@@ -196,7 +218,7 @@ describe('parseConfig: valid files', () => {
         services: 'docker-compose.db.yml',
         seed: 'npm run seed',
         secrets: ['STRIPE_TEST_KEY'],
-        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true },
+        database: { service: 'db', urlEnv: 'DATABASE_URL', queries: true, explain: true },
       },
       flows: [
         { kind: 'file', file: 'perf/checkout.spec.ts', memory: false },

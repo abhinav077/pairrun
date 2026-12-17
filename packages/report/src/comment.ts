@@ -842,7 +842,7 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
   }
   if (hasQueries(analysis)) {
     lines.push(
-      "Database queries are counted per flow step from Postgres's statement log; a query's shape is its text with the values stripped. The time after a count (`24× · 14 ms`) is how long those queries kept the page waiting: each query's own time plus the wait until the next one, up to 10 ms.",
+      `Database queries are counted per flow step ${queriesFrom(ran ? context.otel : undefined)}; a query's shape is its text with the values stripped. The time after a count (\`24× · 14 ms\`) is how long those queries kept the page waiting: each query's own time plus the wait until the next one, up to 10 ms.`,
     );
   }
   const github = context.github;
@@ -1099,6 +1099,17 @@ export function escape(text: string): string {
       .replace(/:\/\//g, `:${ZWSP}//`)
       .replace(/\bwww\./gi, (m) => `${m.slice(0, 3)}${ZWSP}.`)
   );
+}
+
+/**
+ * Where the database queries were counted from (D6): Postgres's statement log, the server
+ * spans (Postgres spans count only when the log was off), or both.
+ */
+function queriesFrom(otel: OtelContext | undefined): string {
+  const systems = new Set(otel === undefined ? [] : [...otel.base.systems, ...otel.pr.systems]);
+  if (systems.size === 0) return "from Postgres's statement log";
+  if (systems.has('postgresql')) return 'from the server spans above';
+  return "from the server spans above (and from Postgres's statement log for a Postgres database)";
 }
 
 /**

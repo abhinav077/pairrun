@@ -636,6 +636,22 @@ describe('formatting helpers', () => {
     expect(text).toContain(
       "Database queries are counted per flow step from Postgres's statement log; a query's shape is its text with the values stripped. The time after a count (`24× · 14 ms`) is how long those queries kept the page waiting: each query's own time plus the wait until the next one, up to 10 ms.",
     );
+    // Queries from spans (D6): SQLite only, then Postgres spans (the log was off).
+    const side = (systems: string[]) => ({ spans: 9, systems, calls: false, from: 'app' }) as const;
+    expect(
+      formatComment(analysis, {
+        ...context,
+        otel: { base: side(['sqlite']), pr: side(['sqlite']) },
+      }),
+    ).toContain(
+      "counted per flow step from the server spans above (and from Postgres's statement log for a Postgres database);",
+    );
+    expect(
+      formatComment(analysis, {
+        ...context,
+        otel: { base: side(['postgresql']), pr: side(['postgresql']) },
+      }),
+    ).toContain('counted per flow step from the server spans above;');
     // Without query data, the comment says nothing about the database.
     const without = formatComment(analysisWith({ results: [lcp({ verdict: 'pass' })] }), context);
     expect(without).not.toContain('Database queries');

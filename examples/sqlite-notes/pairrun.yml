@@ -1,0 +1,13 @@
+# pairrun's settings for the notes app (spec §13 D6):
+#
+#   pairrun compare --base main --pr my-branch --config examples/sqlite-notes/pairrun.yml
+#
+# No database service and no OpenTelemetry setup: the app keeps its notes in node:sqlite, and
+# pairrun's Node preload records its queries and its calls to the ratings service.
+version: 1
+app:
+  start: node server.js
+  ready: /healthz
+flows:
+  - notes.flow.ts
+  - note.flow.ts

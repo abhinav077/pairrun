@@ -412,7 +412,11 @@ function hasQueries(analysis: ComparisonAnalysis): boolean {
  */
 function linkLine(link: CrossProbeLink): string {
   const where = link.step === '' ? link.flow : `${link.flow} · ${link.step}`;
-  const queries = `${link.extraQueries.toLocaleString('en-US')} more ${link.extraQueries === 1 ? 'query' : 'queries'}`;
+  // A slower query (D3.3) adds time without adding queries.
+  const queries =
+    link.extraQueries === 0
+      ? 'the same queries, slower'
+      : `${link.extraQueries.toLocaleString('en-US')} more ${link.extraQueries === 1 ? 'query' : 'queries'}`;
   return `🔗 **${escape(where)}:** ${link.metric} ${signed(link.shiftMs)} ms; this step's database queries took ${Math.round(link.extraMs).toLocaleString('en-US')} ms longer (${queries}).`;
 }
 

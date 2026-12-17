@@ -763,7 +763,25 @@ describe('formatting helpers', () => {
         },
       ],
     });
-    const text = formatComment(analysis, { ...context, queryPlans: { shapes: 3 } });
+    const text = formatComment(
+      {
+        ...analysis,
+        links: [
+          {
+            flow: 'browse',
+            step: 'open shop',
+            metric: 'TTFB',
+            shiftMs: 6.2,
+            extraQueries: 0,
+            extraMs: 6,
+          },
+        ],
+      },
+      { ...context, queryPlans: { shapes: 3 } },
+    );
+    expect(text).toContain(
+      "🔗 **browse · open shop:** TTFB +6 ms; this step's database queries took 6 ms longer (the same queries, slower).",
+    );
     expect(text).toContain(
       '| ⛔ | browse · open shop | Database | 0.4 ms each | 16 ms each (40×) | `select avg("rating") from "reviews" where "product_id" in (…)` · full scan on `reviews` (was index `reviews_product_id_idx`) | Slower query |',
     );

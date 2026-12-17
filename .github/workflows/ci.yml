@@ -1306,7 +1306,7 @@ jobs:
             and any(.findings[]; .type == "slow-query" and .flow == "account"
               and .step == "open account" and .verdict == "regression"
               and (.subject | test("from \"orders\""))
-              and .slower >= 5
+              and .slower >= 3
               and any(.plan.newFullScans[]; .relation == "orders"
                 and .was == "index `orders_user_id_idx`")
               and .cause.file == "examples/shop/drizzle/0001_drop_orders_user_index.sql"

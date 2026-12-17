@@ -1247,3 +1247,79 @@ jobs:
           docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
           docker volume ls --quiet --filter name=pairrun- | tee --append leftovers
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # M21: database depth (spec §13 D3.3, D3.4, A5). The shop seeded at 200× (pairrun.scaled.yml:
+  # about 100,000 orders nobody sees), then a PR whose migration drops orders_user_id_idx. The
+  # account page's order history then reads every order: a slower query, a new full scan in
+  # Postgres's plan, and the migration's line as the cause. The same commit on both sides first:
+  # no slower query, no other finding.
+  database-depth:
+    name: database depth (scaled seed, dropped index)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CONFIG: examples/shop/pairrun.scaled.yml
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Plant the dropped index on a branch
+        run: |
+          here=$(git rev-parse HEAD)
+          git switch --create drop-index
+          (cd examples/shop && node scripts/ci-plants.ts drop-index)
+          git add examples/shop
+          if git diff --cached --quiet; then echo "nothing was planted"; exit 1; fi
+          git -c user.name=ci -c user.email=ci@example.invalid commit --quiet --message 'Drop the orders index'
+          git switch --detach "$here"
+      - name: The same commit on both sides has no slower query (A/A)
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr HEAD --config "$CONFIG" --pairs 6 --no-memory --json > aa.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          jq '{outcome, appFailure, flowIssues, notes, findings, queryPlans}' aa.json
+          [ "$code" -eq 0 ] || [ "$code" -eq 2 ]
+          jq --exit-status '.appFailure == null and .findings == []' aa.json
+      - name: The dropped index is a blocking slower query, with its plan and the migration's line
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr drop-index --config "$CONFIG" --pairs 6 --no-memory --out drop --json > drop.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          jq '{outcome, appFailure, notes, queryPlans, findings: [.findings[] | {type, flow, step, verdict, subject, base, pr, slower, extraMs, plan, cause}]}' drop.json
+          [ "$code" -eq 1 ]
+          jq --exit-status '
+            .appFailure == null
+            and any(.findings[]; .type == "slow-query" and .flow == "account"
+              and .step == "open account" and .verdict == "regression"
+              and (.subject | test("from \"orders\""))
+              and .slower >= 5
+              and any(.plan.newFullScans[]; .relation == "orders"
+                and .was == "index `orders_user_id_idx`")
+              and .cause.file == "examples/shop/drizzle/0001_drop_orders_user_index.sql"
+              and .cause.line == 2 and .cause.label == "in-diff" and .cause.how == "index")
+          ' drop.json
+          # The comment says it in words.
+          comment=$(ls drop/compare-*/comment.md)
+          cat "$comment"
+          grep --quiet '| Slower query |' "$comment"
+          grep --quiet 'full scan on `orders` (was index `orders_user_id_idx`)' "$comment"
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          docker volume ls --quiet --filter name=pairrun- | tee --append leftovers
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

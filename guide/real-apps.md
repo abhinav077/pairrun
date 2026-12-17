@@ -14,6 +14,16 @@ app:
 
 The seed runs once per side, before the first run. The database is then saved and put back before every run (see below), so the seed's data is there for each run without seeding again.
 
+## More rows, so slow queries show (`app.seed_scale`)
+
+A seed with a few dozen rows makes every query fast, with or without an index. `app.seed_scale: 200` runs the seed with `PAIRRUN_SEED_SCALE=200` in its environment (plain commands and Compose alike); pairrun makes no rows itself, so the seed decides what the number means. A pattern that works:
+
+- add the extra rows to the big tables (orders, events, reviews), owned by records no flow opens, so the pages look the same and only the tables grow;
+- make them the same every time: SQL `generate_series`, or a generator with a fixed seed, never the clock;
+- insert them in bulk (`INSERT … SELECT … FROM generate_series(1, n)`): 100,000 rows take seconds.
+
+The example shop does this in `scripts/seed.ts` (other shoppers' orders) and `pairrun.scaled.yml` sets `seed_scale: 200`. The seed has 10 minutes, and the database's copy is reset before every run (a file copy, outside the timed part), so a bigger database makes each run start a little later, not slower. After the seed, pairrun runs `ANALYZE`, so both sides plan with fresh statistics; Postgres reads a sample of up to 30,000 rows per table for them, so on big tables the two sides' statistics differ a little, and a query that sits right on the edge between two plans could get a different one on each side. That's rare, and the A/A batch checks it.
+
 ## Resetting services between runs (`app.reset`)
 
 pairrun puts Postgres back to the seeded state before every run, so a run that adds rows can't slow down the next one. Other services in `app.services` (or `app.compose`) keep their state unless you give them a command:

@@ -955,6 +955,7 @@ export function commentSelection(
     ...(selection.coverageFrom === undefined ? {} : { coverageFrom: selection.coverageFrom }),
     ran: selection.ran,
     notRun: selection.notRun,
+    ...(selection.server === true ? { server: true as const } : {}),
     ...(selection.unknown === undefined ? {} : { unknown: selection.unknown }),
   };
 }

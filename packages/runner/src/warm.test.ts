@@ -28,6 +28,9 @@ flows:
 // Pages load public/<name>.js; each script's map names its source in src/.
 const SERVER = `import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
+function otherScript() {
+  return 'second';
+}
 createServer((request, response) => {
   const url = request.url ?? '/';
   if (url === '/healthz') return response.end('ok');
@@ -35,7 +38,7 @@ createServer((request, response) => {
     response.setHeader('content-type', url.endsWith('.js') ? 'text/javascript' : 'application/json');
     return response.end(readFileSync('public' + url));
   }
-  const script = url === '/other' ? 'second' : 'first';
+  const script = url === '/other' ? otherScript() : 'first';
   response.setHeader('content-type', 'text/html');
   response.end('<!doctype html><title>Tiny</title><h1>Hi</h1><script src="/' + script + '.js"></script>');
 }).listen(Number(process.env.PORT));
@@ -117,6 +120,9 @@ beforeAll(() => {
   branch('change-one', 'main', { 'src/widget-one.ts': 'window.one = 11;\n' });
   branch('change-three', 'main', { 'src/widget-three.ts': 'window.three = 33;\n' });
   branch('change-server', 'main', { 'server.mjs': `${SERVER}// a comment\n` });
+  branch('change-other-server', 'main', {
+    'server.mjs': SERVER.replace("return 'second';", "return 'sec' + 'ond';"),
+  });
   git('switch', '--quiet', 'main');
 });
 
@@ -148,6 +154,20 @@ describe('warm', () => {
       allFlows: ['/', '/other'],
       shipped: ['src/widget-one.ts', 'src/widget-three.ts', 'src/widget-two.ts'],
       flows: { '/': ['src/widget-one.ts'], '/other': ['src/widget-two.ts'] },
+      // B6h: the request handler (lines 6–16) ran in both flows, otherScript (3–5) in /other.
+      server: {
+        loaded: ['build.mjs', 'server.mjs'],
+        build: {},
+        flows: {
+          '/': { 'server.mjs': [[6, 16]] },
+          '/other': {
+            'server.mjs': [
+              [3, 5],
+              [6, 16],
+            ],
+          },
+        },
+      },
     });
     expect(readdirSync(join(root, 'builds'))).toHaveLength(1);
     expect(lines).toContain('pairrun: cleaning up…');
@@ -197,8 +217,21 @@ describe('warm', () => {
         reason: 'all-unknown',
         ran: ['/', '/other'],
         notRun: [],
-        unknown: { path: 'server.mjs', why: 'not-in-coverage', count: 1 },
+        // Added after the request handler's last line: code that runs when the module loads.
+        unknown: { path: 'server.mjs', why: 'server-module-level', line: 17, count: 1 },
       },
+    });
+  }, 120_000);
+
+  it('runs only the flows whose server code changed (B6h)', async () => {
+    const result = await compareRefs({
+      ...options('main', 'change-other-server'),
+      mode: 'quick',
+      pairs: 1,
+    });
+    expect(result).toMatchObject({
+      kind: 'compared',
+      selection: { reason: 'selected', ran: ['/other'], notRun: ['/'] },
     });
   }, 120_000);
 

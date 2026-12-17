@@ -9,6 +9,7 @@
 
 import type { CoverageFile } from './coverage.js';
 import { matchesAny } from './glob.js';
+import { judgeServerChange, type Hunk } from './server-selection.js';
 
 /** One changed file, from `git diff --name-status -M`. */
 export interface Change {
@@ -28,13 +29,20 @@ export interface ImportSource {
 }
 
 /** Why a change runs every flow. */
-export type UnknownWhy = 'not-in-coverage' | 'server-importer' | 'too-many-importers';
+export type UnknownWhy =
+  | 'not-in-coverage'
+  | 'server-importer'
+  | 'too-many-importers'
+  | 'server-module-level'
+  | 'server-build';
 
 export interface UnknownChange {
   readonly path: string;
   readonly why: UnknownWhy;
   /** For `server-importer`: the importer that isn't browser code. */
   readonly via?: string;
+  /** For the server reasons (B6h): the changed line pairrun couldn't vouch for. */
+  readonly line?: number;
 }
 
 export type FlowSelection =
@@ -88,6 +96,11 @@ export interface SelectionInput {
   /** Repository paths of the flow files and `auth.setup`: never importers. */
   readonly flowFiles: readonly string[];
   readonly source: ImportSource;
+  /**
+   * A file's changed lines since the coverage's commit (B6h), for the coverage's server
+   * section. Without it, server files are judged as before (B6c).
+   */
+  readonly hunks?: (path: string) => Promise<readonly Hunk[]>;
 }
 
 /** Decides which flows run (B6c–B6e). Never throws: a failure reading the PR means unknown. */
@@ -111,9 +124,35 @@ export async function selectFlows(input: SelectionInput): Promise<FlowSelection>
 
   const unknown: UnknownChange[] = [];
   const reachedFiles = new Set<string>();
+  // B6h: server files judged by their changed lines, and the flows those lines reach.
+  const { server } = coverage;
+  const serverLoaded = new Set(server?.loaded ?? []);
+  const serverReached = new Set<string>();
+  let serverChanged = false;
   for (const change of relevant) {
     for (const path of pathsOf(change)) {
       if (ignored(path)) continue;
+      if (
+        server !== undefined &&
+        input.hunks !== undefined &&
+        change.status === 'modified' &&
+        serverLoaded.has(path)
+      ) {
+        const hunks = await input.hunks(path).catch(() => undefined);
+        if (hunks !== undefined) {
+          const judged = judgeServerChange(path, hunks, server);
+          if (judged.kind === 'unknown') {
+            unknown.push({ path, why: judged.why, line: judged.line });
+            continue;
+          }
+          serverChanged = true;
+          for (const flow of judged.flows) serverReached.add(flow);
+          // Its browser side: the flows that load it. Its server side is in the ranges, so
+          // the importer walk isn't needed.
+          if (shipped.has(path)) reachedFiles.add(path);
+          continue;
+        }
+      }
       if (!shipped.has(path) || change.status === 'added') {
         unknown.push({ path, why: 'not-in-coverage' });
         continue;
@@ -145,8 +184,12 @@ export async function selectFlows(input: SelectionInput): Promise<FlowSelection>
   }
 
   const recorded = Object.keys(coverage.flows).sort();
-  const reached = recorded.filter((flow) =>
-    (coverage.flows[flow] ?? []).some((file) => reachedFiles.has(file)),
+  const reached = recorded.filter(
+    (flow) =>
+      (coverage.flows[flow] ?? []).some((file) => reachedFiles.has(file)) ||
+      serverReached.has(flow) ||
+      // A flow without server coverage runs whenever a server file changed.
+      (serverChanged && server?.flows[flow] === undefined),
   );
   const unrecorded = coverage.allFlows.filter((flow) => !recorded.includes(flow));
   if (reached.length === 0 && unrecorded.length === 0) {

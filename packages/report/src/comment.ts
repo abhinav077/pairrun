@@ -87,12 +87,21 @@ export interface CommentSelection {
   readonly coverageFrom?: string;
   readonly ran: readonly string[];
   readonly notRun: readonly string[];
+  /** The coverage used had server coverage (B6h). */
+  readonly server?: true;
   /** For `all-unknown`: the first change pairrun couldn't vouch for, and how many there were. */
   readonly unknown?: {
     readonly path: string;
-    readonly why: 'not-in-coverage' | 'server-importer' | 'too-many-importers';
+    readonly why:
+      | 'not-in-coverage'
+      | 'server-importer'
+      | 'too-many-importers'
+      | 'server-module-level'
+      | 'server-build';
     /** For `server-importer`: the file that isn't browser code. */
     readonly via?: string;
+    /** For the server reasons (B6h): the changed line. */
+    readonly line?: number;
     readonly count: number;
   };
 }
@@ -101,6 +110,8 @@ const UNKNOWN_WORDS: Record<NonNullable<CommentSelection['unknown']>['why'], str
   'not-in-coverage': "isn't in the browser coverage (server code, styles, config or a new file)",
   'server-importer': 'is also imported by server code',
   'too-many-importers': "has importers pairrun couldn't follow",
+  'server-module-level': 'runs when the module loads, or ran in no flow',
+  'server-build': 'ran during the build',
 };
 
 /** The runner's StopInfo (E7b), as the comment needs it. */
@@ -873,7 +884,7 @@ function selectionLines(context: CommentContext): string[] {
     const total = selection.ran.length + selection.notRun.length;
     const names = selection.ran.map((name) => escape(name)).join(', ');
     return [
-      `Ran ${String(selection.ran.length)} of ${plural(total, 'flow')} (${names}): the others (${selection.notRun.map((name) => escape(name)).join(', ')}) don't load anything this PR changed (browser coverage${coverageFrom(context)}).`,
+      `Ran ${String(selection.ran.length)} of ${plural(total, 'flow')} (${names}): the others (${selection.notRun.map((name) => escape(name)).join(', ')}) don't ${selection.server === true ? 'run' : 'load'} anything this PR changed (${selection.server === true ? 'browser and server coverage' : 'browser coverage'}${coverageFrom(context)}).`,
     ];
   }
   const unknown = selection.unknown;
@@ -881,7 +892,7 @@ function selectionLines(context: CommentContext): string[] {
     const via = unknown.via === undefined ? '' : ` (\`${escapeCode(unknown.via)}\`)`;
     const more = unknown.count > 1 ? ` (and ${String(unknown.count - 1)} more)` : '';
     return [
-      `All flows ran: \`${escapeCode(unknown.path)}\` ${UNKNOWN_WORDS[unknown.why]}${via}${more}, so any flow could be affected.`,
+      `All flows ran: \`${escapeCode(unknown.line === undefined ? unknown.path : `${unknown.path}:${String(unknown.line)}`)}\` ${UNKNOWN_WORDS[unknown.why]}${via}${more}, so any flow could be affected.`,
     ];
   }
   if (selection.reason === 'no-coverage') {

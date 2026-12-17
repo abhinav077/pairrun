@@ -243,11 +243,19 @@ const contextSchema = z.object({
       coverageFrom: optional(text(64)),
       ran: list(text()),
       notRun: list(text()),
+      server: optional(z.literal(true)),
       unknown: optional(
         z.object({
           path: text(),
-          why: z.enum(['not-in-coverage', 'server-importer', 'too-many-importers']),
+          why: z.enum([
+            'not-in-coverage',
+            'server-importer',
+            'too-many-importers',
+            'server-module-level',
+            'server-build',
+          ]),
           via: optional(text()),
+          line: optional(count()),
           count: count(),
         }),
       ),

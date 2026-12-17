@@ -146,7 +146,7 @@ describe('coverage file', () => {
       ]),
     });
     expect(file).toEqual({
-      schema: 1,
+      schema: 2,
       commit: 'abc1234',
       created: '2026-12-15T00:00:00.000Z',
       allFlows: ['one', 'two'],

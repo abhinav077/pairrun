@@ -10,7 +10,9 @@ import type { PairrunConfig } from '@pairrun/config';
 
 import {
   buildCoverage,
+  coverageFileName,
   mergeCoverage,
+  parseCoverage,
   pickCoverage,
   readCoverages,
   writeCoverage,
@@ -18,7 +20,14 @@ import {
 } from './coverage.js';
 import { matchesAny } from './glob.js';
 import type { RunRecord } from './run-loop.js';
-import { changedFiles, gitImportSource, isAncestor, trackedFiles } from './selection-git.js';
+import { mergeServerCoverage, type ServerCoverage } from './server-coverage.js';
+import {
+  changedFiles,
+  changedHunks,
+  gitImportSource,
+  isAncestor,
+  trackedFiles,
+} from './selection-git.js';
 import { selectFlows, selectionRuns, type FlowSelection, type UnknownWhy } from './selection.js';
 
 export interface PlanInput {
@@ -74,6 +83,11 @@ export async function planFlows(input: PlanInput): Promise<FlowPlan> {
       coverage,
       flowFiles: flows,
       source: gitImportSource(input.root, input.pr),
+      ...(coverage?.server === undefined
+        ? {}
+        : {
+            hunks: (path: string) => changedHunks(input.root, coverage.commit, input.pr, path),
+          }),
     });
     return {
       selection,
@@ -135,12 +149,16 @@ const WHY: Record<UnknownWhy, string> = {
   'not-in-coverage': "isn't in the browser coverage (server code, styles, config or a new file)",
   'server-importer': 'is also imported by server code',
   'too-many-importers': "has importers pairrun couldn't follow",
+  'server-module-level': 'runs when the module loads, or ran in no flow',
+  'server-build': 'ran during the build',
 };
 
 /** Why every flow ran, for the log and the comment's details. */
 export function unknownReason(selection: FlowSelection): string | undefined {
   if (selection.reason !== 'all-unknown') return undefined;
-  const { path, why, via } = selection.unknown;
+  const { why, via, line } = selection.unknown;
+  const path =
+    line === undefined ? selection.unknown.path : `${selection.unknown.path}:${String(line)}`;
   const more =
     selection.unknownCount > 1 ? ` (and ${String(selection.unknownCount - 1)} more)` : '';
   return `\`${path}\` ${WHY[why]}${via === undefined ? '' : ` (\`${via}\`)`}${more}, so every flow ran`;
@@ -180,6 +198,11 @@ export interface RecordInput {
   readonly shipped: readonly string[];
   /** The coverage file this run used, merged in when it's of the same commit. */
   readonly earlier?: CoverageFile;
+  /**
+   * What base's build ran (B6h); undefined when the build was restored, and then the build
+   * coverage of an earlier file of the same commit is used, if there is one.
+   */
+  readonly build?: ServerCoverage;
   readonly now: Date;
 }
 
@@ -189,21 +212,45 @@ export interface RecordInput {
  * or undefined when no flow could be recorded.
  */
 export async function recordCoverage(input: RecordInput): Promise<string | undefined> {
-  const byFlow = new Map<string, { ok: boolean; loaded: Set<string> }>();
+  const byFlow = new Map<
+    string,
+    { ok: boolean; loaded: Set<string>; server: ServerCoverage[]; serverOk: boolean }
+  >();
   for (const run of input.runs) {
     if (run.side !== 'base' || run.kind !== 'diagnostic') continue;
     let entry = byFlow.get(run.flow);
-    if (entry === undefined) byFlow.set(run.flow, (entry = { ok: true, loaded: new Set() }));
+    if (entry === undefined) {
+      entry = { ok: true, loaded: new Set(), server: [], serverOk: true };
+      byFlow.set(run.flow, entry);
+    }
     if (run.failure !== undefined || run.evidence === undefined) {
       entry.ok = false;
       continue;
     }
     for (const file of run.evidence.loaded) entry.loaded.add(file);
+    // B6h: a flow is in the server section only when every one of its runs had coverage.
+    if (run.serverCoverage === undefined) entry.serverOk = false;
+    else entry.server.push(run.serverCoverage);
   }
-  const loaded = new Map(
-    [...byFlow].filter(([, entry]) => entry.ok).map(([flow, entry]) => [flow, [...entry.loaded]]),
-  );
+  const ok = [...byFlow].filter(([, entry]) => entry.ok);
+  const loaded = new Map(ok.map(([flow, entry]) => [flow, [...entry.loaded]]));
   if (loaded.size === 0) return undefined;
+  const serverFlows = new Map(
+    ok
+      .filter(([, entry]) => entry.serverOk && entry.server.length > 0)
+      .map(([flow, entry]) => [flow, mergeServerCoverage(entry.server)]),
+  );
+  const earlierBuild =
+    input.earlier?.commit === input.commit
+      ? input.earlier.server?.build
+      : parseCoverage(coverageFileName(input.coverageDir, input.commit))?.server?.build;
+  // Without what the build ran, a server line can't be judged: no server section then.
+  const withServer =
+    serverFlows.size > 0 && (input.build !== undefined || earlierBuild !== undefined);
+  const allServer = mergeServerCoverage([
+    ...serverFlows.values(),
+    ...(input.build === undefined ? [] : [input.build]),
+  ]);
   const fresh = buildCoverage({
     commit: input.commit,
     now: input.now,
@@ -212,8 +259,25 @@ export async function recordCoverage(input: RecordInput): Promise<string | undef
     allFlows: input.allFlows,
     shipped: input.shipped,
     loaded,
+    ...(withServer
+      ? {
+          server: {
+            loaded: allServer.loaded,
+            build: input.build?.ran ?? {},
+            flows: new Map([...serverFlows].map(([flow, coverage]) => [flow, coverage.ran])),
+          },
+        }
+      : {}),
   });
-  return writeCoverage(input.coverageDir, mergeCoverage(fresh, input.earlier));
+  const merged = mergeCoverage(fresh, input.earlier);
+  const file =
+    withServer &&
+    input.build === undefined &&
+    earlierBuild !== undefined &&
+    merged.server !== undefined
+      ? { ...merged, server: { ...merged.server, build: earlierBuild } }
+      : merged;
+  return writeCoverage(input.coverageDir, file);
 }
 
 /**

@@ -876,6 +876,61 @@ describe('runComparison', () => {
     expect(calls.filter((call) => call.startsWith('finish')).length).toBe(failed.length);
   });
 
+  it('starts and takes server coverage around diagnostic runs only, and never fails a run for it (B6h)', async () => {
+    const { browser } = fakeBrowser();
+    const calls: string[] = [];
+    const coverage = { ran: { 'src/a.ts': [[1, 3]] as [number, number][] }, loaded: ['src/a.ts'] };
+    const result = await runComparison({
+      settle: FAST_SETTLE,
+      browser,
+      flows: [flow('browse', stepped)],
+      sides: {
+        base: {
+          url: 'http://base.test:1',
+          beforeRun: () => {
+            calls.push('before');
+            return Promise.resolve({});
+          },
+          afterRun: () => {
+            calls.push('after');
+            return Promise.resolve();
+          },
+          serverCoverage: {
+            start: () => {
+              calls.push('start');
+              return Promise.resolve();
+            },
+            take: () => {
+              calls.push('take');
+              return Promise.resolve(coverage);
+            },
+          },
+        },
+        pr: {
+          url: 'http://pr.test:1',
+          serverCoverage: {
+            start: () => Promise.reject(new Error('no receiver')),
+            take: () => Promise.reject(new Error('never asked')),
+          },
+        },
+      },
+      pairs: 2,
+      diagnosticRuns: 1,
+    });
+    for (const run of result.runs) {
+      expect(run.failure).toBeUndefined();
+      expect(run.serverCoverage).toEqual(
+        run.kind === 'diagnostic' && run.side === 'base' ? coverage : undefined,
+      );
+    }
+    // Warm-up and 2 timing runs: no coverage; the diagnostic run: start after beforeRun, take before afterRun.
+    expect(calls).toEqual([
+      ...['before', 'after'],
+      ...['before', 'after', 'before', 'after'],
+      ...['before', 'start', 'take', 'after'],
+    ]);
+  });
+
   it('quick mode: no diagnostic runs, one run per side allowed, network files saved scrubbed', async () => {
     const outDir = mkdtempSync(join(tmpdir(), 'pairrun-quick-'));
     try {

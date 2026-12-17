@@ -49,12 +49,22 @@ export interface CoverageRange {
 
 const SOURCE_MAPPING_URL = /\/\/[#@]\s*sourceMappingURL=([^\s'"]+)\s*$/;
 
+export interface SourceMapsOptions {
+  /**
+   * A `file:` URL ending in `/` (the checkout, for server scripts read from disk, B6h): a map's
+   * source inside it is taken relative to it, so `file:///work/pr/src/a.ts` is `src/a.ts`.
+   */
+  readonly root?: string;
+}
+
 export class SourceMaps {
   readonly #fetch: FetchText;
+  readonly #root: string | undefined;
   readonly #scripts = new Map<string, Promise<LoadedScript | undefined>>();
 
-  constructor(fetchText: FetchText) {
+  constructor(fetchText: FetchText, options: SourceMapsOptions = {}) {
     this.#fetch = fetchText;
+    this.#root = options.root;
   }
 
   /** The script at `url` with its map, fetched once. */
@@ -108,7 +118,7 @@ export class SourceMaps {
     const json = mapUrl.startsWith('data:') ? dataUrlText(mapUrl) : await this.#fetch(mapUrl);
     if (json === undefined) return empty;
     const map = new FlattenMap(json, mapUrl);
-    return { url, lineStarts, ...appSegments(map, lineStarts) };
+    return { url, lineStarts, ...appSegments(map, lineStarts, this.#root) };
   }
 }
 
@@ -136,10 +146,13 @@ function segmentAt(
 function appSegments(
   map: TraceMap,
   lineStarts: readonly number[],
+  root?: string,
 ): Pick<LoadedScript, 'segments' | 'sources' | 'packages'> {
   const resolved = map.resolvedSources;
   const kinds = resolved.map((source, index) => {
-    const path = sourcePath(source);
+    const path = sourcePath(
+      root !== undefined && source.startsWith(root) ? source.slice(root.length) : source,
+    );
     const dependency = isIgnored(map, map.sources[index] ?? '') || isDependency(path);
     if (!dependency && path !== '') return { own: path };
     const pkg = packageOf(path);

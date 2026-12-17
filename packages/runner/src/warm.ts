@@ -132,6 +132,7 @@ export async function warm(options: WarmOptions): Promise<WarmResult> {
       app: config.app,
       appDir: join(worktree, appPath),
       sourceRoot: worktree,
+      buildCoverage: true,
       project,
       workDir,
       env: secrets.env,
@@ -284,6 +285,7 @@ export async function warm(options: WarmOptions): Promise<WarmResult> {
       allFlows: flows.map((flow) => flow.name),
       runs,
       shipped,
+      ...(side.buildServerCoverage === undefined ? {} : { build: side.buildServerCoverage }),
       now: new Date(),
     });
     if (coverageFile === undefined) {

@@ -381,6 +381,29 @@ describe('flow selection (B6)', () => {
         selection: { reason: 'no-coverage', ran: ['login'], notRun: [] },
       }),
     ).toContain("All flows ran: there's no flow coverage for this merge base yet");
+    // B6h: a server line, named with its line number.
+    expect(
+      formatComment(pass, {
+        ...commits,
+        selection: {
+          reason: 'all-unknown',
+          ran: ['login'],
+          notRun: [],
+          server: true,
+          unknown: { path: 'src/lib/money.ts', why: 'server-module-level', line: 2, count: 1 },
+        },
+      }),
+    ).toContain(
+      'All flows ran: `src/lib/money.ts:2` runs when the module loads, or ran in no flow, so any flow could be affected.',
+    );
+    expect(
+      formatComment(pass, {
+        ...commits,
+        selection: { reason: 'selected', ran: ['browse'], notRun: ['login'], server: true },
+      }),
+    ).toContain(
+      "Ran 1 of 2 flows (browse): the others (login) don't run anything this PR changed (browser and server coverage).",
+    );
     // Selection off (A/A, two URLs): nothing to say.
     expect(formatComment(pass, commits)).not.toContain('flows ran');
   });

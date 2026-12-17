@@ -8,6 +8,7 @@ import { posix } from 'node:path';
 
 import { git, GitError, readFileAtCommit } from './git.js';
 import type { Change, ImportSource } from './selection.js';
+import { parseHunks, type Hunk } from './server-selection.js';
 
 /** The files changed from `from` to `to`, renames followed. */
 export async function changedFiles(root: string, from: string, to: string): Promise<Change[]> {
@@ -33,6 +34,30 @@ export async function changedFiles(root: string, from: string, to: string): Prom
     changes.push({ status, path });
   }
   return changes;
+}
+
+/** One file's changed lines from `from` to `to` (B6h): `git diff -U0`, no renames followed. */
+export async function changedHunks(
+  root: string,
+  from: string,
+  to: string,
+  path: string,
+): Promise<Hunk[]> {
+  const output = await git(
+    [
+      'diff',
+      '-U0',
+      '--no-ext-diff',
+      '--no-color',
+      '--no-renames',
+      from,
+      to,
+      '--',
+      `:(literal)${path}`,
+    ],
+    root,
+  );
+  return parseHunks(output);
 }
 
 /** Whether `ancestor` is `commit` itself or in its history. */

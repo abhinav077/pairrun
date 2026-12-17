@@ -19,6 +19,7 @@
 
 import {
   existsSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -76,6 +77,7 @@ import {
 } from './query-log.js';
 import { OtelReceiver, otelEnvironment } from './otel-receiver.js';
 import { SOURCE_ROOT_ENV, withPreload, writeQuerySourcePreload } from './query-source.js';
+import { readV8CoverageDir, ServerCoverageMapper, type ServerCoverage } from './server-coverage.js';
 import { onCpus } from './study.js';
 
 /** Where a side failed: building, starting, seeding, logging in (auth.setup), or during the runs. */
@@ -128,6 +130,11 @@ export interface AppSideOptions {
    * Backing services only, never the app's own Compose file.
    */
   readonly servicesFallbackDir?: string;
+  /**
+   * B6h: record which server functions the build runs (NODE_V8_COVERAGE), for the coverage
+   * file. Plain commands with a receiver and `sourceRoot` only.
+   */
+  readonly buildCoverage?: boolean;
 }
 
 /** What the noise study changes about a side (study.ts). */
@@ -203,6 +210,10 @@ export class AppSide {
   #otelOff: string | undefined;
   /** How the app reaches the receiver: `127.0.0.1`, or `host.docker.internal` in Compose. */
   #otelHost = '127.0.0.1';
+  /** Maps server coverage (B6h), made when first needed. */
+  #mapper: ServerCoverageMapper | undefined;
+  /** What the build ran (B6h), when asked for. */
+  #buildCoverage: ServerCoverage | undefined;
 
   constructor(options: AppSideOptions) {
     this.side = options.side;
@@ -341,9 +352,18 @@ export class AppSide {
     if (app.mode === 'commands') await this.#startCompose();
   }
 
+  /**
+   * What the build ran (B6h): set by build() when `buildCoverage` was asked for and the side
+   * records server coverage; empty when there's no build command.
+   */
+  get buildServerCoverage(): ServerCoverage | undefined {
+    return this.#buildCoverage;
+  }
+
   /** Builds the app (C1). Throws AppStageError with the build's last lines. */
   async build(): Promise<void> {
     const { app, appDir } = this.#options;
+    const mapper = this.#options.buildCoverage === true ? this.#coverageMapper() : undefined;
     if (app.mode === 'compose') {
       try {
         await this.#compose().build();
@@ -352,17 +372,46 @@ export class AppSide {
       }
       return;
     }
-    if (app.build === undefined) return;
+    if (app.build === undefined) {
+      if (mapper !== undefined) this.#buildCoverage = { ran: {}, loaded: [] };
+      return;
+    }
+    // Every Node process of the build writes what it ran here as it exits (B6h).
+    const coverageDir =
+      mapper === undefined ? undefined : mkdtempSync(join(this.#options.workDir, 'v8-build-'));
     try {
       await runCommand(app.build, {
         cwd: appDir,
-        env: this.#appEnv(),
+        env: {
+          ...this.#appEnv(),
+          ...(coverageDir === undefined ? {} : { NODE_V8_COVERAGE: coverageDir }),
+        },
         timeoutMs: BUILD_TIMEOUT_MS,
         ...this.#signal(),
       });
+      if (mapper !== undefined && coverageDir !== undefined) {
+        this.#buildCoverage = await mapper
+          .map(readV8CoverageDir(coverageDir))
+          .catch(() => undefined);
+      }
     } catch (error) {
       throw this.#stageError('build', `"${app.build}" failed`, error);
+    } finally {
+      if (coverageDir !== undefined) rmSync(coverageDir, { recursive: true, force: true });
     }
+  }
+
+  /**
+   * Maps this side's server coverage (B6h), or undefined when it can't record any: Compose
+   * (the app's files are in the image), no receiver, or no checkout to read scripts from.
+   */
+  #coverageMapper(): ServerCoverageMapper | undefined {
+    const { app, sourceRoot } = this.#options;
+    if (app.mode === 'compose' || this.#otel === undefined || sourceRoot === undefined) {
+      return undefined;
+    }
+    this.#mapper ??= new ServerCoverageMapper(sourceRoot);
+    return this.#mapper;
   }
 
   /** Starts the app and waits until its ready path answers 200 (A3). */
@@ -478,6 +527,25 @@ export class AppSide {
       // Called inside the measured part of a run: beginRun() starts no process.
       queries: () => this.#queryLog?.beginRun(),
       spans: () => this.#otel?.beginRun({ logOn: this.#queryLog !== undefined }),
+      ...this.#serverCoverageHooks(),
+    };
+  }
+
+  /** B6h: start and take the app's server coverage through the receiver. */
+  #serverCoverageHooks(): Pick<SideTarget, 'serverCoverage'> {
+    const mapper = this.#coverageMapper();
+    const receiver = this.#otel;
+    if (mapper === undefined || receiver === undefined) return {};
+    return {
+      serverCoverage: {
+        start: async () => {
+          await receiver.coverage('start');
+        },
+        take: async () => {
+          const raw = await receiver.coverage('take');
+          return raw.length === 0 ? undefined : mapper.map(raw);
+        },
+      },
     };
   }
 

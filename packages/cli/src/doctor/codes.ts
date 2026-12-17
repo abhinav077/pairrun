@@ -140,6 +140,11 @@ export const CODES = {
     title: 'Third-party sites are blocked',
     fix: 'pairrun blocks other sites so their speed can’t move your numbers. If the page needs one to work, add it to network.allow.',
   },
+  PR054: {
+    severity: 'warning',
+    title: 'No OpenTelemetry spans arrived',
+    fix: 'pairrun gives the app OTEL_EXPORTER_OTLP_ENDPOINT and listens there. If the app sets up OpenTelemetry itself, let that variable choose where spans go (no endpoint written in the code) and keep the traces exporter on. Set app.otel: false to stop the warning.',
+  },
 } as const satisfies Record<string, Code>;
 
 export type CodeName = keyof typeof CODES;

@@ -180,6 +180,7 @@ describe('selectFlows with server coverage (spec B6h)', () => {
     changes: Change[],
     hunks: Record<string, Hunk[]>,
     server: ServerSection | undefined = SERVER,
+    clients: string[] = [],
   ) =>
     selectFlows({
       changes,
@@ -188,7 +189,7 @@ describe('selectFlows with server coverage (spec B6h)', () => {
       flowFiles: [],
       source: {
         importersOf: () => Promise.resolve(['src/app/server-only.ts']),
-        isClientBoundary: () => Promise.resolve(false),
+        isClientBoundary: (path) => Promise.resolve(clients.includes(path)),
       },
       hunks: (path) =>
         hunks[path] === undefined
@@ -222,6 +223,24 @@ describe('selectFlows with server coverage (spec B6h)', () => {
     expect(await run([modified(shared)], { [shared]: [hunk(3, 1)] })).toMatchObject({
       reason: 'selected',
       reached: ['browse'],
+    });
+  });
+
+  it("judges a 'use client' file by the browser coverage, as before, even at module level", async () => {
+    // Line 10 is outside every server range (an import, say): for server code that runs every
+    // flow, but a client file the server renders only on the pages that load it (zoo
+    // plant-layout-shift ran every flow before this).
+    const shared = 'src/components/Shared.tsx';
+    const change = { [shared]: [hunk(10, 1)] };
+    expect(await run([modified(shared)], change, SERVER, [shared])).toEqual({
+      reason: 'selected',
+      coverageFrom: 'c0ffee0',
+      reached: ['browse'],
+      notReached: ['cart', 'login'],
+    });
+    // Imported by server code: its server lines count.
+    expect(await run([modified(shared)], change)).toMatchObject({
+      unknown: { path: shared, why: 'server-module-level', line: 10 },
     });
   });
 

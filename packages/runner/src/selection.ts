@@ -132,6 +132,26 @@ export async function selectFlows(input: SelectionInput): Promise<FlowSelection>
   for (const change of relevant) {
     for (const path of pathsOf(change)) {
       if (ignored(path)) continue;
+      // Browser coverage first (B6c, B6d): a shipped file that only browser code imports runs
+      // where the browser coverage sees it (a 'use client' file renders on the server only on
+      // pages that load it), so its flows are the ones that load it, whatever line changed.
+      let notBrowserOnly: UnknownChange | undefined;
+      if (shipped.has(path) && change.status !== 'added') {
+        // A deleted file has no PR version to import it; its importers changed too.
+        const walk =
+          change.status !== 'deleted' && !(change.status === 'renamed' && path === change.oldPath);
+        const found = walk
+          ? await walker
+              .check(path)
+              .catch((): UnknownChange => ({ path, why: 'too-many-importers' }))
+          : undefined;
+        if (found === undefined) {
+          reachedFiles.add(path);
+          continue;
+        }
+        notBrowserOnly = found;
+      }
+      // B6h: server code, judged by its changed lines and the flows whose ranges hold them.
       if (
         server !== undefined &&
         input.hunks !== undefined &&
@@ -147,30 +167,12 @@ export async function selectFlows(input: SelectionInput): Promise<FlowSelection>
           }
           serverChanged = true;
           for (const flow of judged.flows) serverReached.add(flow);
-          // Its browser side: the flows that load it. Its server side is in the ranges, so
-          // the importer walk isn't needed.
+          // Shipped too: its browser side is the flows that load it.
           if (shipped.has(path)) reachedFiles.add(path);
           continue;
         }
       }
-      if (!shipped.has(path) || change.status === 'added') {
-        unknown.push({ path, why: 'not-in-coverage' });
-        continue;
-      }
-      // A deleted file has no PR version to import it; its importers changed too.
-      if (
-        change.status !== 'deleted' &&
-        !(change.status === 'renamed' && path === change.oldPath)
-      ) {
-        const found = await walker
-          .check(path)
-          .catch((): UnknownChange => ({ path, why: 'too-many-importers' }));
-        if (found !== undefined) {
-          unknown.push(found);
-          continue;
-        }
-      }
-      reachedFiles.add(path);
+      unknown.push(notBrowserOnly ?? { path, why: 'not-in-coverage' });
     }
   }
   const first = unknown[0];

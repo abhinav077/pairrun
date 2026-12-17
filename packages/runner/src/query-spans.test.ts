@@ -176,8 +176,9 @@ describe("pairrun's spans (D6c)", () => {
     // The server's own address isn't known to the receiver here, so its calls count.
     const calls = result?.calls?.steps[0]?.calls.map((c) => [c.key, c.count]);
     expect(calls).toEqual([
-      [expect.stringMatching(/^GET 127\.0\.0\.1:\d+\/items\/:id$/), 1],
-      [expect.stringMatching(/^GET 127\.0\.0\.1:\d+\/users\/:id$/), 1],
+      // A service on this machine: keyed without its port.
+      ['GET 127.0.0.1/items/:id', 1],
+      ['GET 127.0.0.1/users/:id', 1],
     ]);
     expect(result?.callsFrom).toBe('pairrun');
   });

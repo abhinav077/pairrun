@@ -864,7 +864,9 @@ export class AppSide {
   /** What `app.start` gets for the receiver (plain commands, D6b). */
   #otelEnv(): NodeJS.ProcessEnv {
     const receiver = this.#otel;
-    return receiver === undefined ? {} : otelEnvironment(this.#otelHost, receiver.port);
+    if (receiver === undefined) return {};
+    // Plain commands run from the checkout, so their server coverage can be mapped (B6h).
+    return { ...otelEnvironment(this.#otelHost, receiver.port), PAIRRUN_COVERAGE: '1' };
   }
 
   /**

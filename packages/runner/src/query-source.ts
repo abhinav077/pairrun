@@ -1,5 +1,5 @@
 /**
- * The query-source preload (spec F1b): a small CommonJS file pairrun loads into
+ * The query-source preload (spec F1b, and §13 D6c, B6h): a small CommonJS file pairrun loads into
  * the app with `NODE_OPTIONS=--require <file>`. It wraps node-postgres's
  * `query` so every query carries, in a sqlcommenter comment in front of its
  * text, the app's own lines that sent it and the npm packages on the way:
@@ -89,12 +89,13 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
       var classes = [pg.Client, pg.Pool, pg.default && pg.default.Client, pg.default && pg.default.Pool];
       for (var i = 0; i < classes.length; i++) {
         var C = classes[i];
-        if (typeof C === 'function' && C.prototype) wrap(C.prototype);
+        // Spans from the Client only: a Pool's query runs on one of its clients (D6c).
+        if (typeof C === 'function' && C.prototype) wrap(C.prototype, i % 2 === 0);
       }
     } catch (e) {}
   }
 
-  function wrap(proto) {
+  function wrap(proto, spans) {
     var original = proto.query;
     if (typeof original !== 'function' || original[MARK]) return;
     var wrapped = function (config) {
@@ -104,10 +105,11 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
       } catch (e) {
         tagged = undefined;
       }
-      if (tagged === undefined) return original.apply(this, arguments);
       var args = Array.prototype.slice.call(arguments);
-      args[0] = tagged;
-      return original.apply(this, args);
+      if (tagged !== undefined) args[0] = tagged;
+      var text = spans && OTEL ? pgText(config) : undefined;
+      if (text === undefined) return original.apply(this, args);
+      return spanCall('postgresql', text, this, original, args);
     };
     wrapped[MARK] = true;
     proto.query = wrapped;
@@ -347,7 +349,432 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
     return found;
   }
 
-  // The app's own pg, found from its folder, and any pg loaded later through require.
+
+  // ---------------------------------------------------------------- spans (spec §13 D6c)
+  // With PAIRRUN_OTEL_URL set, database calls and outgoing HTTP calls become OTLP spans,
+  // sent to pairrun's receiver every 100 ms. Never throws into the app.
+  var OTEL;
+  try {
+    OTEL = process.env.PAIRRUN_OTEL_URL ? new url.URL(process.env.PAIRRUN_OTEL_URL) : undefined;
+  } catch (e) {
+    OTEL = undefined;
+  }
+  var OTEL_HOST = OTEL ? OTEL.hostname + ':' + (OTEL.port || '80') : '';
+  var queue = [];
+  var MAX_QUEUE = 2000;
+  var http;
+  var perf = globalThis.performance;
+
+  function now() {
+    try {
+      return perf.timeOrigin + perf.now();
+    } catch (e) {
+      return Date.now();
+    }
+  }
+
+  function hex(bytes) {
+    var out = '';
+    for (var i = 0; i < bytes; i++) out += ((Math.random() * 256) | 0).toString(16).padStart(2, '0');
+    return out;
+  }
+
+  function nanos(ms) {
+    var whole = Math.floor(ms);
+    return String(whole) + String(Math.round((ms - whole) * 1e6)).padStart(6, '0');
+  }
+
+  function attribute(key, value) {
+    if (typeof value === 'number') return { key: key, value: Number.isInteger(value) ? { intValue: String(value) } : { doubleValue: value } };
+    if (typeof value === 'boolean') return { key: key, value: { boolValue: value } };
+    return { key: key, value: { stringValue: String(value) } };
+  }
+
+  function emit(name, start, end, attributes, info, error) {
+    if (!OTEL) return;
+    if (queue.length >= MAX_QUEUE) queue.shift();
+    var list = [];
+    for (var k in attributes) if (attributes[k] !== undefined) list.push(attribute(k, attributes[k]));
+    if (info && info.frames.length > 0) list.push(attribute('pairrun.source', info.frames.join('\n')));
+    if (info && info.packages.length > 0) list.push(attribute('pairrun.packages', info.packages.join(',')));
+    if (error) list.push(attribute('error.type', String((error && error.code) || (error && error.name) || 'error')));
+    queue.push({
+      traceId: hex(16),
+      spanId: hex(8),
+      name: name,
+      kind: 3,
+      startTimeUnixNano: nanos(start),
+      endTimeUnixNano: nanos(end),
+      attributes: list,
+      status: { code: error ? 2 : 0 },
+    });
+  }
+
+  function send(path, body, done) {
+    try {
+      http = http || require('http');
+      var request = http.request(
+        { host: OTEL.hostname, port: OTEL.port || 80, path: path, method: 'POST', agent: false,
+          headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } },
+        function (response) {
+          response.resume();
+          response.on('end', function () { if (done) done(); });
+        }
+      );
+      request.on('error', function () { if (done) done(); });
+      request.on('socket', function (socket) { try { socket.unref(); } catch (e) {} });
+      request.end(body);
+    } catch (e) {
+      if (done) done();
+    }
+  }
+
+  function flush() {
+    try {
+      patchLate();
+      if (queue.length === 0) return;
+      var spans = queue;
+      queue = [];
+      send('/v1/traces', JSON.stringify({ resourceSpans: [{ resource: { attributes: [] }, scopeSpans: [{ scope: { name: 'pairrun' }, spans: spans }] }] }));
+    } catch (e) {}
+  }
+
+  function safeCallers() {
+    try {
+      return callers();
+    } catch (e) {
+      return undefined;
+    }
+  }
+
+  function lastFunction(args) {
+    for (var i = args.length - 1; i >= 0; i--) if (typeof args[i] === 'function') return i;
+    return -1;
+  }
+
+  // Runs one database call and records it: through its callback, its promise, its 'end'
+  // event, or the call itself for synchronous drivers.
+  function spanCall(system, text, self, original, args) {
+    var info = safeCallers();
+    var start = now();
+    var finished = false;
+    function finish(error) {
+      if (finished) return;
+      finished = true;
+      try {
+        emit(system, start, now(), { 'db.system.name': system, 'db.query.text': text }, info, error);
+      } catch (e) {}
+    }
+    var at = lastFunction(args);
+    if (at !== -1) {
+      var callback = args[at];
+      args[at] = function (error) {
+        finish(error || undefined);
+        return callback.apply(this, arguments);
+      };
+    }
+    var result;
+    try {
+      result = original.apply(self, args);
+    } catch (error) {
+      finish(error);
+      throw error;
+    }
+    if (at === -1) {
+      try {
+        if (result && typeof result.then === 'function') {
+          result.then(function () { finish(); }, function (error) { finish(error || true); });
+        } else if (result && typeof result.once === 'function' && typeof result.emit === 'function') {
+          result.once('end', function () { finish(); });
+        } else finish();
+      } catch (e) {
+        finish();
+      }
+    }
+    return result;
+  }
+
+  function pgText(config) {
+    if (typeof config === 'string') return config;
+    if (config && typeof config === 'object' && typeof config.submit !== 'function' && typeof config.text === 'string') return config.text;
+    return undefined;
+  }
+
+  function wrapMethods(proto, names, system, textOf) {
+    if (!proto) return;
+    for (var i = 0; i < names.length; i++) {
+      (function (name) {
+        var original = proto[name];
+        if (typeof original !== 'function' || original[MARK]) return;
+        var wrapped = function () {
+          var text;
+          try {
+            text = textOf(this, arguments);
+          } catch (e) {
+            text = undefined;
+          }
+          if (typeof text !== 'string' || text === '') return original.apply(this, arguments);
+          return spanCall(system, text, this, original, Array.prototype.slice.call(arguments));
+        };
+        wrapped[MARK] = true;
+        try {
+          proto[name] = wrapped;
+        } catch (e) {}
+      })(names[i]);
+    }
+  }
+
+  function firstText(_self, args) {
+    var first = args[0];
+    if (typeof first === 'string') return first;
+    if (first && typeof first === 'object' && typeof first.sql === 'string') return first.sql;
+    return undefined;
+  }
+
+  function patchMysql2(mysql2) {
+    try {
+      var C = mysql2 && (mysql2.Connection || (mysql2.default && mysql2.default.Connection));
+      if (typeof C === 'function') wrapMethods(C.prototype, ['query', 'execute'], 'mysql', firstText);
+    } catch (e) {}
+  }
+
+  function patchMysql(Connection) {
+    try {
+      if (typeof Connection === 'function') wrapMethods(Connection.prototype, ['query'], 'mysql', firstText);
+    } catch (e) {}
+  }
+
+  function patchBetterSqlite(Database) {
+    try {
+      if (typeof Database !== 'function' || !Database.prototype) return;
+      wrapMethods(Database.prototype, ['exec'], 'sqlite', firstText);
+      var prepare = Database.prototype.prepare;
+      if (typeof prepare !== 'function' || prepare[MARK]) return;
+      var wrappedPrepare = function () {
+        var statement = prepare.apply(this, arguments);
+        try {
+          wrapMethods(Object.getPrototypeOf(statement), ['run', 'get', 'all', 'iterate'], 'sqlite', function (self) { return self.source; });
+        } catch (e) {}
+        return statement;
+      };
+      wrappedPrepare[MARK] = true;
+      Database.prototype.prepare = wrappedPrepare;
+    } catch (e) {}
+  }
+
+  function patchSqlite3(sqlite3) {
+    try {
+      if (!sqlite3) return;
+      // Database.run/get/all/each make a Statement and call it: only Statements count.
+      if (sqlite3.Statement) wrapMethods(sqlite3.Statement.prototype, ['run', 'get', 'all', 'each'], 'sqlite', function (self) { return self.sql; });
+      if (sqlite3.Database) wrapMethods(sqlite3.Database.prototype, ['exec'], 'sqlite', firstText);
+    } catch (e) {}
+  }
+
+  function patchNodeSqlite(sqlite) {
+    try {
+      if (!sqlite) return;
+      if (sqlite.StatementSync) wrapMethods(sqlite.StatementSync.prototype, ['run', 'get', 'all', 'iterate'], 'sqlite', function (self) { return self.sourceSQL; });
+      if (sqlite.DatabaseSync) wrapMethods(sqlite.DatabaseSync.prototype, ['exec'], 'sqlite', firstText);
+    } catch (e) {}
+  }
+
+  function fromApp(name) {
+    try {
+      return require(require.resolve(name, { paths: [cwd] }));
+    } catch (e) {
+      return undefined;
+    }
+  }
+
+  // node:sqlite is patched once something has loaded it (loading it here would print
+  // Node's experimental warning in apps that don't use it); ESM imports skip Module._load,
+  // so the flush timer looks too.
+  var nodeSqliteDone = false;
+  function patchLate() {
+    if (nodeSqliteDone) return;
+    try {
+      var list = process.moduleLoadList || [];
+      for (var i = 0; i < list.length; i++) {
+        if (/^NativeModule sqlite$|^Internal Binding sqlite$/.test(list[i])) {
+          nodeSqliteDone = true;
+          patchNodeSqlite(process.getBuiltinModule ? process.getBuiltinModule('node:sqlite') : require('node:sqlite'));
+          return;
+        }
+      }
+    } catch (e) {}
+  }
+
+  // Outgoing HTTP calls, from Node's diagnostics channels: the http module and fetch.
+  function watchHttp() {
+    var dc;
+    try {
+      dc = require('diagnostics_channel');
+    } catch (e) {
+      return;
+    }
+    var started = new WeakMap();
+    function on(name, listener) {
+      try {
+        dc.subscribe(name, function (message) {
+          try {
+            listener(message);
+          } catch (e) {}
+        });
+      } catch (e) {}
+    }
+    function record(key, method, target) {
+      if (!key || !target) return;
+      var host;
+      try {
+        var parsed = new url.URL(target);
+        host = parsed.hostname + ':' + (parsed.port || (parsed.protocol === 'https:' ? '443' : '80'));
+      } catch (e) {
+        return;
+      }
+      if (host === OTEL_HOST) return;
+      started.set(key, { method: method, url: target, start: now(), info: safeCallers() });
+    }
+    function done(key, status, error) {
+      var call = started.get(key);
+      if (!call) return;
+      started.delete(key);
+      emit(call.method, call.start, now(), {
+        'http.request.method': call.method,
+        'url.full': call.url,
+        'http.response.status_code': status,
+      }, call.info, error);
+    }
+    on('http.client.request.start', function (m) {
+      var r = m.request;
+      var host = (r.getHeader && r.getHeader('host')) || r.host;
+      record(r, r.method, (r.protocol || 'http:') + '//' + host + (r.path || '/'));
+    });
+    on('http.client.response.finish', function (m) {
+      done(m.request, m.response && m.response.statusCode);
+    });
+    on('http.client.request.error', function (m) {
+      done(m.request, undefined, m.error || true);
+    });
+    on('undici:request:create', function (m) {
+      var r = m.request;
+      record(r, r.method, String(r.origin) + (r.path || '/'));
+    });
+    on('undici:request:headers', function (m) {
+      done(m.request, m.response && m.response.statusCode);
+    });
+    on('undici:request:error', function (m) {
+      done(m.request, undefined, m.error || true);
+    });
+  }
+
+  // ---------------------------------------------------------------- server coverage (B6h)
+  // pairrun asks, through a long poll on the receiver, to start or take V8's function
+  // coverage around a diagnostic run. Only when PAIRRUN_COVERAGE is set.
+  function watchCoverage() {
+    var inspector;
+    var session;
+    try {
+      inspector = require('inspector');
+      session = new inspector.Session();
+      session.connect();
+    } catch (e) {
+      return;
+    }
+    function post(method, params, callback) {
+      try {
+        session.post(method, params || {}, function (error, result) {
+          try {
+            callback(error, result);
+          } catch (e) {}
+        });
+      } catch (e) {
+        callback(e);
+      }
+    }
+    function report(result) {
+      var scripts = [];
+      var loaded = [];
+      var list = (result && result.result) || [];
+      for (var i = 0; i < list.length; i++) {
+        var script = list[i];
+        if (typeof script.url !== 'string' || script.url.slice(0, 7) !== 'file://' || script.url.indexOf('/node_modules/') !== -1 || script.url === url.pathToFileURL(self).href) continue;
+        var ran = [];
+        for (var j = 0; j < script.functions.length; j++) {
+          var range = script.functions[j].ranges[0];
+          if (range && range.count > 0) ran.push([range.startOffset, range.endOffset]);
+        }
+        if (ran.length > 0) scripts.push({ url: script.url, ran: ran });
+        else loaded.push(script.url);
+      }
+      return JSON.stringify({ pid: process.pid, scripts: scripts, loaded: loaded });
+    }
+    function poll() {
+      try {
+        http = http || require('http');
+        var request = http.request(
+          { host: OTEL.hostname, port: OTEL.port || 80, path: '/pairrun/v1/coverage', method: 'GET', agent: false,
+            headers: { 'x-pairrun-pid': String(process.pid) } },
+          function (response) {
+            var text = '';
+            response.setEncoding('utf8');
+            response.on('data', function (chunk) { text += chunk; });
+            response.on('end', function () {
+              var command;
+              try {
+                command = JSON.parse(text).command;
+              } catch (e) {
+                command = undefined;
+              }
+              if (command === 'start') {
+                post('Profiler.enable', {}, function () {
+                  post('Profiler.startPreciseCoverage', { callCount: true, detailed: false }, function () { poll(); });
+                });
+              } else if (command === 'take') {
+                post('Profiler.takePreciseCoverage', {}, function (error, result) {
+                  var body = error ? JSON.stringify({ pid: process.pid, scripts: [], loaded: [] }) : report(result);
+                  post('Profiler.stopPreciseCoverage', {}, function () {
+                    send('/pairrun/v1/coverage', body, poll);
+                  });
+                });
+              } else later();
+            });
+          }
+        );
+        request.on('error', later);
+        request.on('socket', function (socket) { try { socket.unref(); } catch (e) {} });
+        request.end();
+      } catch (e) {
+        later();
+      }
+    }
+    var waiting = false;
+    function later() {
+      if (waiting) return;
+      waiting = true;
+      var timer = setTimeout(function () {
+        waiting = false;
+        poll();
+      }, 1000);
+      if (timer.unref) timer.unref();
+    }
+    poll();
+  }
+
+  if (OTEL) {
+    patchMysql2(fromApp('mysql2'));
+    patchMysql(fromApp('mysql/lib/Connection'));
+    patchBetterSqlite(fromApp('better-sqlite3'));
+    patchSqlite3(fromApp('sqlite3'));
+    watchHttp();
+    try {
+      var timer = setInterval(flush, 100);
+      if (timer.unref) timer.unref();
+    } catch (e) {}
+    if (process.env.PAIRRUN_COVERAGE === '1') watchCoverage();
+  }
+
+  // The app's own pg, found from its folder, and any pg (or other driver) loaded later.
   try {
     patch(require(require.resolve('pg', { paths: [cwd] })));
   } catch (e) {}
@@ -356,7 +783,19 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
     if (typeof load === 'function') {
       Module._load = function (request) {
         var exported = load.apply(this, arguments);
-        if (request === 'pg' || request === 'pg/lib/index.js') patch(exported);
+        try {
+          if (request === 'pg' || request === 'pg/lib/index.js') patch(exported);
+          else if (OTEL) {
+            if (request === 'mysql2' || request === 'mysql2/promise') patchMysql2(request === 'mysql2' ? exported : fromApp('mysql2'));
+            else if (request === 'mysql') patchMysql(fromApp('mysql/lib/Connection'));
+            else if (request === 'better-sqlite3') patchBetterSqlite(exported);
+            else if (request === 'sqlite3') patchSqlite3(exported);
+            else if (request === 'node:sqlite' || request === 'sqlite') {
+              nodeSqliteDone = true;
+              patchNodeSqlite(exported);
+            }
+          }
+        } catch (e) {}
         return exported;
       };
     }

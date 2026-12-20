@@ -166,6 +166,96 @@ describe('formatComment', () => {
     expect(unclear).toContain('unclear (warns only, so it never blocks)');
   });
 
+  it('shows server memory, what stayed and the slower functions (§13 M24a)', () => {
+    const memory: MemoryResult = {
+      flow: 'browse',
+      pairs: 5,
+      base: 0.02,
+      pr: 1.04,
+      shift: 1.01,
+      interval: { low: 0.95, high: 1.08 },
+      delta: 0.5,
+      pWorse: 1 / 32,
+      verdict: 'warning',
+      leak: {
+        sites: [
+          {
+            file: 'src/components/ProductGallery.tsx',
+            line: 14,
+            fn: 'buildZoomTiles',
+            base: 0,
+            pr: 2.4 * 1024 * 1024,
+            stack: [],
+          },
+        ],
+        kept: [
+          {
+            name: 'Object',
+            base: { count: 0, bytes: 0 },
+            pr: { count: 2400, bytes: 0.9 * 1024 * 1024 },
+            path: [
+              { name: 'Window', kind: 'native' },
+              { name: '(event listener)', kind: 'native' },
+              {
+                name: 'onResize',
+                kind: 'closure',
+                source: { file: 'src/components/ProductGallery.tsx', line: 36 },
+              },
+              { name: '…', kind: 'gap' },
+              { via: 'tiles', name: 'Array', kind: 'object' },
+            ],
+          },
+          {
+            name: 'ZoomTile',
+            base: { count: 0, bytes: 0 },
+            pr: { count: 40, bytes: 100 * 1024 },
+          },
+          { name: 'string', base: { count: 0, bytes: 0 }, pr: { count: 9, bytes: 80 * 1024 } },
+        ],
+        notes: ['no heap snapshots on base: its heap was over 256 MB'],
+      },
+    };
+    const cpu = lcp({
+      metric: 'Main-thread CPU',
+      verdict: 'warning',
+      blocking: false,
+      profile: {
+        where: 'browser',
+        runs: { base: 2, pr: 2 },
+        slower: [
+          { file: 'src/lib/catalog.ts', line: 12, fn: 'sortProducts', base: 3, pr: 84, callers: [] },
+        ],
+      },
+    });
+    const text = formatComment(
+      analysisWith({
+        outcome: 'pass',
+        results: [cpu],
+        memory,
+        serverMemory: { ...memory, flow: 'notes', leak: { sites: [], kept: [], notes: [] } },
+      }),
+      commits,
+    );
+    expect(text).toContain('⚠️ 3 warnings');
+    expect(text).toContain('| ⚠️ | notes | Server memory growth | ±0.0 MB/loop | +1.0 MB/loop |');
+    expect(text).toContain(
+      '🧠 **browse** · Memory growth: allocated at `buildZoomTiles` (`src/components/ProductGallery.tsx:14`), +2.4 MB kept',
+    );
+    expect(text).toContain(
+      '🧠 **browse** · Memory growth: kept 2,400 × `Object` (+0.9 MB), held by `Window` → `(event listener)` → `onResize` (ProductGallery.tsx:36) → … → `Array`',
+    );
+    expect(text).toContain('🧠 **browse** · Memory growth: kept 40 × `ZoomTile` (+100 KB)');
+    // At most 3 lines of what stayed per warning.
+    expect(text).not.toContain('`string`');
+    expect(text).toContain('ℹ️ no heap snapshots on base: its heap was over 256 MB');
+    expect(text).toContain(
+      '🐢 **home page** · Main-thread CPU: slower `sortProducts` (`src/lib/catalog.ts:12`) 3 ms → 84 ms',
+    );
+    expect(text).toContain('Server memory: after each of those loops');
+    expect(text).toContain('an evidence run, not used for the verdict');
+    expect(text).toContain('two heap snapshots');
+  });
+
   it('shows a changed request count and skipped metrics', () => {
     const analysis = analysisWith({
       outcome: 'inconclusive',

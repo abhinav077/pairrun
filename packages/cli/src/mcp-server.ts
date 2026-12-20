@@ -430,7 +430,7 @@ function outcomeFor(code: number): string {
 
 interface SavedResult extends Pick<
   ComparisonAnalysis,
-  'results' | 'findings' | 'flowIssues' | 'memory' | 'appFailure'
+  'results' | 'findings' | 'flowIssues' | 'memory' | 'serverMemory' | 'appFailure'
 > {
   readonly outcome: string;
 }
@@ -447,6 +447,7 @@ function parseResult(text: string | undefined): SavedResult | undefined {
       findings: Array.isArray(json.findings) ? json.findings : [],
       flowIssues: Array.isArray(json.flowIssues) ? json.flowIssues : [],
       ...(json.memory === undefined ? {} : { memory: json.memory }),
+      ...(json.serverMemory === undefined ? {} : { serverMemory: json.serverMemory }),
       ...(json.appFailure === undefined ? {} : { appFailure: json.appFailure }),
     };
   } catch {

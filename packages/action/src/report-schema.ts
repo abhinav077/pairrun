@@ -40,7 +40,7 @@ const cause = z.object({
   file: text(),
   line: z.number().int().positive(),
   label: z.enum(['in-diff', 'called-from-diff', 'likely']),
-  how: z.enum(['stack', 'url', 'ran', 'words', 'package', 'index']),
+  how: z.enum(['stack', 'url', 'ran', 'words', 'package', 'index', 'allocation', 'profile']),
   seen: optional(z.object({ file: text(), line: z.number().int().positive() })),
   package: optional(
     z.object({
@@ -50,6 +50,58 @@ const cause = z.object({
       others: optional(count()),
     }),
   ),
+});
+
+/** A function of the app (§13 F3, F4): where it starts, and the lines it holds when known. */
+const functionRef = {
+  file: text(),
+  line: z.number().int().positive(),
+  fn: text(500),
+  lines: optional(z.tuple([z.number().int().positive(), z.number().int().positive()])),
+};
+
+const cpuProfile = z.object({
+  where: z.enum(['browser', 'server']),
+  runs: z.object({ base: count(), pr: count() }),
+  slower: list(
+    z.object({
+      ...functionRef,
+      base: z.number().nonnegative(),
+      pr: z.number().nonnegative(),
+      callers: list(z.object(functionRef), 10),
+    }),
+    10,
+  ),
+});
+
+const retainerStep = z.object({
+  via: optional(text(500)),
+  name: text(500),
+  kind: z.enum(['object', 'closure', 'native', 'string', 'internal', 'gap']),
+  // `at` (V8's script id and position) is the runner's own; only `source` is shown.
+  source: optional(z.object({ file: text(), line: z.number().int().positive() })),
+});
+
+const leak = z.object({
+  sites: list(
+    z.object({
+      ...functionRef,
+      base: z.number().nonnegative(),
+      pr: z.number().nonnegative(),
+      stack: list(z.object(functionRef), 10),
+    }),
+    10,
+  ),
+  kept: list(
+    z.object({
+      name: text(500),
+      base: z.object({ count: count(), bytes: z.number().nonnegative() }),
+      pr: z.object({ count: count(), bytes: z.number().nonnegative() }),
+      path: optional(list(retainerStep, 20)),
+    }),
+    10,
+  ),
+  notes: list(text(), 20),
 });
 
 const timingResult = z.object({
@@ -71,6 +123,7 @@ const timingResult = z.object({
   pWorse: z.number(),
   pBetter: z.number(),
   cause: optional(cause),
+  profile: optional(cpuProfile),
 });
 
 const range = z.tuple([z.number(), z.number()]);
@@ -158,6 +211,7 @@ const memory = z.object({
   pWorse: z.number(),
   verdict: z.enum(['warning', 'pass', 'inconclusive']),
   cause: optional(cause),
+  leak: optional(leak),
 });
 
 const lcpElement = z.object({ selector: text(), url: optional(text()) });
@@ -174,6 +228,7 @@ export const analysisSchema = z.object({
   links: list(link),
   flowIssues: list(flowIssue),
   memory: optional(memory),
+  serverMemory: optional(memory),
   outcome: z.enum(['regression', 'inconclusive', 'pass']),
   skipped: list(text()),
   notes: list(text(LONG_TEXT)),

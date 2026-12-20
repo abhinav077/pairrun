@@ -87,18 +87,24 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
         ]
       : [],
   );
-  const memory: Problem[] =
-    analysis.memory?.verdict === 'warning'
+  const memory: Problem[] = (
+    [
+      [analysis.memory, 'memory', 'Memory growth'],
+      [analysis.serverMemory, 'server-memory', 'Server memory growth'],
+    ] as const
+  ).flatMap(([result, kind, words]) =>
+    result?.verdict === 'warning'
       ? [
           {
-            verdict: 'warning',
-            key: `memory|${analysis.memory.flow}`,
-            kind: 'memory',
-            text: `Memory growth in "${analysis.memory.flow}": ${signedMb(analysis.memory.pr)} per loop (base ${signedMb(analysis.memory.base)})`,
-            ...(analysis.memory.cause === undefined ? {} : { cause: analysis.memory.cause }),
+            verdict: 'warning' as const,
+            key: `${kind}|${result.flow}`,
+            kind,
+            text: `${words} in "${result.flow}": ${signedMb(result.pr)} per loop (base ${signedMb(result.base)})`,
+            ...(result.cause === undefined ? {} : { cause: result.cause }),
           },
         ]
-      : [];
+      : [],
+  );
   return [
     ...worse(true),
     ...found('regression'),

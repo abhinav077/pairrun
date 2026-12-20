@@ -172,10 +172,14 @@ export function applyDismissals(
   );
   const memoryGone =
     analysis.memory?.verdict === 'warning' && keys.has(`memory|${analysis.memory.flow}`);
-  const { memory, ...rest } = analysis;
+  const serverMemoryGone =
+    analysis.serverMemory?.verdict === 'warning' &&
+    keys.has(`server-memory|${analysis.serverMemory.flow}`);
+  const { memory, serverMemory, ...rest } = analysis;
   const kept: ComparisonAnalysis = {
     ...rest,
     ...(memory === undefined || memoryGone ? {} : { memory }),
+    ...(serverMemory === undefined || serverMemoryGone ? {} : { serverMemory }),
     results,
     findings,
     flowIssues,

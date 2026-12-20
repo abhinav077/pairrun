@@ -59,6 +59,8 @@ export interface McpDeps {
   ) => Child;
   /** A file's text, or undefined when it can't be read. Paths are relative to the repository. */
   readonly readFile: (path: string) => string | undefined;
+  /** The names in a folder; empty when it doesn't exist. Paths are relative to the repository. */
+  readonly listDir: (path: string) => readonly string[];
   /** A new empty folder (doctor keeps its trial files there). */
   readonly tempDir: () => string;
   readonly version: string;
@@ -271,6 +273,8 @@ export class McpServer {
       else timer = this.setTimer(sendProgress, wait);
     };
     this.deps.log(`pairrun mcp: ${tool}: pairrun ${run.args.join(' ')}`);
+    // Each compare saves into a new compare-<time> folder: the one that wasn't there before is this run's.
+    const before = new Set(run.kind === 'compare' ? this.deps.listDir(run.out) : []);
     let child: Child;
     try {
       child = this.deps.spawn(run.args, onLine);
@@ -294,7 +298,12 @@ export class McpServer {
         this.result(
           id,
           run.kind === 'compare'
-            ? this.compareResult(run.out, code, stdout, log)
+            ? this.compareResult(
+                newestRun(this.deps.listDir(run.out), before, run.out),
+                code,
+                stdout,
+                log,
+              )
             : this.doctorResult(run.out, code, stdout, log),
         );
       });
@@ -302,27 +311,30 @@ export class McpServer {
   }
 
   private compareResult(
-    out: string,
+    dir: string | undefined,
     code: number,
     stdout: readonly string[],
     log: readonly string[],
   ): ToolResult {
     if (code !== 0 && code !== 1 && code !== 2) return failed(code, log);
-    const comment = this.deps.readFile(`${out}/comment.md`) ?? stdout.join('\n');
-    const saved = parseResult(this.deps.readFile(`${out}/result.json`));
+    const comment =
+      (dir === undefined ? undefined : this.deps.readFile(`${dir}/comment.md`)) ??
+      stdout.join('\n');
+    const saved =
+      dir === undefined ? undefined : parseResult(this.deps.readFile(`${dir}/result.json`));
     const outcome = saved?.outcome ?? outcomeFor(code);
     return {
       content: [
         {
           type: 'text',
-          text: `${comment.trimEnd()}\n\nOutcome: ${outcome} (exit code ${String(code)}). Raw results: ${out}/result.json`,
+          text: `${comment.trimEnd()}\n\nOutcome: ${outcome} (exit code ${String(code)}).${dir === undefined ? '' : ` Raw results: ${dir}/result.json`}`,
         },
       ],
       structuredContent: {
         exitCode: code,
         outcome,
         problems: saved === undefined ? [] : problemList(saved),
-        resultFile: `${out}/result.json`,
+        ...(dir === undefined ? {} : { resultFile: `${dir}/result.json` }),
       },
     };
   }
@@ -352,25 +364,26 @@ export class McpServer {
   }
 
   private lastResult(out: string): ToolResult {
-    const comment = this.deps.readFile(`${out}/comment.md`);
-    if (comment === undefined) {
+    const dir = newestRun(this.deps.listDir(out), new Set(), out);
+    const comment = dir === undefined ? undefined : this.deps.readFile(`${dir}/comment.md`);
+    if (dir === undefined || comment === undefined) {
       return textResult(
         `No saved result in ${out}: run pairrun_quick or pairrun_compare first.`,
         true,
       );
     }
-    const saved = parseResult(this.deps.readFile(`${out}/result.json`));
+    const saved = parseResult(this.deps.readFile(`${dir}/result.json`));
     return {
       content: [
         {
           type: 'text',
-          text: `${comment.trimEnd()}\n\nOutcome: ${saved?.outcome ?? 'unknown'}. Raw results: ${out}/result.json`,
+          text: `${comment.trimEnd()}\n\nOutcome: ${saved?.outcome ?? 'unknown'}. Raw results: ${dir}/result.json`,
         },
       ],
       structuredContent: {
         outcome: saved?.outcome ?? 'unknown',
         problems: saved === undefined ? [] : problemList(saved),
-        resultFile: `${out}/result.json`,
+        resultFile: `${dir}/result.json`,
       },
     };
   }
@@ -382,6 +395,19 @@ export class McpServer {
   private error(id: Id | null, code: number, message: string): void {
     this.send({ jsonrpc: '2.0', id, error: { code, message } });
   }
+}
+
+/** The newest `compare-<time>-<id>` folder in `out` that isn't in `before`, as a path. */
+export function newestRun(
+  names: readonly string[],
+  before: ReadonlySet<string>,
+  out: string,
+): string | undefined {
+  const newest = names
+    .filter((name) => name.startsWith('compare-') && !before.has(name))
+    .sort()
+    .at(-1);
+  return newest === undefined ? undefined : `${out}/${newest}`;
 }
 
 function textResult(text: string, isError = false): ToolResult {

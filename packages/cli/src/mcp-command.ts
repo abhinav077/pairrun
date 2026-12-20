@@ -1,7 +1,7 @@
 /** `pairrun mcp`: starts the MCP server (spec §13 J2) on this process's stdin and stdout. */
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -64,6 +64,13 @@ export async function runMcp(
         return readFileSync(isAbsolute(path) ? path : resolve(cwd, path), 'utf8');
       } catch {
         return undefined;
+      }
+    },
+    listDir: (path) => {
+      try {
+        return readdirSync(isAbsolute(path) ? path : resolve(cwd, path));
+      } catch {
+        return [];
       }
     },
     tempDir: () => mkdtempSync(join(tmpdir(), 'pairrun-doctor-')),

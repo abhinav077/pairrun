@@ -44,6 +44,13 @@ function setup(files: Record<string, string> = {}) {
       };
     },
     readFile: (path) => files[path],
+    listDir: (path) => [
+      ...new Set(
+        Object.keys(files)
+          .filter((key) => key.startsWith(`${path}/`))
+          .map((key) => key.slice(path.length + 1).split('/')[0] ?? ''),
+      ),
+    ],
     tempDir: () => '/tmp/pairrun-doctor-x',
     version: '9.9.9',
     log: () => undefined,
@@ -79,7 +86,7 @@ function setup(files: Record<string, string> = {}) {
     }
   };
   const answer = (id: number) => sent.find((m) => m['id'] === id);
-  return { server, sent, children, send, call, tick, answer };
+  return { server, sent, children, send, call, tick, answer, files };
 }
 
 const savedResult = JSON.stringify({
@@ -293,12 +300,16 @@ describe('pairrun mcp: arguments', () => {
 describe('pairrun mcp: running pairrun', () => {
   it('returns the comment, the outcome and the problems with their ids', async () => {
     const t = setup({
-      '.pairrun/comment.md': '## pairrun: ⛔ 1 regression\n',
-      '.pairrun/result.json': savedResult,
+      '.pairrun/compare-2026-12-01T10-00-00-000-aaaa/comment.md': 'an OLD comment',
+      '.pairrun/compare-2026-12-01T10-00-00-000-aaaa/result.json': '{"outcome":"pass"}',
     });
     t.call(7, 'pairrun_compare', { base: 'main' });
     expect(t.children[0]?.args).toEqual(['compare', '--base', 'main', '--out', '.pairrun']);
     t.children[0]?.line('stdout', 'the comment');
+    // The run saves into a new folder of its own.
+    t.files['.pairrun/compare-2026-12-20T10-00-00-000-bbbb/comment.md'] =
+      '## pairrun: ⛔ 1 regression\n';
+    t.files['.pairrun/compare-2026-12-20T10-00-00-000-bbbb/result.json'] = savedResult;
     await t.children[0]?.end(1);
     const result = t.answer(7)?.['result'] as {
       content: { text: string }[];
@@ -309,14 +320,16 @@ describe('pairrun mcp: running pairrun', () => {
     expect(result.structuredContent).toMatchObject({
       exitCode: 1,
       outcome: 'regression',
-      resultFile: '.pairrun/result.json',
+      resultFile: '.pairrun/compare-2026-12-20T10-00-00-000-bbbb/result.json',
       problems: [{ kind: 'lcp', verdict: 'regression', cause: 'src/page.tsx:10' }],
     });
     expect(result.structuredContent.problems[0]?.id).toMatch(/^lcp-[0-9a-f]{6}$/);
   });
 
   it('returns the end of the log as an error when pairrun fails', async () => {
-    const t = setup({ '.pairrun/comment.md': 'an OLD comment' });
+    const t = setup({
+      '.pairrun/compare-2026-12-01T10-00-00-000-aaaa/comment.md': 'an OLD comment',
+    });
     t.call(1, 'pairrun_quick', { base: 'main' });
     t.children[0]?.line('stderr', 'pairrun: building base…');
     t.children[0]?.line('stderr', 'pairrun error: the build failed');
@@ -391,7 +404,7 @@ describe('pairrun mcp: running pairrun', () => {
   });
 
   it('sends progress at most twice a second, the newest line winning', async () => {
-    const t = setup({ '.pairrun/comment.md': 'c' });
+    const t = setup();
     t.call(1, 'pairrun_quick', { base: 'main' }, { progressToken: 'tok' });
     const child = t.children[0];
     child?.line('stderr', 'pairrun: one');
@@ -412,7 +425,7 @@ describe('pairrun mcp: running pairrun', () => {
   });
 
   it('sends no progress without a token', async () => {
-    const t = setup({ '.pairrun/comment.md': 'c' });
+    const t = setup();
     t.call(1, 'pairrun_quick', { base: 'main' });
     t.children[0]?.line('stderr', 'pairrun: one');
     await t.children[0]?.end(0);
@@ -441,14 +454,23 @@ describe('pairrun mcp: running pairrun', () => {
 
   it('reads the last result without running anything', () => {
     const t = setup({
-      'out/comment.md': '## pairrun: ✅ pass\n',
-      'out/result.json': '{"outcome":"pass"}',
+      'out/compare-2026-12-01T10-00-00-000-aaaa/comment.md': 'older',
+      'out/compare-2026-12-02T10-00-00-000-aaaa/comment.md': '## pairrun: ✅ pass\n',
+      'out/compare-2026-12-02T10-00-00-000-aaaa/result.json': '{"outcome":"pass"}',
+      'out/not-a-run/comment.md': 'not this',
     });
     t.call(1, 'pairrun_last_result', { out: 'out' });
     t.call(2, 'pairrun_last_result');
     expect(t.children).toHaveLength(0);
     expect(t.answer(1)).toMatchObject({
-      result: { structuredContent: { outcome: 'pass', problems: [] } },
+      result: {
+        content: [{ text: expect.stringContaining('## pairrun: ✅ pass') as unknown }],
+        structuredContent: {
+          outcome: 'pass',
+          problems: [],
+          resultFile: 'out/compare-2026-12-02T10-00-00-000-aaaa/result.json',
+        },
+      },
     });
     expect(t.answer(2)).toMatchObject({ result: { isError: true } });
   });

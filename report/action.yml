@@ -36,8 +36,20 @@ inputs:
     description: "Which pairrun to run: a version from npm like 1.2.3, or source to build this Action's checkout. Default: the npm release matching this Action's version, or the checkout built when npm doesn't have it yet."
     default: ''
   github-token:
-    description: 'A token with pull-requests: write, statuses: write, actions: read and contents: read.'
+    description: 'A token with pull-requests: write, statuses: write, actions: read and contents: read (step trend: issues: write).'
     default: ${{ github.token }}
+  step:
+    description: "Empty for the PR report; trend for the weekly release check's tracking issue (§13 J3c), with report-file, base and base-sha."
+    default: ''
+  report-file:
+    description: 'Step trend: report.json from the measure job; empty or missing when it left none.'
+    default: ''
+  base:
+    description: 'Step trend: the release that was compared, e.g. v1.2.0.'
+    default: ''
+  base-sha:
+    description: "Step trend: the release's commit."
+    default: ''
 
 runs:
   using: composite
@@ -83,9 +95,21 @@ runs:
         echo "report-main=$PAIRRUN_REPORT_MAIN" >> "$GITHUB_OUTPUT"
 
     - name: 'pairrun report: comment and status'
+      if: inputs.step == ''
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         PAIRRUN_CONFIG: ${{ inputs.config }}
         PAIRRUN_REPORT_MAIN: ${{ steps.install.outputs.report-main }}
       run: node "$PAIRRUN_REPORT_MAIN"
+
+    - name: 'pairrun report: release check issue'
+      if: inputs.step == 'trend'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PAIRRUN_REPORT_FILE: ${{ inputs.report-file }}
+        PAIRRUN_TREND_BASE: ${{ inputs.base }}
+        PAIRRUN_TREND_BASE_SHA: ${{ inputs.base-sha }}
+        PAIRRUN_REPORT_MAIN: ${{ steps.install.outputs.report-main }}
+      run: node "$PAIRRUN_REPORT_MAIN" trend

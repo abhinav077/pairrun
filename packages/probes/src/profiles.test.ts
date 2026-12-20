@@ -428,6 +428,32 @@ describe('heap snapshots (D4.2)', () => {
     ]);
   });
 
+  it("gives a group the path most of its objects share, not its first object's", () => {
+    const diff = diffSnapshots(
+      100,
+      snapshot(
+        [
+          ['synthetic', '', 1, 0, 2],
+          ['object', 'Holder', 3, 8, 1],
+          ['object', 'Cache', 5, 8, 3],
+          ['object', 'Object', 201, 8, 0],
+          ['object', 'Object', 203, 8, 0],
+          ['object', 'Object', 205, 8, 0],
+          ['object', 'Object', 207, 8, 0],
+        ],
+        [
+          ['property', 'a', 1],
+          ['property', 'b', 2],
+          ['property', 'first', 3],
+          ['element', 0, 4],
+          ['element', 1, 5],
+          ['element', 2, 6],
+        ],
+      ),
+    );
+    expect(diff.groups[0]?.path?.map((step) => step.name)).toEqual(['Cache', 'Object']);
+  });
+
   it('shortens a long path to its first step and the steps nearest the object', () => {
     const chain = [['synthetic', '', 1, 0, 1]] as [string, string, number, number, number][];
     const links: [string, string, number][] = [];

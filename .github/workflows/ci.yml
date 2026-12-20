@@ -859,11 +859,12 @@ jobs:
   # result naming sortByRecency, in the diff. The notes app's planted server leak (every list
   # request keeps all 4,000 notes) must get a server memory ⚠️ naming notesPage, and its planted
   # slow function a Server CPU result naming rankNotes. The notes app's A/A has no memory
-  # warning (the shop's A/A is in the compare job).
+  # warning (the shop's A/A is in the compare job). 10 pairs: with the false-discovery
+  # correction over every metric, 8 pairs all worse still read as unclear.
   memory-cpu:
     name: memory and CPU depth (leaks, allocation sites, CPU profiles)
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 60
     env:
       NEXT_TELEMETRY_DISABLED: '1'
     steps:
@@ -896,7 +897,7 @@ jobs:
         run: |
           set +e
           pnpm --silent pairrun compare --base HEAD --pr notes-plants --config examples/sqlite-notes/pairrun.yml \
-            --pairs 8 --out "$RUNNER_TEMP/notes" --json > notes.json
+            --pairs 10 --out "$RUNNER_TEMP/notes" --json > notes.json
           code=$?
           set -e
           echo "pairrun exited with $code"
@@ -941,7 +942,7 @@ jobs:
         run: |
           set +e
           pnpm --silent pairrun compare --base HEAD --pr shop-plants --config examples/shop/pairrun.yml \
-            --pairs 8 --out "$RUNNER_TEMP/shop" --json > shop.json
+            --pairs 10 --out "$RUNNER_TEMP/shop" --json > shop.json
           code=$?
           set -e
           echo "pairrun exited with $code"
@@ -961,7 +962,7 @@ jobs:
               and .cause.label == "in-diff" and .cause.how == "profile")
           ' shop.json
           grep -F '🧠 **browse** · Memory growth: allocated at' shop.md
-          grep -F '`onResize` (ProductGallery.tsx:36)' shop.md
+          grep -F '`onResize` (ProductGallery.tsx:' shop.md
           grep -F 'Main-thread CPU: slower: `sortByRecency`' shop.md
       - name: Nothing is left behind
         if: always()

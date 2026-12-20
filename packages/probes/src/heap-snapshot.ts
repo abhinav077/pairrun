@@ -5,8 +5,9 @@
  * V8 numbers objects in the order they were made, so an object in the second snapshot whose id
  * is above the first snapshot's highest was made after loop 2 and was still alive after loop 6.
  * Those objects are grouped by kind and name (`Object`, `closure onResize`, `string`…), and for
- * the biggest groups pairrun finds the shortest path that holds the group's first object: from
- * the snapshot's root, over strong edges only, as DevTools' "Retainers" panel would show it.
+ * the biggest groups pairrun finds the shortest paths that hold them: from the snapshot's root,
+ * over strong edges only, as DevTools' "Retainers" panel would show it. A group mixes objects
+ * of many owners, so it gets the path most of a sample of its objects share.
  * Chrome's own C++ objects on the way (`blink::…`) are folded away; an event listener shows as
  * one "(event listener)" step.
  *
@@ -21,6 +22,9 @@ import type { HeapSamplingSummary } from './profiles.js';
 export const HEAP_SNAPSHOT_MAX_HEAP_MB = 256;
 /** A snapshot whose text is longer than this is dropped (bytes, as UTF-16 code units). */
 export const HEAP_SNAPSHOT_MAX_TEXT_BYTES = 512 * 1024 * 1024;
+/** Objects of a group kept as a sample for its path, and how many of them get a path. */
+const PATH_SAMPLE = 1000;
+const PATHS_TRIED = 15;
 /** Groups that get a retainer path. */
 export const MAX_KEPT_GROUPS = 5;
 /** Steps kept in a path: the first one (the root object) and the ones nearest the object. */
@@ -202,7 +206,14 @@ export function diffSnapshots(beforeMaxId: number, after: string): SnapshotDiff 
     return type;
   };
 
-  const groups = new Map<string, { count: number; bytes: number; first: number }>();
+  // Each group keeps a fair sample of its objects (reservoir sampling with a fixed seed), so
+  // its path can be the one most of them share rather than whatever object came first.
+  const groups = new Map<string, { count: number; bytes: number; members: number[] }>();
+  let seed = 0x2545f491;
+  const random = (below: number): number => {
+    seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0;
+    return seed % below;
+  };
   let total = 0;
   let totalBytes = 0;
   for (let n = 0; n < count; n++) {
@@ -218,8 +229,15 @@ export function diffSnapshots(beforeMaxId: number, after: string): SnapshotDiff 
       name = groupName(owner);
     }
     if (name === undefined) continue;
-    const group = groups.get(name) ?? { count: 0, bytes: 0, first: owner };
-    if (owner === n) group.count++;
+    const group = groups.get(name) ?? { count: 0, bytes: 0, members: [] };
+    if (owner === n) {
+      group.count++;
+      if (group.members.length < PATH_SAMPLE) group.members.push(n);
+      else {
+        const slot = random(group.count);
+        if (slot < PATH_SAMPLE) group.members[slot] = n;
+      }
+    } else if (group.members.length === 0) group.members.push(owner);
     group.bytes += selfOf(n);
     groups.set(name, group);
   }
@@ -302,6 +320,30 @@ export function diffSnapshots(beforeMaxId: number, after: string): SnapshotDiff 
     ];
   };
 
+  // The path most of a group's sampled objects share (by the steps shown), shortest on a tie.
+  const commonPath = (members: readonly number[]): RetainerStep[] => {
+    const tried = new Map<string, { path: RetainerStep[]; seen: number }>();
+    const step = Math.max(1, Math.floor(members.length / PATHS_TRIED));
+    for (let i = 0; i < members.length; i += step) {
+      const path = pathTo(members[i] ?? 0);
+      const key = path.map((s) => s.name).join('>');
+      const known = tried.get(key);
+      if (known === undefined) tried.set(key, { path, seen: 1 });
+      else known.seen++;
+    }
+    let best: { path: RetainerStep[]; seen: number } | undefined;
+    for (const candidate of tried.values()) {
+      if (
+        best === undefined ||
+        candidate.seen > best.seen ||
+        (candidate.seen === best.seen && candidate.path.length < best.path.length)
+      ) {
+        best = candidate;
+      }
+    }
+    return best?.path ?? [];
+  };
+
   const ordered = [...groups]
     .sort(([a, x], [b, y]) => y.bytes - x.bytes || a.localeCompare(b))
     .slice(0, 20);
@@ -312,7 +354,7 @@ export function diffSnapshots(beforeMaxId: number, after: string): SnapshotDiff 
       name,
       count: group.count,
       bytes: group.bytes,
-      ...(index < MAX_KEPT_GROUPS ? { path: pathTo(group.first) } : {}),
+      ...(index < MAX_KEPT_GROUPS ? { path: commonPath(group.members) } : {}),
     })),
   };
 }

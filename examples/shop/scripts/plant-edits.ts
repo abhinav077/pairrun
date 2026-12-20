@@ -166,10 +166,12 @@ export const PLANTS_IN_CODE: Readonly<Partial<Record<Regression, PlantInCode>>> 
         replace: 'const leaks = true;',
       },
     ],
+    // Since M24 the cause comes from the function that allocated what stayed; the build
+    // puts the effect, its tiles and this line in one function, so the line is in it.
     expect: {
       file: 'src/components/ProductGallery.tsx',
       line: 'const leaks = true;',
-      label: 'likely',
+      label: 'in your diff',
     },
   },
   'third-party-script': {

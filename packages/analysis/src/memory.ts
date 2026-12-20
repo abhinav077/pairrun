@@ -18,7 +18,10 @@
  * part of the Benjamini–Hochberg family (E5): one flow, one number, its own runs.
  */
 
+import type { LeakEvidence } from '@pairrun/probes';
+
 import type { Cause } from './causes.js';
+import type { LeakComparison } from './profiles.js';
 import { analyzePairs, ALPHA, seedFromString, threshold, type Interval } from '@pairrun/stats';
 
 import { median } from './median.js';
@@ -38,6 +41,10 @@ export interface MemorySampleRun {
   readonly heapMb: readonly number[];
   readonly failure?: { readonly message: string };
   readonly notLooped?: string;
+  /** The app's Node processes' heap after each loop, MB (§13 D4.3). */
+  readonly serverHeapMb?: readonly number[];
+  /** What an evidence run found (§13 F4, D4.2). */
+  readonly leak?: { readonly browser?: LeakEvidence; readonly server?: LeakEvidence };
 }
 
 /** The memory check's runs (the runner's MemoryReport). */
@@ -45,6 +52,8 @@ export interface MemorySamples {
   readonly flow: string;
   readonly runs: readonly MemorySampleRun[];
   readonly stopped?: string;
+  /** The evidence runs (§13 F4), never compared as readings. */
+  readonly evidence?: readonly MemorySampleRun[];
 }
 
 export interface MemoryResult {
@@ -64,7 +73,12 @@ export interface MemoryResult {
   readonly verdict: 'warning' | 'pass' | 'inconclusive';
   /** For a warning: a changed line that ran in the flow (F6, "likely"). */
   readonly cause?: Cause;
+  /** Where the memory that stays was allocated, and what holds it (§13 F4, D4.2). */
+  readonly leak?: LeakComparison;
 }
+
+/** Whose memory: the page's JS heap (D4.1) or the app's Node processes' (§13 D4.3). */
+export type MemoryPlace = 'browser' | 'server';
 
 export interface MemoryAnalysis {
   readonly result?: MemoryResult;
@@ -101,17 +115,31 @@ function plural(n: number, word: string): string {
   return `${String(n)} ${word}${n === 1 ? '' : 's'}`;
 }
 
-/** Compares base's and the PR's growth per loop (D4.1). `seed` seeds the bootstrap. */
-export function analyzeMemory(samples: MemorySamples, seed: string): MemoryAnalysis {
+/**
+ * Compares base's and the PR's growth per loop (D4.1; the server's, §13 D4.3). `seed` seeds
+ * the bootstrap. The server has no result and no note when no run read its heap.
+ */
+export function analyzeMemory(
+  samples: MemorySamples,
+  seed: string,
+  place: MemoryPlace = 'browser',
+): MemoryAnalysis {
   const { flow } = samples;
   const notes: string[] = [];
+  const read = (run: MemorySampleRun): readonly number[] | undefined =>
+    place === 'browser' ? run.heapMb : run.serverHeapMb;
+  if (place === 'server' && !samples.runs.some((run) => read(run) !== undefined)) {
+    return { notes };
+  }
+  const what = place === 'browser' ? 'Memory growth' : 'Server memory growth';
   const slopes = new Map<number, { base?: number; pr?: number }>();
   let failed = 0;
   for (const run of samples.runs) {
     if (run.failure !== undefined) failed++;
+    const readings = read(run);
     const growth =
-      run.notLooped === undefined && run.failure === undefined
-        ? growthPerLoop(run.heapMb)
+      run.notLooped === undefined && run.failure === undefined && readings !== undefined
+        ? growthPerLoop(readings)
         : undefined;
     if (growth === undefined) continue;
     const entry = slopes.get(run.pair) ?? {};
@@ -124,17 +152,20 @@ export function analyzeMemory(samples: MemorySamples, seed: string): MemoryAnaly
       e.base === undefined || e.pr === undefined ? [] : [[e.base, e.pr] as const],
     );
   if (samples.stopped !== undefined) {
-    notes.push(`Memory growth in "${flow}" wasn't checked: ${samples.stopped}.`);
+    // Said once, for the browser: the server's check stopped with it.
+    if (place === 'browser') {
+      notes.push(`Memory growth in "${flow}" wasn't checked: ${samples.stopped}.`);
+    }
     return { notes };
   }
-  if (failed > 0) {
+  if (failed > 0 && place === 'browser') {
     notes.push(
       `"${flow}" failed in ${plural(failed, 'memory run')}; ${failed === 1 ? 'its pair was' : 'their pairs were'} left out of the memory check.`,
     );
   }
   if (pairs.length < 2) {
     notes.push(
-      `Memory growth in "${flow}" wasn't compared: ${plural(pairs.length, 'memory run pair')} finished on both sides, and it needs 2.`,
+      `${what} in "${flow}" wasn't compared: ${plural(pairs.length, 'memory run pair')} ${place === 'browser' ? 'finished on' : 'read the server on'} both sides, and it needs 2.`,
     );
     return { notes };
   }

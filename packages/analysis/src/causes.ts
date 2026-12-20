@@ -23,7 +23,9 @@
  */
 
 import type {
+  CpuProfileSummary,
   ErrorKind,
+  FunctionRef,
   LcpElement,
   LineRanges,
   RunEvidence,
@@ -34,9 +36,10 @@ import type {
 
 import type { ComparisonAnalysis, TimingResult } from './analyze-comparison.js';
 import { isManifest, type Bump } from './bumps.js';
-import type { ChangedFile, PrDiff } from './diff.js';
+import { baseLineOf, type ChangedFile, type PrDiff } from './diff.js';
 import type { MemoryResult } from './memory.js';
 import type { Finding } from './network-findings.js';
+import { compareCpu, type ToBase } from './profiles.js';
 
 export type CauseLabel = 'in-diff' | 'called-from-diff' | 'likely';
 
@@ -58,7 +61,7 @@ export interface Cause {
   readonly line: number;
   readonly label: CauseLabel;
   /** How it was found. */
-  readonly how: 'stack' | 'url' | 'ran' | 'words' | 'package' | 'index';
+  readonly how: 'stack' | 'url' | 'ran' | 'words' | 'package' | 'index' | 'allocation' | 'profile';
   /** The dependency bump it is (F10): the line is the one the bump is tied to. */
   readonly package?: CausePackage;
   /** Where the browser saw it, when that's another line: the frame that sent or threw. */
@@ -90,6 +93,11 @@ export interface FlowEvidence {
    * the stacks pairrun's preload or the app's spans gave them.
    */
   readonly calls?: { readonly base: readonly RunQueries[]; readonly pr: readonly RunQueries[] };
+  /** The server's CPU profile in each diagnostic run (§13 F3); the browser's is in each run's evidence. */
+  readonly serverCpu?: {
+    readonly base: readonly CpuProfileSummary[];
+    readonly pr: readonly CpuProfileSummary[];
+  };
 }
 
 /** F9 for one flow: what got slower, seen side by side. */
@@ -122,9 +130,10 @@ export interface CauseInput {
 }
 
 /** Adds causes, F9's diagnostics and the "not covered" note to an analysis. */
-export function attachCauses(analysis: ComparisonAnalysis, input: CauseInput): ComparisonAnalysis {
+export function attachCauses(given: ComparisonAnalysis, input: CauseInput): ComparisonAnalysis {
   const diagnostics = input.evidence.map(flowDiagnostics);
   const { diff } = input;
+  const analysis = withProfiles(given, input);
   if (diff === undefined) return { ...analysis, diagnostics };
   const finder = new CauseFinder(diff, input.appDir ?? '');
   const bumps = new BumpCauses(input.bumps ?? [], diff, input.ignored);
@@ -173,8 +182,16 @@ export function attachCauses(analysis: ComparisonAnalysis, input: CauseInput): C
   let memory: MemoryResult | undefined = analysis.memory;
   if (memory?.verdict === 'warning') {
     const runs = evidenceOf(memory.flow);
-    const cause = decide(finder.fromRan(runs, undefined), [], runs, undefined);
+    // §13 F4: what allocated the memory that stays, and the closures holding it, first.
+    const own =
+      finder.fromFunctions(leakStacks(memory), 'allocation') ?? finder.fromRan(runs, undefined);
+    const cause = decide(own, [], runs, undefined);
     if (cause !== undefined) memory = { ...memory, cause };
+  }
+  let serverMemory: MemoryResult | undefined = analysis.serverMemory;
+  if (serverMemory?.verdict === 'warning') {
+    const cause = finder.fromFunctions(leakStacks(serverMemory), 'allocation');
+    if (cause !== undefined) serverMemory = { ...serverMemory, cause };
   }
   const notCovered = notCoveredFiles(diff, input.appDir ?? '', input.evidence, input.frontEndFiles);
   return {
@@ -182,9 +199,65 @@ export function attachCauses(analysis: ComparisonAnalysis, input: CauseInput): C
     findings,
     results,
     ...(memory === undefined ? {} : { memory }),
+    ...(serverMemory === undefined ? {} : { serverMemory }),
     diagnostics,
     ...(notCovered.length === 0 ? {} : { notCovered }),
   };
+}
+
+/** The CPU results that are worse in any way: regressions, warnings, unclear but slower. */
+function cpuWorse(result: TimingResult): boolean {
+  if (result.metric !== 'Main-thread CPU' && result.metric !== 'Server CPU') return false;
+  if (result.verdict === 'regression' || result.verdict === 'warning') return true;
+  return result.verdict === 'inconclusive' && result.shift > 0;
+}
+
+/** §13 F3: each worse CPU result gets the functions that got slower in its flow. */
+function withProfiles(analysis: ComparisonAnalysis, input: CauseInput): ComparisonAnalysis {
+  const byFlow = new Map(input.evidence.map((e) => [e.flow, e]));
+  const { diff } = input;
+  const toBase: ToBase | undefined =
+    diff === undefined
+      ? undefined
+      : (file, line) => {
+          const changed = resolveFile(diff, file, input.appDir ?? '');
+          return { file, line: changed === undefined ? line : baseLineOf(changed, line) };
+        };
+  const results = analysis.results.map((result) => {
+    if (result.kind !== 'timing' || !cpuWorse(result)) return result;
+    const evidence = byFlow.get(result.flow);
+    if (evidence === undefined) return result;
+    const profile =
+      result.metric === 'Main-thread CPU'
+        ? compareCpu(
+            'browser',
+            evidence.base.flatMap((run) => (run.cpu === undefined ? [] : [run.cpu])),
+            evidence.pr.flatMap((run) => (run.cpu === undefined ? [] : [run.cpu])),
+            toBase,
+          )
+        : compareCpu(
+            'server',
+            evidence.serverCpu?.base ?? [],
+            evidence.serverCpu?.pr ?? [],
+            toBase,
+          );
+    return profile === undefined || profile.slower.length === 0 ? result : { ...result, profile };
+  });
+  return { ...analysis, results };
+}
+
+/** A memory result's stacks for F6: each grown site's, then each closure holding a grown group. */
+function leakStacks(memory: MemoryResult): FunctionRef[][] {
+  const leak = memory.leak;
+  if (leak === undefined) return [];
+  const closures = leak.kept.flatMap((group) =>
+    (group.path ?? []).flatMap((step) =>
+      step.kind === 'closure' && step.source !== undefined
+        ? [[{ file: step.source.file, line: step.source.line, fn: step.name }]]
+        : [],
+    ),
+  );
+  return [...leak.sites.map((site) => [...site.stack]), ...closures];
 }
 
 function flowDiagnostics(evidence: FlowEvidence): FlowDiagnostics {
@@ -497,8 +570,65 @@ class CauseFinder {
         if (cause !== undefined) return cause;
       }
     }
+    // §13 F3: the functions that got slower, and their callers.
+    const slower = result.profile?.slower ?? [];
+    if (slower.length > 0) {
+      const cause = this.fromFunctions(
+        slower.map((fn) => [fn, ...fn.callers]),
+        'profile',
+      );
+      if (cause !== undefined) return cause;
+    }
     if (result.metric === 'TTFB' || result.metric === 'Server CPU') return undefined;
     return this.fromRan(runs, undefined);
+  }
+
+  /**
+   * Stacks of the app's functions, innermost first (§13 F3, F4). In your diff: the innermost
+   * function holds a changed line (within its lines, or within HUNK_LINES of its first line
+   * when its end isn't known). Called from your diff: another function on the stack does.
+   * Likely: a changed line in a file on a stack, the nearest to the function.
+   */
+  fromFunctions(
+    stacks: readonly (readonly FunctionRef[])[],
+    how: 'allocation' | 'profile',
+  ): Cause | undefined {
+    let calledFrom: Cause | undefined;
+    for (const stack of stacks) {
+      for (const [index, ref] of stack.entries()) {
+        const file = resolveFile(this.#diff, ref.file, this.#appDir);
+        if (file === undefined) continue;
+        const line = changeWithin(file, ref);
+        if (line === undefined) continue;
+        const cause: Cause = {
+          file: file.path,
+          line,
+          label: index === 0 ? 'in-diff' : 'called-from-diff',
+          how,
+          ...(line === ref.line ? {} : { seen: { file: file.path, line: ref.line } }),
+        };
+        if (index === 0) return cause;
+        calledFrom ??= cause;
+        break;
+      }
+    }
+    if (calledFrom !== undefined) return calledFrom;
+    for (const stack of stacks) {
+      for (const ref of stack) {
+        const file = resolveFile(this.#diff, ref.file, this.#appDir);
+        if (file === undefined) continue;
+        const line = changeNear(file, ref.line, Infinity);
+        if (line === undefined) continue;
+        return {
+          file: file.path,
+          line,
+          label: 'likely',
+          how,
+          seen: { file: file.path, line: ref.line },
+        };
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -719,6 +849,20 @@ export function changeNear(file: ChangedFile, line: number, window: number): num
       if (best === undefined || distance < Math.abs(best - line)) best = candidate;
     }
     if (best !== undefined) return best;
+  }
+  return undefined;
+}
+
+/**
+ * The first changed line inside a function: within its lines, or within HUNK_LINES of its first
+ * line when its end isn't known. A deletion's place counts when no added line is inside.
+ */
+export function changeWithin(file: ChangedFile, ref: FunctionRef): number | undefined {
+  if (ref.lines === undefined) return changeNear(file, ref.line, HUNK_LINES);
+  const [first, last] = ref.lines;
+  for (const candidates of [file.added.map((l) => l.line), file.deletedAt]) {
+    const inside = candidates.filter((line) => line >= first && line <= last);
+    if (inside.length > 0) return Math.min(...inside);
   }
   return undefined;
 }

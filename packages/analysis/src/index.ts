@@ -91,10 +91,27 @@ export {
   MEMORY_SKIP_LOOPS,
   slope,
   type MemoryAnalysis,
+  type MemoryPlace,
   type MemoryResult,
   type MemorySampleRun,
   type MemorySamples,
 } from './memory.js';
+export {
+  compareCpu,
+  compareLeaks,
+  GROWN_GROUP_MIN_BYTES,
+  GROWN_GROUP_MIN_COUNT,
+  GROWN_SITE_MIN_BYTES,
+  leakSuspected,
+  SLOWER_MIN_MS,
+  SLOWER_MIN_SHARE,
+  type CpuComparison,
+  type GrownGroup,
+  type GrownSite,
+  type LeakComparison,
+  type SlowerFunction,
+  type ToBase,
+} from './profiles.js';
 export {
   QUERY_COUNT_MIN,
   QUERY_COUNT_SHARE,

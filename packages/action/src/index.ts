@@ -26,6 +26,15 @@ export {
   type ResultReport,
 } from './report-file.js';
 export {
+  countDismissals,
+  formatDismissalCount,
+  parseCommentData,
+  type CommentData,
+  type DismissalCount,
+  type KindCount,
+} from './dismissal-count.js';
+export { restApi } from './report-main.js';
+export {
   errorSummary,
   jobSummary,
   MAX_SUMMARY_BYTES,

@@ -13,6 +13,7 @@ import {
   runCompare,
   type CompareIo,
 } from './compare-command.js';
+import { DISMISSALS_USAGE, parseDismissalsArgs, runDismissals } from './dismissals-command.js';
 import { DOCTOR_USAGE, parseDoctorArgs, runDoctor } from './doctor-command.js';
 import { parseUninstallArgs, runUninstall, UNINSTALL_USAGE } from './uninstall-command.js';
 import { INIT_USAGE, parseInitArgs, runInit, type InitIo } from './init-command.js';
@@ -35,6 +36,8 @@ Commands:
   calibrate-report   how noisy each metric is, from A/A comparisons' result.json;
                      with --write, puts the calibration into pairrun.yml
   calibrate-check    whether this repository needs a new calibration
+  dismissals         how often each kind of problem was dismissed with
+                     /pairrun dismiss on recent PRs
   warm               build a default-branch commit and record which files each
                      flow loads, so PRs reuse the build and run only the flows
                      they reach
@@ -77,6 +80,14 @@ export async function main(
         return EXIT.pass;
       }
       return runCalibrateCheck(args, io);
+    }
+    if (command === 'dismissals') {
+      const args = parseDismissalsArgs(rest);
+      if (args === 'help') {
+        io.stdout(`${DISMISSALS_USAGE}\n`);
+        return EXIT.pass;
+      }
+      return await runDismissals(args, io);
     }
     if (command === 'init') {
       const args = parseInitArgs(rest);
@@ -167,5 +178,6 @@ function usageFor(command: string | undefined): string {
   if (command === 'doctor') return DOCTOR_USAGE;
   if (command === 'uninstall') return UNINSTALL_USAGE;
   if (command === 'warm') return WARM_USAGE;
+  if (command === 'dismissals') return DISMISSALS_USAGE;
   return USAGE;
 }

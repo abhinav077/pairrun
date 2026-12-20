@@ -1,0 +1,45 @@
+# pairrun's command workflow, to call from a short stub in your repository
+# (spec §13 G8c). It answers `/pairrun` commands in PR comments: dismiss a
+# problem, measure again with every flow, or list the commands. It runs from
+# your default branch on `issue_comment`, never checks out or runs code, and
+# only acts for people with write access (pairrun.yml's `commands:`).
+#
+# Stub (.github/workflows/pairrun-command.yml):
+#
+#   name: pairrun command
+#   on:
+#     issue_comment:
+#       types: [created]
+#   permissions:
+#     pull-requests: write
+#     issues: write
+#     statuses: write
+#     actions: write
+#     contents: read
+#   concurrency:
+#     group: pairrun-command-${{ github.event.issue.number }}
+#   jobs:
+#     command:
+#       if: github.event.issue.pull_request && contains(github.event.comment.body, '/pairrun') && github.event.comment.user.type != 'Bot'
+#       uses: abhinav077/pairrun/.github/workflows/command.yml@v1
+name: pairrun command (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: pairrun.yml's path, from the repository's top folder. Read from the default branch.
+        type: string
+        default: pairrun.yml
+
+jobs:
+  command:
+    runs-on: ubuntu-latest
+    # `run full` may wait up to 3 minutes for a cancelled measurement to stop.
+    timeout-minutes: 10
+    steps:
+      # The report Action answers issue_comment events with the commands (report-main.js).
+      # A reusable workflow can't name its own ref here: this follows pairrun's v1.
+      - uses: abhinav077/pairrun/report@v1
+        with:
+          config: ${{ inputs.config }}

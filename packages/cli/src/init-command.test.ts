@@ -7,7 +7,7 @@ import { parseConfig } from '@pairrun/config';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { detectProject, isDevServer } from './init/detect.js';
-import { calibrateStub, measureStub, reportStub, warmStub } from './init/templates.js';
+import { calibrateStub, commandStub, measureStub, reportStub, warmStub } from './init/templates.js';
 import { badgeLine, parseInitArgs, runInit, type InitIo } from './init-command.js';
 
 const ROOT = join(import.meta.dirname, '../../..');
@@ -100,6 +100,7 @@ describe('pairrun init', () => {
     );
     // C1b: the warm-up workflow, on pushes to the default branch.
     expect(read(dir, '.github/workflows/pairrun-warm.yml')).toBe(warmStub());
+    expect(read(dir, '.github/workflows/pairrun-command.yml')).toBe(commandStub());
     expect(warmStub('app/pairrun.yml')).toContain('    with:\n      config: app/pairrun.yml\n');
     expect(JSON.parse(read(dir, '.github/pairrun-badge.json'))).toMatchObject({
       message: 'not calibrated',

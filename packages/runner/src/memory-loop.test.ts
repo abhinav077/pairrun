@@ -245,6 +245,27 @@ describe('memory runs in a real browser', { timeout: 60_000 }, () => {
     expect(run.heapMb).toHaveLength(1);
   });
 
+  it('goes on for the server when the app loads whole pages, without the browser (D4.3)', async () => {
+    let loop = 0;
+    const run = await memoryRun('pageLoads', {
+      target: {
+        url: urls.get('pageLoads') ?? '',
+        serverMemory: {
+          heap: () => {
+            loop++;
+            return Promise.resolve({ 7: loop * 1024 * 1024 });
+          },
+          startSampling: () => Promise.resolve(),
+        },
+      },
+    });
+    expect(run.failure).toBeUndefined();
+    expect(run.notLooped).toBeUndefined();
+    expect(run.browserNotLooped).toMatch(/^loop 2 loaded a whole new page/);
+    expect(run.heapMb).toEqual([]);
+    expect(run.serverHeapMb).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
   it('stops when no link leads back to the start page', async () => {
     const run = await memoryRun('noWayHome');
     expect(run.failure).toBeUndefined();

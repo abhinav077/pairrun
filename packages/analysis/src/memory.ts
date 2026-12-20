@@ -41,6 +41,8 @@ export interface MemorySampleRun {
   readonly heapMb: readonly number[];
   readonly failure?: { readonly message: string };
   readonly notLooped?: string;
+  /** Why the browser's readings stopped while the server's went on (§13 D4.3). */
+  readonly browserNotLooped?: string;
   /** The app's Node processes' heap after each loop, MB (§13 D4.3). */
   readonly serverHeapMb?: readonly number[];
   /** What an evidence run found (§13 F4, D4.2). */
@@ -156,6 +158,14 @@ export function analyzeMemory(
     if (place === 'browser') {
       notes.push(`Memory growth in "${flow}" wasn't checked: ${samples.stopped}.`);
     }
+    return { notes };
+  }
+  // Whole page loads: the browser's heap starts afresh each time, the server's doesn't.
+  const reloaded = samples.runs.find((run) => run.browserNotLooped !== undefined)?.browserNotLooped;
+  if (place === 'browser' && reloaded !== undefined) {
+    notes.push(
+      `Memory growth in "${flow}" wasn't checked in the browser: ${reloaded}. The server's memory was.`,
+    );
     return { notes };
   }
   if (failed > 0 && place === 'browser') {

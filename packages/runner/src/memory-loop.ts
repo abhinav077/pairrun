@@ -78,6 +78,11 @@ export interface MemoryRunRecord {
   /** Why the loops couldn't stay in one document. The memory check stops after this run. */
   readonly notLooped?: string;
   /**
+   * Why the browser's readings stopped while the loops went on for the server's (§13 D4.3):
+   * a page reload frees the page's heap but not the server's. `heapMb` is then empty.
+   */
+  readonly browserNotLooped?: string;
+  /**
    * The app's Node processes' heap after each loop (§13 D4.3), MB: the sum over the processes
    * that answered after every loop. Missing when none did.
    */
@@ -201,6 +206,7 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
   let serverLeak: LeakEvidence | undefined;
   let failure: RunFailure | undefined;
   let notLooped: string | undefined;
+  let browserNotLooped: string | undefined;
   let opened: BrowserContext | undefined;
   let interrupt: (error: unknown) => void = () => undefined;
   const interrupted = new Promise<never>((_, reject) => {
@@ -247,9 +253,15 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
     const sameDocument = (): Promise<boolean> =>
       page.evaluate<boolean>(`window.${MARKER} === true`);
 
+    // Once a loop loads a whole page, only the server's heap is still worth reading.
+    const serverAnswered = (): boolean =>
+      target.serverMemory !== undefined &&
+      serverLoops.length > 0 &&
+      serverLoops.every((answer) => answer !== undefined && Object.keys(answer).length > 0);
     const body = async (): Promise<void> => {
       for (let loop = 0; loop < loops; loop++) {
-        looping = loop > 0;
+        // For the server alone, every loop opens its pages for real.
+        looping = loop > 0 && browserNotLooped === undefined;
         await flow.body({ page, context, browser, baseURL: target.url, contextOptions });
         if (start === undefined) {
           throw new NotLooped(
@@ -258,25 +270,28 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
         }
         await goBack(page, start);
         await network.settle(args.settle);
-        if (loop === 0) {
-          await page.evaluate(`window.${MARKER} = true`);
-        } else if (!(await sameDocument())) {
-          throw new NotLooped(
-            `loop ${String(loop + 1)} loaded a whole new page (a page.goto to another address, a reload, or a link the app doesn't handle itself), which frees the memory being measured`,
-          );
+        if (browserNotLooped === undefined) {
+          if (loop === 0) {
+            await page.evaluate(`window.${MARKER} = true`);
+          } else if (!(await sameDocument())) {
+            const why = `loop ${String(loop + 1)} loaded a whole new page (a page.goto to another address, a reload, or a link the app doesn't handle itself), which frees the memory being measured`;
+            if (!serverAnswered()) throw new NotLooped(why);
+            browserNotLooped = why;
+          }
         }
-        heapMb.push(await measureHeap(session));
+        if (browserNotLooped === undefined) heapMb.push(await measureHeap(session));
         serverLoops.push(await target.serverMemory?.heap().catch(() => undefined));
         if (wanted === undefined) continue;
         // The evidence (§13 F4, D4.2): what's allocated from here on and stays, and two
         // snapshots, after loop 2 and after the last.
+        const browserToo = browserNotLooped === undefined;
         if (loop === 0) {
-          await browserEvidence?.start(session);
+          if (browserToo) await browserEvidence?.start(session);
           if (wanted.server) await target.serverMemory?.startSampling().catch(() => undefined);
         }
-        if (loop === 1) await browserEvidence?.firstSnapshot(session, heapMb[1] ?? 0);
+        if (loop === 1 && browserToo) await browserEvidence?.firstSnapshot(session, heapMb[1] ?? 0);
         if (loop === loops - 1) {
-          await browserEvidence?.finish(session);
+          if (browserToo) await browserEvidence?.finish(session);
           if (wanted.server) serverLeak = await serverEvidence(target);
         }
       }
@@ -297,7 +312,7 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
     }
   }
   const serverHeapMb = serverReadings(serverLoops);
-  const browserLeak = browserEvidence?.result();
+  const browserLeak = browserNotLooped === undefined ? browserEvidence?.result() : undefined;
   const leak =
     browserLeak === undefined && serverLeak === undefined
       ? undefined
@@ -310,10 +325,11 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
     side,
     pair: args.pair,
     sequence: args.sequence,
-    heapMb,
+    heapMb: browserNotLooped === undefined ? heapMb : [],
     duration: performance.now() - started,
     ...(failure === undefined ? {} : { failure }),
     ...(notLooped === undefined ? {} : { notLooped }),
+    ...(browserNotLooped === undefined ? {} : { browserNotLooped }),
     ...(serverHeapMb === undefined ? {} : { serverHeapMb }),
     ...(wanted === undefined ? {} : { evidence: true as const }),
     ...(leak === undefined ? {} : { leak }),

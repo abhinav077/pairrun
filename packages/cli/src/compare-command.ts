@@ -1172,7 +1172,9 @@ function memoryProgress(io: CompareIo): (run: MemoryRunRecord) => void {
         ? `stopped: ${shorten(run.notLooped, 120)}`
         : run.failure !== undefined
           ? `failed: ${shorten(hideCredentials(run.failure.message), 100)}`
-          : `heap ${heap} MB${serverHeapWords(run.serverHeapMb)}`;
+          : run.browserNotLooped !== undefined
+            ? `server only (the pages load whole)${serverHeapWords(run.serverHeapMb)}`
+            : `heap ${heap} MB${serverHeapWords(run.serverHeapMb)}`;
     const which =
       run.evidence === true
         ? 'memory evidence'

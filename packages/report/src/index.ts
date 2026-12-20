@@ -40,3 +40,14 @@ export {
   type HtmlRun,
   type HtmlScreenshot,
 } from './html.js';
+export {
+  historyLines,
+  historyRows,
+  MIN_HISTORY_PRS,
+  timingEntries,
+  type HistoryRow,
+  type HistorySignal,
+  type MergedResult,
+  type ReleaseCheck,
+  type TimingEntry,
+} from './history.js';

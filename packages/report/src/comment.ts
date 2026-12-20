@@ -888,7 +888,7 @@ function slowerLines(analysis: ComparisonAnalysis): string[] {
       .slice(0, MAX_SLOWER_LINES)
       .map(
         (fn) =>
-          `🐢 **${escape(result.flow)}** · ${result.metric}: slower ${functionWords(fn)} ${msWords(fn.base)} → ${msWords(fn.pr)}`,
+          `🐢 **${escape(result.flow)}** · ${result.metric}: slower: ${functionWords(fn)} ${msWords(fn.base)} → ${msWords(fn.pr)}`,
       );
   });
 }
@@ -1098,8 +1098,11 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
     );
   }
   if (analysis.serverMemory !== undefined) {
+    const same = analysis.memory !== undefined;
     lines.push(
-      "Server memory: after each of those loops the app's Node processes collected garbage and reported their heap, compared the same way.",
+      same
+        ? "Server memory: after each of those loops the app's Node processes also collected garbage and reported their heap, compared the same way."
+        : `Server memory: "${escape(analysis.serverMemory.flow)}" looped 6 times (back to its start page through the app's own links), ${plural(analysis.serverMemory.pairs, 'run')} per side; after each loop the app's Node processes collected garbage and reported their heap. Growth per loop is the slope over loops 2–6; it warns when the PR grows more than base, significantly and by at least 0.5 MB per loop, and never blocks.`,
     );
   }
   const evidence = memoryResults(analysis).filter(([memory]) => memory.leak !== undefined);

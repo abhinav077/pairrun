@@ -223,7 +223,14 @@ describe('formatComment', () => {
         where: 'browser',
         runs: { base: 2, pr: 2 },
         slower: [
-          { file: 'src/lib/catalog.ts', line: 12, fn: 'sortProducts', base: 3, pr: 84, callers: [] },
+          {
+            file: 'src/lib/catalog.ts',
+            line: 12,
+            fn: 'sortProducts',
+            base: 3,
+            pr: 84,
+            callers: [],
+          },
         ],
       },
     });
@@ -249,9 +256,14 @@ describe('formatComment', () => {
     expect(text).not.toContain('`string`');
     expect(text).toContain('ℹ️ no heap snapshots on base: its heap was over 256 MB');
     expect(text).toContain(
-      '🐢 **home page** · Main-thread CPU: slower `sortProducts` (`src/lib/catalog.ts:12`) 3 ms → 84 ms',
+      '🐢 **home page** · Main-thread CPU: slower: `sortProducts` (`src/lib/catalog.ts:12`) 3 ms → 84 ms',
     );
     expect(text).toContain('Server memory: after each of those loops');
+    const serverOnly = formatComment(
+      analysisWith({ results: [lcp({ verdict: 'pass' })], serverMemory: memory }),
+      commits,
+    );
+    expect(serverOnly).toContain('Server memory: "browse" looped 6 times');
     expect(text).toContain('an evidence run, not used for the verdict');
     expect(text).toContain('two heap snapshots');
   });

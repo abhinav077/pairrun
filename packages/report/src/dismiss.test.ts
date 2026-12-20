@@ -41,7 +41,7 @@ const nPlusOne: Finding = {
   base: '1×',
   pr: '24×',
   cause: { file: 'src/app/shop.tsx', line: 12, label: 'in-diff', how: 'stack' },
-} as Finding;
+};
 
 const consoleError: Finding = {
   type: 'new-error',
@@ -52,7 +52,7 @@ const consoleError: Finding = {
   subject: 'Failed to load chart config',
   base: '—',
   pr: '20 of 20 runs',
-} as Finding;
+};
 
 const analysisWith = (parts: Partial<ComparisonAnalysis>): ComparisonAnalysis => ({
   mode: 'full',
@@ -141,7 +141,10 @@ describe('parseCommands (G8)', () => {
       { name: 'dismiss', target: 'lcp', reason: 'on purpose' },
     ]);
     const [long] = parseCommands(`/pairrun dismiss lcp ${'x'.repeat(300)}`);
-    expect(long?.name === 'dismiss' && [...(long.reason ?? '')].length).toBe(200);
+    expect(
+      long?.name === 'dismiss' &&
+        Array.from(new Intl.Segmenter().segment(long.reason ?? '')).length,
+    ).toBe(200);
   });
 
   it('skips code blocks, quotes and lines that only mention pairrun', () => {
@@ -227,7 +230,7 @@ describe('applyDismissals (G7b)', () => {
     const failed = analysisWith({
       outcome: 'regression',
       appFailure: { stage: 'build', message: 'tsc failed' },
-    } as Partial<ComparisonAnalysis>);
+    });
     const after = applyDismissals(failed, [by('dismiss', 'all')]);
     expect(after.dismissed).toEqual([]);
     expect(after.analysis.outcome).toBe('regression');

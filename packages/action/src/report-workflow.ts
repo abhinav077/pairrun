@@ -20,14 +20,18 @@
 import type { ComparisonAnalysis } from '@pairrun/analysis';
 import { parseConfig } from '@pairrun/config';
 import {
+  applyDismissals,
   COMMENT_MARKER,
   escape,
   formatComment,
+  parseCommands,
   problems,
   type CommentContext,
+  type DismissCommand,
 } from '@pairrun/report';
 
 import { REPORT_ARTIFACT, REPORT_FILE } from './report-file.js';
+import { lineComments, syncReviewComments, type PrFile } from './review-comments.js';
 import { MAX_REPORT_BYTES, parseReport } from './report-schema.js';
 import { readZipEntry, ZipError } from './zip.js';
 
@@ -104,6 +108,8 @@ export interface ReportOutcome {
   readonly pr?: number;
   readonly status?: CommitStatus;
   readonly comment?: 'created' | 'updated' | 'none' | undefined;
+  /** How many problems were dismissed (§13 G7b). */
+  readonly dismissed?: number;
   /** Plain lines for the log. */
   readonly log: readonly string[];
 }
@@ -171,7 +177,8 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
   }
 
   // G14: a PR that changes pairrun's workflow or settings measured itself with them.
-  const touched = await pairrunFilesChanged(api, repo, pr.number, run.path, settings.configPath);
+  const files = await listFiles(api, repo, pr.number);
+  const touched = pairrunFilesChanged(files, run.path, settings.configPath);
   if (touched.length > 0) {
     log.push(`Not trusted: the PR changes ${touched.join(', ')}.`);
     const comment =
@@ -198,19 +205,31 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
     return done(loaded.kind, status, comment);
   }
 
-  const { analysis } = loaded;
+  // §13 G7b: problems dismissed with `/pairrun dismiss` by people allowed to.
+  const commands =
+    config.commands === 'off'
+      ? []
+      : await dismissCommands(api, repo, await comments.all(), config.commands, log);
+  const { analysis, dismissed } = applyDismissals(loaded.analysis, commands);
+  if (dismissed.length > 0) {
+    log.push(`Dismissed: ${dismissed.map((d) => `${d.id} by @${d.by}`).join(', ')}.`);
+  }
   const context: CommentContext = {
     ...loaded.context,
     github: {
       blocking: config.blocking,
       runUrl,
       ...runnerMinutes(event),
+      commands: config.commands,
     },
+    ...(dismissed.length > 0 ? { dismissed } : {}),
   };
   const body = fitComment(formatComment(analysis, context));
   // "Not covered" (B6e) asks for a flow, so it's worth a comment; "skipped" isn't.
+  // A dismissal is worth one too: the comment is the record of who dismissed what (§13 G7b).
   const worth =
     problems(analysis).length > 0 ||
+    dismissed.length > 0 ||
     analysis.outcome === 'regression' ||
     analysis.notRun?.reason === 'not-covered';
   const comment =
@@ -219,8 +238,128 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
       : config.comment === 'changes' && (await comments.exists())
         ? await comments.write(body, sha)
         : 'none';
-  const status = await setStatus(statusFor(analysis, config.blocking));
-  return done('reported', status, comment);
+  const status = await setStatus(statusFor(analysis, config.blocking, dismissed.length));
+  // §13 G9: notes on the changed lines, on the commit the result is for.
+  if (config.comment !== 'never' && config.reviewComments && analysis.notRun === undefined) {
+    if (await stillAt(api, repo, pr.number, sha)) {
+      const synced = await syncReviewComments(api, {
+        repo,
+        pr: pr.number,
+        sha,
+        bot: settings.botLogin ?? ACTIONS_BOT,
+        wanted: lineComments(analysis, files),
+        dismissed,
+      });
+      log.push(...synced.log);
+      if (synced.posted + synced.updated > 0) {
+        log.push(
+          `Line comments: ${String(synced.posted)} posted, ${String(synced.updated)} updated.`,
+        );
+      }
+    }
+  }
+  return { ...done('reported', status, comment), dismissed: dismissed.length };
+}
+
+// --- comment commands (§13 G7b, G8b) ------------------------------------------------
+
+/** What GitHub's API says about one PR comment. */
+export interface IssueComment {
+  readonly id: number;
+  readonly body?: string;
+  readonly created_at?: string;
+  readonly user?: { readonly login?: string; readonly type?: string } | null;
+}
+
+/** Access levels, lowest first; `triage` and `read` are below what commands need. */
+const LEVELS = ['read', 'triage', 'write', 'maintain', 'admin'] as const;
+export type AccessLevel = (typeof LEVELS)[number];
+
+/** A comment's author is a bot: GitHub's own apps, Dependabot, pairrun itself. */
+export function isBot(comment: IssueComment): boolean {
+  return comment.user?.type === 'Bot' || (comment.user?.login ?? '').endsWith('[bot]');
+}
+
+/**
+ * Whether `login` has `level` access or more to the repository (§13 G8b), from
+ * `GET /repos/{repo}/collaborators/{login}/permission` (the workflow token may call it: M22
+ * spike). Not a collaborator (404) or no answer: not allowed.
+ */
+export async function hasAccess(
+  api: GithubApi,
+  repo: string,
+  login: string,
+  level: Exclude<AccessLevel, 'read' | 'triage'>,
+): Promise<boolean> {
+  let json: unknown;
+  try {
+    ({ json } = await api.request(
+      'GET',
+      `/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`,
+    ));
+  } catch {
+    return false;
+  }
+  const answer = json as {
+    permission?: string;
+    role_name?: string;
+    user?: { permissions?: { admin?: boolean; maintain?: boolean; push?: boolean } };
+  } | null;
+  const flags = answer?.user?.permissions;
+  if (flags !== undefined) {
+    if (level === 'admin') return flags.admin === true;
+    if (level === 'maintain') return flags.maintain === true || flags.admin === true;
+    return flags.push === true || flags.maintain === true || flags.admin === true;
+  }
+  const named = (LEVELS as readonly string[]).includes(answer?.role_name ?? '')
+    ? (answer?.role_name ?? '')
+    : (answer?.permission ?? '');
+  const rank = (LEVELS as readonly string[]).indexOf(named);
+  return rank >= 0 && rank >= LEVELS.indexOf(level);
+}
+
+/**
+ * The dismiss and undismiss commands in the PR's comments, oldest comment first, from people
+ * with the access `pairrun.yml` asks for, checked now (§13 G7b). Bots never count.
+ */
+export async function dismissCommands(
+  api: GithubApi,
+  repo: string,
+  comments: readonly IssueComment[],
+  level: Exclude<AccessLevel, 'read' | 'triage'>,
+  log: string[],
+): Promise<DismissCommand[]> {
+  const allowed = new Map<string, boolean>();
+  const ordered = [...comments].sort(
+    (a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? '') || a.id - b.id,
+  );
+  const found: DismissCommand[] = [];
+  for (const comment of ordered) {
+    const login = comment.user?.login;
+    if (login === undefined || isBot(comment)) continue;
+    const mine = parseCommands(comment.body ?? '').filter(
+      (c) => c.name === 'dismiss' || c.name === 'undismiss',
+    );
+    if (mine.length === 0) continue;
+    if (!allowed.has(login)) allowed.set(login, await hasAccess(api, repo, login, level));
+    if (allowed.get(login) !== true) {
+      log.push(`Ignored @${login}'s commands: they need ${level} access.`);
+      continue;
+    }
+    for (const c of mine) {
+      if (c.name === 'dismiss') {
+        found.push({
+          action: 'dismiss',
+          target: c.target,
+          by: login,
+          ...(c.reason === undefined ? {} : { reason: c.reason }),
+        });
+      } else {
+        found.push({ action: 'undismiss', target: c.target, by: login });
+      }
+    }
+  }
+  return found;
 }
 
 // --- the first PR (G15) -------------------------------------------------------
@@ -308,54 +447,75 @@ async function stillAt(api: GithubApi, repo: string, pr: number, sha: string): P
 
 // --- the trust check (G14) ---------------------------------------------------
 
-/** pairrun's files the PR changes: its workflows, the measure workflow, and pairrun.yml. */
-async function pairrunFilesChanged(
-  api: GithubApi,
-  repo: string,
-  pr: number,
-  measureWorkflow: string,
-  configPath: string,
-): Promise<string[]> {
-  const watched = (path: string): boolean =>
-    /^\.github\/workflows\/pairrun[^/]*$/i.test(path) ||
-    path === measureWorkflow ||
-    path === configPath;
-  const found = new Set<string>();
+/** The PR's changed files, with their patches (G9). */
+async function listFiles(api: GithubApi, repo: string, pr: number): Promise<PrFile[]> {
+  const all: PrFile[] = [];
   for (let page = 1; page <= MAX_FILE_PAGES; page++) {
     const { json } = await api.request(
       'GET',
       `/repos/${repo}/pulls/${String(pr)}/files?per_page=100&page=${String(page)}`,
     );
     const files = Array.isArray(json)
-      ? (json as { filename?: unknown; previous_filename?: unknown }[])
+      ? (json as { filename?: unknown; previous_filename?: unknown; patch?: unknown }[])
       : [];
     for (const file of files) {
-      for (const path of [file.filename, file.previous_filename]) {
-        if (typeof path === 'string' && watched(path)) found.add(path);
-      }
+      if (typeof file.filename !== 'string') continue;
+      all.push({
+        filename: file.filename,
+        ...(typeof file.previous_filename === 'string'
+          ? { previous_filename: file.previous_filename }
+          : {}),
+        ...(typeof file.patch === 'string' ? { patch: file.patch } : {}),
+      });
     }
     if (files.length < 100) break;
+  }
+  return all;
+}
+
+/** pairrun's files the PR changes: its workflows, the measure workflow, and pairrun.yml. */
+function pairrunFilesChanged(
+  files: readonly PrFile[],
+  measureWorkflow: string,
+  configPath: string,
+): string[] {
+  const watched = (path: string): boolean =>
+    /^\.github\/workflows\/pairrun[^/]*$/i.test(path) ||
+    path === measureWorkflow ||
+    path === configPath;
+  const found = new Set<string>();
+  for (const file of files) {
+    for (const path of [file.filename, file.previous_filename]) {
+      if (path !== undefined && watched(path)) found.add(path);
+    }
   }
   return [...found].sort();
 }
 
 // --- pairrun.yml on the default branch -----------------------------------------
 
-interface ReportConfig {
+export interface ReportConfig {
   readonly blocking: boolean;
   readonly comment: 'changes' | 'always' | 'never';
+  readonly commands: 'write' | 'maintain' | 'admin' | 'off';
+  readonly reviewComments: boolean;
 }
 
 /**
  * `blocking` and `comment` come from the default branch's pairrun.yml, never
  * the PR's: a PR can't turn its own check off. Defaults when there's none.
  */
-async function readConfig(
+export async function readConfig(
   api: GithubApi,
   settings: ReportSettings,
   log: string[],
 ): Promise<ReportConfig> {
-  const defaults: ReportConfig = { blocking: false, comment: 'changes' };
+  const defaults: ReportConfig = {
+    blocking: false,
+    comment: 'changes',
+    commands: 'write',
+    reviewComments: true,
+  };
   const { configPath } = settings;
   const text = await api.file(configPath, settings.event.repository.default_branch);
   if (text === undefined) {
@@ -364,7 +524,12 @@ async function readConfig(
   }
   try {
     const config = parseConfig(text, configPath);
-    return { blocking: config.blocking, comment: config.comment };
+    return {
+      blocking: config.blocking,
+      comment: config.comment,
+      commands: config.commands,
+      reviewComments: config.reviewComments,
+    };
   } catch (error) {
     log.push(
       `${configPath} on the default branch doesn't parse (${String(error)}): warn-only, comment on changes.`,
@@ -445,6 +610,7 @@ export class TooLargeError extends Error {
 /** pairrun's one comment on the PR: the newest that starts with the marker and is its own. */
 class Comments {
   #existing: { id: number } | null | undefined;
+  #all: IssueComment[] = [];
 
   constructor(
     private readonly api: GithubApi,
@@ -455,6 +621,12 @@ class Comments {
 
   async exists(): Promise<boolean> {
     return (await this.#find()) !== null;
+  }
+
+  /** Every comment on the PR, for the commands in them (§13 G7b). */
+  async all(): Promise<readonly IssueComment[]> {
+    await this.#find();
+    return this.#all;
   }
 
   /** Writes the comment, unless the PR moved on meanwhile. */
@@ -481,9 +653,8 @@ class Comments {
         'GET',
         `/repos/${this.repo}/issues/${String(this.pr)}/comments?per_page=100&page=${String(page)}`,
       );
-      const list = Array.isArray(json)
-        ? (json as { id: number; body?: string; user?: { login?: string } | null }[])
-        : [];
+      const list = Array.isArray(json) ? (json as IssueComment[]) : [];
+      this.#all.push(...list);
       for (const c of list) {
         // Anyone can write the marker; only pairrun's own comment counts.
         if (c.user?.login === this.bot && (c.body ?? '').startsWith(COMMENT_MARKER)) {
@@ -539,7 +710,11 @@ export function fitComment(comment: string): string {
 // --- the status (G1) ---------------------------------------------------------
 
 /** The `pairrun` status for a result: fails only for a blocking regression with `blocking: on`. */
-export function statusFor(analysis: ComparisonAnalysis, blocking: boolean): CommitStatus {
+export function statusFor(
+  analysis: ComparisonAnalysis,
+  blocking: boolean,
+  dismissed = 0,
+): CommitStatus {
   if (analysis.notRun !== undefined) {
     return {
       state: 'success',
@@ -562,9 +737,10 @@ export function statusFor(analysis: ComparisonAnalysis, blocking: boolean): Comm
   if (analysis.outcome === 'inconclusive') parts.push('❔ inconclusive');
   if (parts.length === 0) parts.push('✅ passed');
   if (regressions > 0 && !blocking) parts.push('(warn-only)');
+  const description = `${prefix}${parts.join(', ').replace(', (warn-only)', ' (warn-only)')}`;
   return {
     state: regressions > 0 && blocking ? 'failure' : 'success',
-    description: `${prefix}${parts.join(', ').replace(', (warn-only)', ' (warn-only)')}`,
+    description: dismissed > 0 ? `${description} (${String(dismissed)} dismissed)` : description,
   };
 }
 

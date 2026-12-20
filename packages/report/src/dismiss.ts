@@ -49,7 +49,7 @@ export function parseCommands(body: string): Command[] {
     if (opens !== null) {
       const mark = opens[1] ?? '';
       if (fence === undefined) fence = mark;
-      else if (mark[0] === fence[0] && mark.length >= fence.length) fence = undefined;
+      else if (mark.startsWith(fence.charAt(0)) && mark.length >= fence.length) fence = undefined;
       continue;
     }
     if (fence !== undefined || line.startsWith('>')) continue;
@@ -84,7 +84,7 @@ function parseCommand(rest: string): Command {
 }
 
 function cutReason(reason: string): string {
-  const chars = [...reason];
+  const chars = Array.from(new Intl.Segmenter().segment(reason), (s) => s.segment);
   return chars.length > MAX_REASON_CHARS
     ? `${chars.slice(0, MAX_REASON_CHARS - 1).join('')}…`
     : reason;

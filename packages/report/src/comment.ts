@@ -258,7 +258,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     lines.push('');
     if (withIds && visible.some((row) => row.key !== undefined)) {
       lines.push(
-        `Not a real problem? Comment \`/pairrun dismiss <id> <why>\` (people with ${context.github?.commands ?? 'write'} access; \`/pairrun help\` lists the commands).`,
+        `Not a real problem? Comment \`/pairrun dismiss <id> <why>\` (people with ${context.github.commands} access; \`/pairrun help\` lists the commands).`,
         '',
       );
     }

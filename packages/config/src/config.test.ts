@@ -135,6 +135,8 @@ describe('parseConfig: valid files', () => {
       run: { mode: 'full', drafts: false, profile: 'none' },
       comment: 'changes',
       blocking: false,
+      commands: 'write',
+      reviewComments: true,
       ignore: DEFAULT_IGNORE,
       artifacts: {},
       notes: [],
@@ -200,6 +202,8 @@ describe('parseConfig: valid files', () => {
       run: { mode: 'full', drafts: false, profile: 'none' },
       comment: 'changes',
       blocking: true,
+      commands: 'write',
+      reviewComments: true,
       ignore: DEFAULT_IGNORE,
       artifacts: {},
       notes: [],
@@ -232,6 +236,8 @@ describe('parseConfig: valid files', () => {
       run: { mode: 'full', drafts: false, profile: 'none' },
       comment: 'changes',
       blocking: false,
+      commands: 'write',
+      reviewComments: true,
       ignore: DEFAULT_IGNORE,
       artifacts: { retentionDays: 30 },
       notes: [],
@@ -249,6 +255,8 @@ describe('parseConfig: valid files', () => {
       run: { mode: 'full', drafts: false, profile: 'none' },
       comment: 'changes',
       blocking: false,
+      commands: 'write',
+      reviewComments: true,
       ignore: DEFAULT_IGNORE,
       artifacts: {},
       notes: [],
@@ -632,7 +640,7 @@ describe('parseConfig: unknown and missing keys', () => {
 
   it('lists the known keys when nothing is close', () => {
     expect(problems(file(...MINIMAL, 'colour: blue'))).toEqual([
-      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, noise, calibration, run, comment, blocking, ignore, artifacts, test_id_attribute)',
+      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, noise, calibration, run, comment, blocking, ignore, artifacts, test_id_attribute, commands, review_comments)',
     ]);
   });
 
@@ -1092,5 +1100,35 @@ describe('parseConfig: app.reset (C5b) and test_id_attribute (B1b)', () => {
     expect(problems(file(...MINIMAL, 'test_id_attribute: "data test"'))).toEqual([
       'pairrun.yml:6:20: test_id_attribute must be an HTML attribute name, like data-test (letters, digits, -, _, : and .), not "data test"',
     ]);
+  });
+});
+
+describe('commands and review_comments (spec §13 G8b, G9)', () => {
+  it('default to write access and review comments on', () => {
+    const config = parseConfig(file(...MINIMAL));
+    expect(config.commands).toBe('write');
+    expect(config.reviewComments).toBe(true);
+  });
+
+  it('read each allowed value', () => {
+    for (const [value, want] of [
+      ['maintain', 'maintain'],
+      ['admin', 'admin'],
+      ['off', 'off'],
+      ['false', 'off'],
+      ['write', 'write'],
+    ] as const) {
+      expect(parseConfig(file(...MINIMAL, `commands: ${value}`)).commands).toBe(want);
+    }
+    expect(parseConfig(file(...MINIMAL, 'review_comments: off')).reviewComments).toBe(false);
+  });
+
+  it('name a wrong value', () => {
+    expect(problems(file(...MINIMAL, 'commands: triage')).join('\n')).toMatch(
+      /write, maintain, admin or off/,
+    );
+    expect(problems(file(...MINIMAL, 'review_comments: sometimes')).join('\n')).toMatch(
+      /on or off/,
+    );
   });
 });

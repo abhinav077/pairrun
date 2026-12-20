@@ -19,6 +19,8 @@ import {
   type WorkflowRunEvent,
 } from './report-workflow.js';
 import { restApi } from './report-main.js';
+import { diffLines } from './review-comments.js';
+import { runCommands, type IssueCommentEvent } from './command-workflow.js';
 import { readZipEntry, ZipError } from './zip.js';
 
 // --- fixtures ----------------------------------------------------------------
@@ -155,8 +157,25 @@ class FakeGithub implements GithubApi {
   pulls = [{ number: 2, head: { sha: SHA }, base: { repo: { full_name: REPO } } }];
   /** The PR's head when the comment is about to be written. */
   headNow = SHA;
-  files: { filename: string; previous_filename?: string }[] = [{ filename: 'src/app/page.tsx' }];
-  comments: { id: number; body: string; user: { login: string } }[] = [];
+  files: { filename: string; previous_filename?: string; patch?: string }[] = [
+    { filename: 'src/app/page.tsx' },
+  ];
+  comments: {
+    id: number;
+    body: string;
+    user: { login: string; type?: string };
+    created_at?: string;
+  }[] = [];
+  /** pairrun's and others' line comments (G9). */
+  lineComments: { id: number; body: string; user: { login: string } }[] = [];
+  reviews: { commit_id: string; comments: { path: string; line: number; body: string }[] }[] = [];
+  /** Each login's access, as the permission API answers it (§13 G8b). */
+  access: Record<string, string> = { alice: 'write' };
+  prState = 'open';
+  /** The PR's workflow runs for its head commit (§13 G8c). */
+  runs: { id: number; status: string; created_at: string; path: string; name: string }[] = [];
+  /** How many times `GET runs/{id}` answers before a cancelled run says it's completed. */
+  stopsAfter = 1;
   config: string | undefined = undefined;
   artifacts: { id: number; expired: boolean; created_at: string; zip: Buffer }[] = [];
 
@@ -176,8 +195,30 @@ class FakeGithub implements GithubApi {
     const [route = ''] = path.split('?');
     if (method === 'GET' && route === `/repos/${REPO}/pulls`) return ok(this.pulls);
     if (method === 'GET' && route === `/repos/${REPO}/pulls/2`) {
-      return ok({ number: 2, head: { sha: this.headNow } });
+      return ok({ number: 2, state: this.prState, head: { sha: this.headNow } });
     }
+    if (method === 'GET' && route === `/repos/${REPO}/actions/runs`) {
+      return ok({
+        workflow_runs: this.runs.map((r) => ({ ...event().workflow_run, ...r })),
+      });
+    }
+    const runRoute = new RegExp(`^/repos/${REPO}/actions/runs/(\\d+)(/[a-z]+)?$`).exec(route);
+    if (runRoute !== null && runRoute[2] !== '/artifacts') {
+      const run = this.runs.find((r) => r.id === Number(runRoute[1]));
+      if (run === undefined) return Promise.reject(new Error('HTTP 404'));
+      if (method === 'POST' && runRoute[2] === '/cancel') return ok({});
+      if (method === 'POST' && runRoute[2] === '/rerun') return ok({});
+      if (method === 'GET' && runRoute[2] === undefined) {
+        this.stopsAfter -= 1;
+        if (this.stopsAfter <= 0) run.status = 'completed';
+        return ok(run);
+      }
+    }
+    if (method === 'GET' && runRoute?.[2] === '/artifacts' && runRoute[1] !== '77') {
+      return ok({ artifacts: [] });
+    }
+    if (method === 'POST' && /\/issues\/comments\/\d+\/reactions$/.test(route)) return ok({});
+    if (method === 'POST' && route === `/repos/${REPO}/issues/2/labels`) return ok({});
     if (method === 'GET' && route === `/repos/${REPO}/pulls/2/files`) {
       return ok(path.includes('page=1') ? this.files : []);
     }
@@ -208,6 +249,33 @@ class FakeGithub implements GithubApi {
       return ok({});
     }
     if (method === 'POST' && route.startsWith(`/repos/${REPO}/statuses/`)) return ok({});
+    if (method === 'GET' && route === `/repos/${REPO}/pulls/2/comments`) {
+      return ok(path.includes('page=1') ? this.lineComments : []);
+    }
+    if (method === 'POST' && route === `/repos/${REPO}/pulls/2/reviews`) {
+      const review = body as FakeGithub['reviews'][number];
+      this.reviews.push(review);
+      for (const c of review.comments) {
+        this.lineComments.push({
+          id: 900 + this.lineComments.length,
+          body: c.body,
+          user: { login: ACTIONS_BOT },
+        });
+      }
+      return ok({});
+    }
+    if (method === 'PATCH' && route.startsWith(`/repos/${REPO}/pulls/comments/`)) {
+      const id = Number(route.split('/').pop());
+      const comment = this.lineComments.find((c) => c.id === id);
+      if (comment) comment.body = (body as { body: string }).body;
+      return ok({});
+    }
+    const permission = new RegExp(`^/repos/${REPO}/collaborators/([^/]+)/permission$`).exec(route);
+    if (method === 'GET' && permission !== null) {
+      const role = this.access[decodeURIComponent(permission[1] ?? '')];
+      if (role === undefined) return Promise.reject(new Error('HTTP 404'));
+      return ok({ permission: role === 'maintain' ? 'write' : role, role_name: role });
+    }
     return Promise.reject(new Error(`unexpected ${method} ${path}`));
   }
 
@@ -541,7 +609,13 @@ describe('a tampered report.json is refused safely (M11 "done when")', () => {
     const body = gh.comments[0]?.body ?? '';
     const lines = body.split('\n');
     // One marker, on the first line; one headline; no HTML, no link, no mention.
-    expect(lines.filter((l) => l.startsWith('<!--'))).toEqual(['<!-- pairrun -->']);
+    expect(
+      lines.filter((l) => l.startsWith('<!--') && !l.startsWith('<!-- pairrun:data ')),
+    ).toEqual(['<!-- pairrun -->']);
+    // …and pairrun's own data line last (§13 G7c), which no text can end early.
+    const data = lines.filter((l) => l.startsWith('<!-- pairrun:data '));
+    expect(data).toHaveLength(1);
+    expect(data[0]?.indexOf('-->')).toBe((data[0]?.length ?? 0) - 3);
     expect(lines.filter((l) => l.startsWith('## '))).toHaveLength(1);
     // Outside code spans (inside one, GitHub shows everything as typed).
     const prose = body.replace(/`[^`\n]*`/g, '');
@@ -549,9 +623,9 @@ describe('a tampered report.json is refused safely (M11 "done when")', () => {
     expect(prose).not.toContain('](https://e.vil)');
     expect(prose).not.toContain('@org');
     expect(prose).not.toContain('#1 ');
-    // Every table row keeps its 8 columns.
+    // Every table row keeps its 9 columns (the last is the id).
     for (const row of lines.filter((l) => l.startsWith('| ⛔') || l.startsWith('| ⚠️'))) {
-      expect(row.split(/(?<!\\)\|/)).toHaveLength(9);
+      expect(row.split(/(?<!\\)\|/)).toHaveLength(10);
     }
   });
 
@@ -753,5 +827,326 @@ describe('the first PR (G15)', () => {
     expect(bad.statuses()[0]?.description).toBe(
       "pairrun error: the result doesn't match pairrun's format",
     );
+  });
+});
+
+// --- M22: dismissals and line comments (§13 G7b, G8b, G9) --------------------------------
+
+const BLOCKING = 'version: 1\napp: { start: x, ready: / }\nflows: [a.spec.ts]\nblocking: on\n';
+
+const nPlusOne = {
+  type: 'n-plus-one' as const,
+  flow: 'browse',
+  step: 'open shop',
+  verdict: 'regression' as const,
+  subject: 'GET /api/ratings/:id',
+  base: '1×',
+  pr: '24×',
+  cause: { file: 'src/app/page.tsx', line: 3, label: 'in-diff' as const, how: 'stack' as const },
+};
+
+const PATCH = '@@ -1,2 +1,4 @@\n import x\n+const a = 1;\n+fetchAll();\n end';
+
+const comment = (id: number, login: string, body: string, extra: object = {}) => ({
+  id,
+  body,
+  user: { login },
+  created_at: `2026-12-20T10:${String(id).padStart(2, '0')}:00Z`,
+  ...extra,
+});
+
+describe('dismissals in the report (§13 G7b, G8b)', () => {
+  const regressed = () =>
+    new FakeGithub().withReport(
+      resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' })),
+    );
+
+  it('a dismissed regression turns a blocking status green and the comment names who', async () => {
+    const gh = regressed();
+    gh.config = BLOCKING;
+    gh.comments = [comment(1, 'alice', '/pairrun dismiss lcp the hero is meant to be bigger')];
+    const outcome = await runReport(gh, settings());
+    expect(outcome).toMatchObject({ kind: 'reported', dismissed: 1 });
+    expect(gh.statuses()[0]).toMatchObject({
+      state: 'success',
+      description: '✅ passed (1 dismissed)',
+    });
+    const body = gh.comments.find((c) => c.user.login === ACTIONS_BOT)?.body ?? '';
+    expect(body).toContain('🔕 1 dismissed');
+    expect(body).toMatch(/dismissed by @alice: the hero is meant to be bigger/);
+  });
+
+  it('ignores commands from people without write access and from bots', async () => {
+    const gh = regressed();
+    gh.config = BLOCKING;
+    gh.access = { alice: 'write', tim: 'triage' };
+    gh.comments = [
+      comment(1, 'tim', '/pairrun dismiss all'),
+      comment(2, 'stranger', '/pairrun dismiss all'),
+      comment(3, 'helper[bot]', '/pairrun dismiss all', { user: { login: 'helper', type: 'Bot' } }),
+    ];
+    const outcome = await runReport(gh, settings());
+    expect(outcome.log).toContain("Ignored @tim's commands: they need write access.");
+    expect(outcome.log).toContain("Ignored @stranger's commands: they need write access.");
+    expect(gh.statuses()[0]?.state).toBe('failure');
+    // The bot's comment never reaches the permission check.
+    expect(gh.calls.some((c) => c.path.includes('/collaborators/helper'))).toBe(false);
+  });
+
+  it('asks for the access pairrun.yml names, and reads no commands when they are off', async () => {
+    const maintain = regressed();
+    maintain.config = `${BLOCKING}commands: maintain\n`;
+    maintain.access = { alice: 'write', mo: 'maintain' };
+    maintain.comments = [comment(1, 'alice', '/pairrun dismiss lcp')];
+    await runReport(maintain, settings());
+    expect(maintain.statuses()[0]?.state).toBe('failure');
+    maintain.comments.push(comment(2, 'mo', '/pairrun dismiss lcp'));
+    maintain.calls = [];
+    await runReport(maintain, settings());
+    expect(maintain.statuses()[0]?.state).toBe('success');
+
+    const off = regressed();
+    off.config = `${BLOCKING}commands: off\n`;
+    off.comments = [comment(1, 'alice', '/pairrun dismiss lcp')];
+    await runReport(off, settings());
+    expect(off.statuses()[0]?.state).toBe('failure');
+    const body = off.comments.find((c) => c.user.login === ACTIONS_BOT)?.body ?? '';
+    expect(body).not.toContain('/pairrun dismiss <id>');
+  });
+
+  it('undismiss brings it back', async () => {
+    const gh = regressed();
+    gh.config = BLOCKING;
+    gh.comments = [
+      comment(1, 'alice', '/pairrun dismiss lcp'),
+      comment(2, 'alice', '/pairrun undismiss lcp'),
+    ];
+    await runReport(gh, settings());
+    expect(gh.statuses()[0]?.state).toBe('failure');
+  });
+});
+
+describe('line comments (§13 G9)', () => {
+  const withCause = () => {
+    const gh = new FakeGithub().withReport(
+      resultReport(analysis({ findings: [nPlusOne], outcome: 'regression' })),
+    );
+    gh.files = [{ filename: 'src/app/page.tsx', patch: PATCH }];
+    return gh;
+  };
+
+  it('puts one review comment on the changed line, once', async () => {
+    const gh = withCause();
+    await runReport(gh, settings());
+    expect(gh.reviews).toHaveLength(1);
+    expect(gh.reviews[0]).toMatchObject({ commit_id: SHA, event: 'COMMENT' });
+    expect(gh.reviews[0]?.comments).toEqual([
+      expect.objectContaining({ path: 'src/app/page.tsx', line: 3, side: 'RIGHT' }),
+    ]);
+    expect(gh.reviews[0]?.comments[0]?.body).toMatch(
+      /N\+1 API calls in "browse · open shop".*`n-plus-one-[0-9a-f]{6}`/,
+    );
+    await runReport(gh, settings());
+    expect(gh.reviews).toHaveLength(1);
+  });
+
+  it('skips lines outside the diff, and stays off with comment: never or review_comments: off', async () => {
+    const outside = withCause();
+    outside.files = [{ filename: 'src/app/page.tsx', patch: '@@ -10,2 +10,3 @@\n a\n+b\n c' }];
+    await runReport(outside, settings());
+    expect(outside.reviews).toEqual([]);
+    for (const config of ['comment: never', 'review_comments: off']) {
+      const gh = withCause();
+      gh.config = `${BLOCKING}${config}\n`;
+      await runReport(gh, settings());
+      expect(gh.reviews).toEqual([]);
+    }
+  });
+
+  it('marks an old line comment when its problem is dismissed, or gone', async () => {
+    const gh = withCause();
+    await runReport(gh, settings());
+    gh.comments.push(comment(1, 'alice', '/pairrun dismiss n-plus-one not ours'));
+    await runReport(gh, settings());
+    expect(gh.lineComments[0]?.body).toMatch(/\*Dismissed by @alice\.\*$/);
+
+    const gone = withCause();
+    await runReport(gone, settings());
+    gone.artifacts = [];
+    gone.withReport(resultReport(analysis({ outcome: 'pass' })));
+    await runReport(gone, settings());
+    expect(gone.lineComments[0]?.body).toMatch(/\*No longer found as of `aaaaaaa`\.\*$/);
+    // Back again: the note goes.
+    gone.artifacts = [];
+    gone.withReport(resultReport(analysis({ findings: [nPlusOne], outcome: 'regression' })));
+    await runReport(gone, settings());
+    expect(gone.lineComments[0]?.body).not.toContain('No longer found');
+    expect(gone.reviews).toHaveLength(1);
+  });
+
+  it("ignores someone else's comment with pairrun's marker", async () => {
+    const gh = withCause();
+    gh.lineComments = [
+      { id: 1, body: '<!-- pairrun-line 0123456789abcdef x -->\nhi', user: { login: 'mallory' } },
+    ];
+    await runReport(gh, settings());
+    expect(gh.lineComments[0]?.body).toBe('<!-- pairrun-line 0123456789abcdef x -->\nhi');
+    expect(gh.reviews).toHaveLength(1);
+  });
+});
+
+describe('diffLines (§13 G9)', () => {
+  it('lists added and context lines on the PR side', () => {
+    expect([...diffLines(PATCH)]).toEqual([1, 2, 3, 4]);
+    expect([
+      ...diffLines(
+        '@@ -5,3 +5,2 @@ fn\n a\n-b\n c\n\\ No newline at end of file\n@@ -20 +19,2 @@\n+x\n y',
+      ),
+    ]).toEqual([5, 6, 19, 20]);
+  });
+});
+
+describe('the command workflow (§13 G8, G8c)', () => {
+  const commentEvent = (body: string, login = 'alice', extra: object = {}): IssueCommentEvent => ({
+    action: 'created',
+    issue: { number: 2, pull_request: {} },
+    comment: { id: 41, body, user: { login, type: 'User' }, created_at: '2026-12-20T11:00:00Z' },
+    repository: { full_name: REPO, default_branch: 'main', private: false },
+    ...extra,
+  });
+  const finished = { id: 77, status: 'completed', created_at: '2026-12-20T10:00:00Z' };
+  const names = { path: '.github/workflows/pairrun-measure.yml', name: 'pairrun measure' };
+  const run = (gh: FakeGithub, body: string, login = 'alice', extra: object = {}) => {
+    const e = commentEvent(body, login, extra);
+    // The new comment is on the PR too, where the report reads it.
+    gh.comments.push(comment(41, login, body));
+    return runCommands(gh, {
+      event: e,
+      configPath: 'pairrun.yml',
+      serverUrl: 'https://github.com',
+      sleep: () => Promise.resolve(),
+    });
+  };
+  const setUp = () => {
+    const gh = new FakeGithub().withReport(
+      resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' })),
+    );
+    gh.config = BLOCKING;
+    gh.runs = [{ ...finished, ...names }];
+    return gh;
+  };
+  const replies = (gh: FakeGithub) =>
+    gh.comments.filter(
+      (c) => c.user.login === ACTIONS_BOT && !c.body.startsWith('<!-- pairrun -->'),
+    );
+
+  it('a dismiss reports the newest run again at once: green status, the comment names who', async () => {
+    const gh = setUp();
+    const outcome = await run(gh, '/pairrun dismiss lcp meant to be bigger');
+    expect(outcome).toMatchObject({ kind: 'done', reactions: ['+1'] });
+    expect(gh.statuses()).toEqual([
+      expect.objectContaining({ state: 'success', description: '✅ passed (1 dismissed)' }),
+    ]);
+    const body = gh.comments.find((c) => c.body.startsWith('<!-- pairrun -->'))?.body ?? '';
+    expect(body).toContain('dismissed by @alice: meant to be bigger');
+    expect(replies(gh)).toEqual([]);
+  });
+
+  it('says so when a target matches nothing', async () => {
+    const gh = setUp();
+    await run(gh, '/pairrun dismiss cls-123456');
+    expect(replies(gh)[0]?.body).toMatch(/nothing in pairrun's latest result matches `cls-123456`/);
+  });
+
+  it('only looks while a measure run is still running', async () => {
+    const gh = setUp();
+    gh.runs.push({ id: 78, status: 'in_progress', created_at: '2026-12-20T10:30:00Z', ...names });
+    const outcome = await run(gh, '/pairrun dismiss lcp');
+    expect(outcome.reactions).toEqual(['eyes']);
+    expect(gh.statuses()).toEqual([]);
+  });
+
+  it('refuses people without the access, on closed PRs, and when commands are off', async () => {
+    const refused = setUp();
+    refused.access = {};
+    expect(await run(refused, '/pairrun dismiss lcp', 'mallory')).toMatchObject({
+      kind: 'refused',
+      reactions: ['-1'],
+    });
+    expect(replies(refused)[0]?.body).toContain('only people with write access');
+    expect(refused.statuses()).toEqual([]);
+
+    const closed = setUp();
+    closed.prState = 'closed';
+    expect(await run(closed, '/pairrun dismiss lcp')).toMatchObject({ kind: 'closed' });
+
+    const off = setUp();
+    off.config = `${BLOCKING}commands: off\n`;
+    expect(await run(off, '/pairrun run full')).toMatchObject({ kind: 'off' });
+    expect(off.writes().some((w) => w.path.includes('/labels'))).toBe(false);
+  });
+
+  it('ignores bots, other issues and comments without a command', async () => {
+    const gh = setUp();
+    expect(
+      await runCommands(gh, {
+        event: commentEvent('/pairrun dismiss all', 'dependabot[bot]'),
+        configPath: 'pairrun.yml',
+        serverUrl: 'https://github.com',
+      }),
+    ).toMatchObject({ kind: 'none' });
+    expect(
+      await runCommands(gh, {
+        event: commentEvent('/pairrun help', 'alice', { issue: { number: 3 } }),
+        configPath: 'pairrun.yml',
+        serverUrl: 'https://github.com',
+      }),
+    ).toMatchObject({ kind: 'none' });
+    expect((await run(gh, 'looks good')).kind).toBe('none');
+    expect(gh.writes()).toEqual([]);
+  });
+
+  it('help and unknown commands get the list', async () => {
+    const help = setUp();
+    expect((await run(help, '/pairrun help')).reactions).toEqual(['+1']);
+    expect(replies(help)[0]?.body).toContain('`/pairrun run full`');
+    const unknown = setUp();
+    expect((await run(unknown, '/pairrun rerun')).reactions).toEqual(['confused']);
+    expect(replies(unknown)[0]?.body).toMatch(/doesn't know `\/pairrun rerun`/);
+  });
+
+  it('run full adds the label and re-runs the newest measure run', async () => {
+    const gh = setUp();
+    const outcome = await run(gh, '/pairrun run full');
+    expect(outcome.reactions).toEqual(['rocket']);
+    expect(gh.writes().map((w) => [w.method, w.path, w.body])).toEqual([
+      ['POST', `/repos/${REPO}/issues/comments/41/reactions`, { content: 'rocket' }],
+      ['POST', `/repos/${REPO}/issues/2/labels`, { labels: ['pairrun: full'] }],
+      ['POST', `/repos/${REPO}/actions/runs/77/rerun`, undefined],
+      ['POST', `/repos/${REPO}/issues/2/comments`, expect.anything()],
+    ]);
+    expect(replies(gh)[0]?.body).toContain('Measuring again with every flow, in full mode');
+  });
+
+  it('run full cancels a running measurement first, and gives up after 3 minutes', async () => {
+    const gh = setUp();
+    gh.runs.push({ id: 78, status: 'in_progress', created_at: '2026-12-20T10:30:00Z', ...names });
+    gh.stopsAfter = 3;
+    await run(gh, '/pairrun run full');
+    const paths = gh.writes().map((w) => w.path);
+    expect(paths).toContain(`/repos/${REPO}/actions/runs/78/cancel`);
+    expect(paths).toContain(`/repos/${REPO}/actions/runs/78/rerun`);
+
+    const stuck = setUp();
+    stuck.runs.push({
+      id: 78,
+      status: 'in_progress',
+      created_at: '2026-12-20T10:30:00Z',
+      ...names,
+    });
+    stuck.stopsAfter = 1000;
+    await run(stuck, '/pairrun run full');
+    expect(stuck.writes().some((w) => w.path.endsWith('/rerun'))).toBe(false);
+    expect(replies(stuck)[0]?.body).toContain("didn't stop within 3 minutes");
   });
 });

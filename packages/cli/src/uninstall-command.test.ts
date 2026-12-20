@@ -22,6 +22,7 @@ function repoWithPairrun(): string {
     '.github/workflows/pairrun-report.yml',
     '.github/workflows/pairrun-calibrate.yml',
     '.github/workflows/pairrun-warm.yml',
+    '.github/workflows/pairrun-command.yml',
     '.github/pairrun-badge.json',
     '.github/workflows/ci.yml',
     'pairrun.yml',
@@ -55,6 +56,7 @@ describe('pairrun uninstall', () => {
     expect(existsSync(join(dir, '.github/workflows/pairrun-measure.yml'))).toBe(false);
     expect(existsSync(join(dir, '.github/workflows/pairrun-calibrate.yml'))).toBe(false);
     expect(existsSync(join(dir, '.github/workflows/pairrun-warm.yml'))).toBe(false);
+    expect(existsSync(join(dir, '.github/workflows/pairrun-command.yml'))).toBe(false);
     expect(existsSync(join(dir, '.github/pairrun-badge.json'))).toBe(false);
     expect(existsSync(join(dir, '.github/workflows/ci.yml'))).toBe(true);
     expect(calls.at(-1)).toBe(

@@ -26,6 +26,9 @@ import {
 } from '@pairrun/analysis';
 import { logShiftToPercent } from '@pairrun/stats';
 
+import { problemId, type Dismissal } from './dismiss.js';
+import { findingKey, metricKind, problems } from './problems.js';
+
 export const COMMENT_MARKER = '<!-- pairrun -->';
 /** At most this many rows in the visible table (G3). */
 export const MAX_VISIBLE_ROWS = 10;
@@ -67,6 +70,8 @@ export interface CommentContext {
   readonly queryPlans?: { readonly shapes: number };
   /** Added by the report workflow (G1, G6, I3): how the result is used on the PR. */
   readonly github?: GithubContext;
+  /** Problems dismissed with `/pairrun dismiss` (spec §13 G7b), already out of the analysis. */
+  readonly dismissed?: readonly Dismissal[];
 }
 
 /** One side's spans over its measured runs (spec §13 D6f). */
@@ -142,6 +147,11 @@ export interface GithubContext {
   readonly costUsd?: number;
   /** The PR that adds pairrun (G15): measured with its own pairrun.yml, in quick mode. */
   readonly firstPr?: boolean;
+  /**
+   * Comment commands (spec §13 G8): the access they need, or `off`. When set (and not `off`),
+   * problems get an id column and the comment says how to dismiss one.
+   */
+  readonly commands?: 'write' | 'maintain' | 'admin' | 'off';
 }
 
 export interface ComparedUrls {
@@ -169,6 +179,19 @@ interface Row {
   readonly icon: string;
   readonly order: number;
   readonly cells: readonly string[];
+  /** The problem's key (G7a), for a ⛔/⚠️ row that can be dismissed. */
+  readonly key?: string;
+  readonly kind?: string;
+}
+
+/** The hidden data line pairrun's comment ends with (spec §13 G7c), read by `pairrun dismissals`. */
+export const DATA_MARKER = '<!-- pairrun:data ';
+
+/** A problem's id in the table: `` `lcp-3fa2c1` ``, or empty for a row that has none. */
+function idCell(row: Row): string {
+  return row.key === undefined || row.kind === undefined
+    ? ''
+    : `\`${problemId({ key: row.key, kind: row.kind })}\``;
 }
 
 export function formatComment(analysis: ComparisonAnalysis, context: CommentContext): string {
@@ -192,7 +215,13 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   }
   visible.sort((a, b) => a.order - b.order);
 
-  const lines: string[] = [COMMENT_MARKER, `## ${headline(analysis)}`, ''];
+  const dismissed = context.dismissed ?? [];
+  const withIds =
+    context.github !== undefined &&
+    context.github.firstPr !== true &&
+    context.github.commands !== undefined &&
+    context.github.commands !== 'off';
+  const lines: string[] = [COMMENT_MARKER, `## ${headline(analysis, dismissed.length)}`, ''];
   if (context.github?.firstPr === true) {
     lines.push(
       "**This PR sets pairrun up.** pairrun's workflows aren't on the default branch yet, so this run used the PR's own `pairrun.yml`, in quick mode, and posted this comment itself. From the next PR on, pairrun measures as usual.",
@@ -213,16 +242,28 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   }
   if (analysis.notRun !== undefined) lines.push(notRunLine(analysis.notRun), '');
   if (visible.length > 0) {
-    lines.push('| | Flow · step | Metric | Base | PR | Change | Verdict |');
-    lines.push('|---|---|---|---|---|---|---|');
+    lines.push(
+      withIds
+        ? '| | Flow · step | Metric | Base | PR | Change | Verdict | ID |'
+        : '| | Flow · step | Metric | Base | PR | Change | Verdict |',
+    );
+    lines.push(withIds ? '|---|---|---|---|---|---|---|---|' : '|---|---|---|---|---|---|---|');
     for (const row of visible.slice(0, MAX_VISIBLE_ROWS)) {
-      lines.push(`| ${[row.icon, ...row.cells].join(' | ')} |`);
+      const cells = withIds ? [row.icon, ...row.cells, idCell(row)] : [row.icon, ...row.cells];
+      lines.push(`| ${cells.join(' | ')} |`);
     }
     if (visible.length > MAX_VISIBLE_ROWS) {
       lines.push('', `…and ${String(visible.length - MAX_VISIBLE_ROWS)} more in the raw results.`);
     }
     lines.push('');
+    if (withIds && visible.some((row) => row.key !== undefined)) {
+      lines.push(
+        `Not a real problem? Comment \`/pairrun dismiss <id> <why>\` (people with ${context.github.commands} access; \`/pairrun help\` lists the commands).`,
+        '',
+      );
+    }
   }
+  if (dismissed.length > 0) lines.push(...dismissedLines(dismissed), '');
   // Where each regression and warning came from (F2, F6), most serious first.
   const causes = causeLines(analysis);
   if (causes.length > 0) lines.push(...causes, '');
@@ -280,7 +321,51 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     ...measuredLines(analysis, context),
     '</details>',
   );
+  if (context.github !== undefined) lines.push('', dataLine(analysis, context));
   return `${lines.join('\n')}\n`;
+}
+
+/** "**Dismissed** (2):" and one line per problem, with who dismissed it and why (G7b). */
+function dismissedLines(dismissed: readonly Dismissal[]): string[] {
+  return [
+    `**Dismissed** (${String(dismissed.length)}):`,
+    '',
+    ...dismissed.map((d) => {
+      const icon = d.verdict === 'regression' ? '⛔' : '⚠️';
+      const why = d.reason === undefined ? '' : `: ${escape(d.reason)}`;
+      return `- ${icon} ${escape(d.text)} · \`${d.id}\` · dismissed by @${escapeLogin(d.by)}${why}`;
+    }),
+  ];
+}
+
+/** A GitHub login as given: letters, digits and `-` (bots add `[bot]`); anything else dropped. */
+function escapeLogin(login: string): string {
+  return login.replace(/[^A-Za-z0-9-[\]]/g, '');
+}
+
+/**
+ * The hidden data line (G7c): the problems shown and those dismissed, as JSON that can't end
+ * the HTML comment it sits in (`<`, `>`, `&` and `-` written as \u escapes).
+ */
+function dataLine(analysis: ComparisonAnalysis, context: CommentContext): string {
+  const shown = problems(analysis).filter((p) => p.key !== 'app');
+  const data = {
+    v: 1,
+    ...(context.compared.kind === 'commits' ? { sha: context.compared.pr.sha } : {}),
+    outcome: analysis.outcome,
+    problems: shown.map((p) => ({ id: problemId(p), kind: p.kind, verdict: p.verdict })),
+    dismissed: (context.dismissed ?? []).map((d) => ({
+      id: d.id,
+      kind: d.kind,
+      verdict: d.verdict,
+      by: d.by,
+    })),
+  };
+  const json = JSON.stringify(data).replace(
+    /[<>&-]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+  return `${DATA_MARKER}${json} -->`;
 }
 
 /** At most this many cause lines; the rest are in the raw results. */
@@ -443,7 +528,7 @@ function notRunLine(notRun: NotRun): string {
     : `➖ **Not covered:** no flow loads the files this PR changed: ${fileList(notRun.files)}. pairrun didn't measure it; add a flow that visits the page that uses it.`;
 }
 
-function headline(analysis: ComparisonAnalysis): string {
+function headline(analysis: ComparisonAnalysis, dismissed: number): string {
   if (analysis.notRun !== undefined) {
     return analysis.notRun.reason === 'ignored'
       ? 'pairrun · ➖ skipped: only ignored files changed'
@@ -473,6 +558,7 @@ function headline(analysis: ComparisonAnalysis): string {
   const parts = [analysis.mode === 'quick' ? 'pairrun (quick)' : 'pairrun'];
   if (regressions > 0) parts.push(`⛔ ${plural(regressions, 'regression')}`);
   if (warnings > 0) parts.push(`⚠️ ${plural(warnings, 'warning')}`);
+  if (dismissed > 0) parts.push(`🔕 ${String(dismissed)} dismissed`);
   if (nothingMeasured(analysis)) {
     parts.push('❔ nothing measured');
     return parts.join(' · ');
@@ -536,9 +622,14 @@ function visibleRow(result: MetricResult): Row | undefined {
   } as const;
   if (result.verdict === 'pass' || result.verdict === 'improvement') return undefined;
   const m = meta[result.verdict];
+  const id =
+    result.verdict === 'inconclusive'
+      ? {}
+      : { key: `timing|${result.flow}|${result.metric}`, kind: metricKind(result.metric) };
   return {
     icon: m.icon,
     order: m.order,
+    ...id,
     cells: [
       escape(result.flow),
       result.metric,
@@ -622,6 +713,7 @@ function findingRow(finding: Finding): Row {
   return {
     icon: meta.icon,
     order: meta.order,
+    ...(finding.verdict === 'info' ? {} : { key: findingKey(finding), kind: finding.type }),
     cells: [
       escape(finding.step === '' ? finding.flow : `${finding.flow} · ${finding.step}`),
       metric,
@@ -654,6 +746,8 @@ function flowIssueRow(issue: FlowIssue): Row | undefined {
     return {
       icon: '⚠️',
       order: 1,
+      key: `failed|${issue.flow}`,
+      kind: 'flow-failed',
       cells: [
         escape(issue.flow),
         'Flow',
@@ -710,6 +804,8 @@ function memoryRow(memory: MemoryResult): Row {
     return {
       icon: '⚠️',
       order: 1,
+      key: `memory|${memory.flow}`,
+      kind: 'memory',
       cells: [
         escape(memory.flow),
         'Memory growth',

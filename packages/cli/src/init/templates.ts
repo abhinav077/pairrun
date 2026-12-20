@@ -15,6 +15,8 @@ export const MEASURE_STUB_PATH = '.github/workflows/pairrun-measure.yml';
 export const REPORT_STUB_PATH = '.github/workflows/pairrun-report.yml';
 export const CALIBRATE_STUB_PATH = '.github/workflows/pairrun-calibrate.yml';
 export const WARM_STUB_PATH = '.github/workflows/pairrun-warm.yml';
+/** §13 G8c: the stub that answers `/pairrun` commands in PR comments. */
+export const COMMAND_STUB_PATH = '.github/workflows/pairrun-command.yml';
 /** G17: the badge file the calibration PR updates. */
 export const BADGE_PATH = '.github/pairrun-badge.json';
 
@@ -205,6 +207,37 @@ export function reportStub(): string {
     'jobs:',
     '  report:',
     `    uses: abhinav077/pairrun/.github/workflows/report.yml@${PAIRRUN_REF}`,
+    '',
+  ].join('\n');
+}
+
+/**
+ * §13 G8c: the command workflow's stub. Runs on new PR comments that mention `/pairrun`,
+ * from the default branch, and never runs the PR's code.
+ */
+export function commandStub(configPath = 'pairrun.yml'): string {
+  const config = configPath === 'pairrun.yml' ? [] : ['    with:', `      config: ${configPath}`];
+  return [
+    '# .github/workflows/pairrun-command.yml',
+    '# Answers /pairrun commands in PR comments (dismiss, run full, help), for people',
+    "# with write access. Runs from your default branch and never runs the PR's code.",
+    'name: pairrun command',
+    'on:',
+    '  issue_comment:',
+    '    types: [created]',
+    'permissions:',
+    '  pull-requests: write',
+    '  issues: write',
+    '  statuses: write',
+    '  actions: write',
+    '  contents: read',
+    'concurrency:',
+    '  group: pairrun-command-${{ github.event.issue.number }}',
+    'jobs:',
+    '  command:',
+    "    if: github.event.issue.pull_request && contains(github.event.comment.body, '/pairrun') && github.event.comment.user.type != 'Bot'",
+    `    uses: abhinav077/pairrun/.github/workflows/command.yml@${PAIRRUN_REF}`,
+    ...config,
     '',
   ].join('\n');
 }

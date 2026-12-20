@@ -18,6 +18,8 @@ import {
   calibrateStub,
   WARM_STUB_PATH,
   warmStub,
+  COMMAND_STUB_PATH,
+  commandStub,
   DB_COMPOSE_PATH,
   databaseCompose,
   MEASURE_STUB_PATH,
@@ -147,6 +149,7 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
     [join(root, REPORT_STUB_PATH), reportStub()],
     [join(root, CALIBRATE_STUB_PATH), calibrateStub(configPath, flows)],
     [join(root, WARM_STUB_PATH), warmStub(configPath)],
+    [join(root, COMMAND_STUB_PATH), commandStub(configPath)],
     [join(root, BADGE_PATH), badgeJson({})],
   ];
   if (app.mode === 'commands' && app.services === DB_COMPOSE_PATH) {

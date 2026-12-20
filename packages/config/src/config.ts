@@ -69,6 +69,13 @@ export interface PairrunConfig {
   readonly comment: 'changes' | 'always' | 'never';
   /** `on`/`off` or true/false in the file (G6). Default false. */
   readonly blocking: boolean;
+  /**
+   * Who may use `/pairrun` commands in PR comments (spec §13 G8b): people with this access or
+   * more, or `off`. Read from the default branch. Default 'write'.
+   */
+  readonly commands: 'write' | 'maintain' | 'admin' | 'off';
+  /** From `review_comments` (G9): line comments on the changed lines a finding names. Default true. */
+  readonly reviewComments: boolean;
   /** File patterns whose changes never need a run. Default: Markdown files, docs/, test files. */
   readonly ignore: readonly string[];
   /** From `retention_days`, a whole number from 1 to 90 (I4). */
@@ -263,6 +270,8 @@ const TOP_KEYS = [
   'ignore',
   'artifacts',
   'test_id_attribute',
+  'commands',
+  'review_comments',
 ] as const;
 const APP_KEYS = [
   'build',
@@ -578,6 +587,8 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
   const run = readRun(r, top.get('run'));
   const comment = r.choice(top.get('comment'), COMMENT_CHOICES) ?? 'changes';
   const blocking = readBlocking(r, top.get('blocking')) ?? false;
+  const commands = readCommands(r, top.get('commands')) ?? 'write';
+  const reviewComments = readBlocking(r, top.get('review_comments')) ?? true;
   const ignore = readIgnore(r, top.get('ignore')) ?? [...DEFAULT_IGNORE];
   const artifacts = readArtifacts(r, top.get('artifacts'));
   const testIdAttribute = readAttributeName(r, top.get('test_id_attribute'));
@@ -595,6 +606,8 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
     run,
     comment,
     blocking,
+    commands,
+    reviewComments,
     ignore,
     artifacts,
     ...(testIdAttribute === undefined ? {} : { testIdAttribute }),
@@ -1084,6 +1097,15 @@ function readBlocking(r: Reader, entry: Entry | undefined): boolean | undefined 
   if (value === true || value === 'on' || value === 'true') return true;
   if (value === false || value === 'off' || value === 'false') return false;
   r.wrongValue(entry, 'on or off');
+  return undefined;
+}
+
+function readCommands(r: Reader, entry: Entry | undefined): PairrunConfig['commands'] | undefined {
+  if (entry === undefined) return undefined;
+  const value = scalarValue(entry.value);
+  if (value === false || value === 'off') return 'off';
+  if (value === 'write' || value === 'maintain' || value === 'admin') return value;
+  r.wrongValue(entry, 'write, maintain, admin or off');
   return undefined;
 }
 

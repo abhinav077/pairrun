@@ -88,17 +88,33 @@ jobs:
           # pairrun looks for the merge base.
           fetch-depth: 0
           persist-credentials: false
+      # §13 G8d: `/pairrun run full` (or a maintainer) puts this label on the PR: every flow, full
+      # mode. Only people with triage access or more can add labels. Read now, not from the
+      # event, so a re-run sees a label added after the push.
+      - name: 'pairrun: PR labels'
+        id: labels
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if gh api "repos/$REPO/issues/$PR/labels?per_page=100" --jq '.[].name' 2> /dev/null | grep -qxF 'pairrun: full'; then
+            echo "full=true" >> "$GITHUB_OUTPUT"
+            echo 'pairrun: the PR has the label "pairrun: full": every flow, in full mode.'
+          fi
       # A reusable workflow can't name its own ref here: this follows pairrun's main branch (v1 from M12).
       - uses: abhinav077/pairrun@v1
         with:
           config: ${{ inputs.config }}
-          mode: ${{ inputs.mode == 'aa' && 'full' || inputs.mode }}
+          mode: ${{ steps.labels.outputs.full == 'true' && 'full' || (inputs.mode == 'aa' && 'full' || inputs.mode) }}
           base: ${{ inputs.mode == 'aa' && github.sha || '' }}
           pr: ${{ inputs.mode == 'aa' && github.sha || '' }}
           pairs: ${{ inputs.pairs }}
           job-timeout-minutes: ${{ inputs.timeout-minutes }}
           memory: ${{ inputs.memory }}
-          all-flows: ${{ inputs.all-flows }}
+          all-flows: ${{ steps.labels.outputs.full == 'true' || inputs.all-flows }}
           fail-on-regression: ${{ inputs.fail-on-regression }}
           retention-days: ${{ inputs.retention-days }}
           cache: ${{ inputs.cache }}

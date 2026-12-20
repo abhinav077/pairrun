@@ -35,6 +35,7 @@ The result is a PR comment and a `pairrun` status, plus the run's summary page, 
 | `pairrun compare --base main`                      | Builds and compares two commits here, like the GitHub run. `--quick` for counts only, `--json` for scripts.                                                     |
 | `pairrun compare --base-url … --pr-url … --flow …` | Compares two running copies of an app, like two preview deploys.                                                                                                |
 | `pairrun calibrate-report <folder>`                | How noisy each metric is, from A/A runs. `--write` puts the calibration into `pairrun.yml`; `calibrate-check` says when it needs redoing.                       |
+| `pairrun dismissals`                               | How often each kind of problem was dismissed with `/pairrun dismiss` on recent PRs (`--repo`, `--prs`, `--json`).                                               |
 | `pairrun uninstall`                                | Removes the files and the required `pairrun` check.                                                                                                             |
 
 Exit codes: 0 pass or warnings, 1 blocking regression, 2 inconclusive, 3 pairrun error, 4 setup problem, 130 stopped. Local runs need Node 22.18+, Chrome, and Docker when the app or its database runs in Compose.
@@ -88,14 +89,15 @@ More on each of these, and on which `pairrun.yml` a pull request uses: [Settings
 
 ## On GitHub
 
-pairrun runs as two workflows on pull requests, plus two on your default branch:
+pairrun runs as three workflows on pull requests, plus two on your default branch:
 
 - **measure** (on every pull request) runs your flows on the PR's merge base and on the PR, alternating on one GitHub machine. It writes the full result to the run's summary page, puts a note on each changed line that caused a problem, and uploads the raw files (samples, traces, network files, screenshots) as the `pairrun-results` artifact. It runs the PR's code, so on fork PRs it only gets a read-only token.
 - **report** (when measure finishes) runs from your default branch and never runs the PR's code. It writes one comment on the PR and sets the `pairrun` commit status. It works for fork PRs too.
+- **command** (when someone comments on a PR) answers `/pairrun` commands: dismiss a problem, or measure again with every flow. It runs from your default branch, never runs the PR's code, and only acts for people with write access. See [Talking to pairrun on the PR](#talking-to-pairrun-on-the-pr).
 - **calibrate** (weekly, and when `pairrun.yml` or a flow changes on the default branch) measures how noisy your app is and opens a PR that writes it into `pairrun.yml`. See [Warn-only, then blocking](#warn-only-then-blocking).
 - **warm** (on every push to the default branch) builds that commit and records which of your files each flow loads, so PRs build only their own side and run only the flows they reach. See [Faster PRs](#faster-prs).
 
-`pairrun init` writes the four files into `.github/workflows/`. They call pairrun's own reusable workflows:
+`pairrun init` writes the five files into `.github/workflows/`. They call pairrun's own reusable workflows:
 
 ```yaml
 # .github/workflows/pairrun-measure.yml
@@ -196,6 +198,28 @@ jobs:
     secrets: inherit
 ```
 
+```yaml
+# .github/workflows/pairrun-command.yml
+# Answers /pairrun commands in PR comments (dismiss, run full, help), for people
+# with write access. Runs from your default branch and never runs the PR's code.
+name: pairrun command
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  pull-requests: write
+  issues: write
+  statuses: write
+  actions: write
+  contents: read
+concurrency:
+  group: pairrun-command-${{ github.event.issue.number }}
+jobs:
+  command:
+    if: github.event.issue.pull_request && contains(github.event.comment.body, '/pairrun') && github.event.comment.user.type != 'Bot'
+    uses: abhinav077/pairrun/.github/workflows/command.yml@v1
+```
+
 `@v1` is a tag that moves with every 1.x release, so fixes arrive without editing these files; pin a commit SHA instead if you'd rather update by hand.
 
 Measure's inputs are `config`, `mode` (`quick`, `full` or `aa`), `pairs`, `memory`, `all-flows`, `fail-on-regression`, `retention-days`, `cache`, `runs-on` and `timeout-minutes`. Without `pairs`, a full run checks its results after 20, 30 and 40 pairs and stops as soon as the answer is clear, and always 10 minutes before `timeout-minutes` (see [how many pairs](guide/how-it-measures.md#how-many-pairs)). With `cache` on (the default) it keeps package downloads, Playwright's browser and base's build between runs, so a new push to the same PR doesn't build base again; Compose apps use Docker's build cache in GitHub's cache. Both workflows install the pairrun release that matches the `@v1` tag from npm, rather than building pairrun on every run.
@@ -226,6 +250,21 @@ On your laptop: `pairrun warm` does the same for a commit (`--ref main`), and `p
 The comment is quiet by default: it's posted only when there's a regression, a warning or a flow that failed, and once it exists it's kept up to date. `comment: always` in `pairrun.yml` posts on every PR; `comment: never` leaves only the status and the summary page. On a private repo the comment also says roughly what the run cost in Actions minutes.
 
 The `pairrun` status is set on every PR, skipped runs and pairrun's own errors included. pairrun's own failure never blocks a merge. A push that replaces a running measure cancels it, and the older run writes nothing.
+
+### Talking to pairrun on the PR
+
+Every ⛔ and ⚠️ row in the comment has an id in its last column, like `lcp-3fa2c1`. Answer pairrun in a PR comment, one command per line:
+
+- **`/pairrun dismiss lcp-3fa2c1 the hero image is bigger on purpose`** dismisses that problem. It moves to a **Dismissed** section that says who dismissed it and why, and it no longer counts in the headline or the status: a dismissed ⛔ turns a `blocking: on` check green. `/pairrun dismiss lcp` dismisses every LCP problem, and `/pairrun dismiss all` everything. The dismissal sticks to the problem, so it still applies after the next push as long as the same problem shows up.
+- **`/pairrun undismiss lcp-3fa2c1`** brings it back. For each problem, the latest command that names it wins.
+- **`/pairrun run full`** measures the PR again with every flow, in full mode. It adds the label `pairrun: full`, which later pushes keep until you remove it, and re-runs the newest measure run (a running one is cancelled first). Adding the label by hand works too, from the next push or re-run.
+- **`/pairrun help`** lists the commands.
+
+pairrun answers with a 👍 (👀 while a measurement is still running: its report applies the command), or with a reply when it can't act. Only people with **write** access or more can use the commands; `commands: maintain` or `commands: admin` in `pairrun.yml` asks for more, and `commands: off` turns them off. The commands themselves are the record: each report reads the PR's comments again and checks each commenter's access, so deleting a comment undoes it.
+
+**Notes on the changed lines.** When a problem's likely cause is a line in the PR's diff, the report workflow also leaves a review comment on that line (once; at most 10 lines). When the problem goes away or is dismissed, the note says so. `review_comments: off` in `pairrun.yml` turns them off; `comment: never` does too.
+
+**How often is pairrun wrong?** `pairrun dismissals` reads pairrun's comments on your recent PRs and counts, per kind of problem, how many were shown and how many were dismissed. A kind that people keep dismissing is noise for your app: calibrate again, or leave those files out with `ignore`.
 
 ### The first PR
 
@@ -271,6 +310,7 @@ Both sides get them as environment variables, and the app never sees the reposit
 ### What's safe and what isn't
 
 - The report workflow never runs the PR's code. It downloads only `report.json` (refused above 5 MB), checks every field's type and length, and builds the comment itself with all text escaped, so a PR can't forge the comment's marker, ping people, or add links or HTML.
+- The command workflow never checks out or runs code. It checks each commenter's access with GitHub's API before acting, ignores bots, and reads only the `/pairrun` lines of a comment (not quoted ones or code blocks); a dismissal's reason is escaped like everything else.
 - A PR that changes `.github/workflows/pairrun*` or `pairrun.yml` is marked **not trusted**: its comment shows no numbers, and with `blocking: on` its status fails until a maintainer reviews the change.
 - **pairrun is not a security gate.** The measure job runs the PR's code, so a hostile PR could change its own numbers. The checks above stop it from doing more than that.
 - App logs never go into comments or summaries, only the run log, and run logs are public on public repos.

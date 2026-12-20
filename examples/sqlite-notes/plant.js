@@ -5,9 +5,10 @@
 //
 // Run it on a branch, then commit: pairrun should name the changed code in its causes.
 
+import console from 'node:console';
 import { readFileSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, URL } from 'node:url';
 
 const file = fileURLToPath(new URL('server.js', import.meta.url));
 

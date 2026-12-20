@@ -893,7 +893,7 @@ jobs:
           if git diff --quiet; then echo "nothing was planted"; exit 1; fi
           commit 'Plant a server leak and a slow function'
           git switch --quiet --detach "$here"
-      - name: "The notes app: a server memory warning naming notesPage, and rankNotes slower"
+      - name: 'The notes app: a server memory warning naming notesPage, and rankNotes slower'
         run: |
           set +e
           pnpm --silent pairrun compare --base HEAD --pr notes-plants --config examples/sqlite-notes/pairrun.yml \

@@ -10,11 +10,7 @@
 
 import { launchBrowser } from './browser.js';
 import { loadFlows } from './load-flows.js';
-import type {
-  MemoryEvidenceWanted,
-  MemoryReport,
-  MemoryRunRecord,
-} from './memory-loop.js';
+import type { MemoryEvidenceWanted, MemoryReport, MemoryRunRecord } from './memory-loop.js';
 import { hostResolverRules } from './study.js';
 import {
   runComparison,

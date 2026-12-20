@@ -136,12 +136,24 @@ function day(iso: string): string {
     : date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
 }
 
+/** Creep lines above the table; the others are marked 📈 in it. */
+export const MAX_CREEP_LINES = 3;
+
 /** The comment's history lines (H4): creep, the last release check, and the folded table. */
 export function historyLines(history: HistorySignal, escape: (text: string) => string): string[] {
   const lines: string[] = [];
-  for (const row of history.rows.filter((r) => r.creep)) {
+  // The surest first (highest low end); the rest are in the table.
+  const creeps = history.rows.filter((r) => r.creep).sort((a, b) => b.low - a.low);
+  for (const row of creeps.slice(0, MAX_CREEP_LINES)) {
     lines.push(
-      `📈 **Slow creep:** \`${escape(row.flow)}\` ${row.metric} ${change(row.sum, row.scale)} over the last ${plural(row.prs, 'merged PR')} together (95%: ${change(row.low, row.scale)} to ${change(row.high, row.scale)}); this PR: ${change(row.thisPr, row.scale)}. A second signal from earlier results: it doesn't change the verdict.`,
+      `📈 **Slow creep:** \`${escape(row.flow)}\` ${row.metric} ${change(row.sum, row.scale)} over the last ${plural(row.prs, 'merged PR')} together (95%: ${change(row.low, row.scale)} to ${change(row.high, row.scale)}); this PR: ${change(row.thisPr, row.scale)}.`,
+      '',
+    );
+  }
+  if (creeps.length > 0) {
+    const more = creeps.length - MAX_CREEP_LINES;
+    lines.push(
+      `${more > 0 ? `📈 …and ${String(more)} more in the History table below. ` : ''}*Slow creep is a second signal, from merged PRs' results added up: it doesn't change the verdict.*`,
       '',
     );
   }

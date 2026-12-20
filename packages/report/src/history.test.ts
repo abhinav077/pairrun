@@ -10,6 +10,7 @@ import {
   type HistorySignal,
   type MergedResult,
 } from './index.js';
+import { historyLines, MAX_CREEP_LINES, type HistoryRow } from './history.js';
 
 const timing = (overrides: Partial<TimingResult> = {}): TimingResult => ({
   kind: 'timing',
@@ -176,6 +177,33 @@ describe('history (§13 H1–H4)', () => {
     expect(comment).toContain('| 📈 browse | LCP | 10 | +16.1% |');
     // Same headline either way.
     expect(comment.split('\n')[1]).toBe(without.split('\n')[1]);
+  });
+
+  it('shows the surest creeps first, at most three, and says the rest are in the table', () => {
+    const row = (flow: string, low: number): HistoryRow => ({
+      flow,
+      metric: 'TTFB',
+      scale: 'log',
+      prs: 3,
+      sum: low + 0.05,
+      low,
+      high: low + 0.1,
+      thisPr: 0,
+      creep: true,
+    });
+    const lines = historyLines(
+      {
+        looked: 5,
+        withData: 3,
+        rows: [row('a', 0.01), row('b', 0.3), row('c', 0.05), row('d', 0.2), row('e', 0.1)],
+      },
+      (s) => s,
+    ).filter((l) => l.startsWith('📈'));
+    expect(MAX_CREEP_LINES).toBe(3);
+    expect(lines.map((l) => /`(\w)`/.exec(l)?.[1])).toEqual(['b', 'd', 'e', undefined]);
+    expect(lines[3]).toBe(
+      "📈 …and 2 more in the History table below. *Slow creep is a second signal, from merged PRs' results added up: it doesn't change the verdict.*",
+    );
   });
 
   it('shows ids but no dismiss line in the release check issue', () => {

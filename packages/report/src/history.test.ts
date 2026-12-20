@@ -166,7 +166,9 @@ describe('history (§13 H1–H4)', () => {
     expect(comment).toContain(
       '📈 **Slow creep:** `browse` LCP +16.1% over the last 10 merged PRs together',
     );
-    expect(comment).toContain('this PR: +1.2%');
+    expect(comment).toContain('(95%: +9.0% to +23.5%); this PR: +1.2%');
+    // The data line keeps no verdict per result, so the line claims nothing about blocks.
+    expect(comment).not.toContain('blocked on it');
     expect(comment).toContain(
       '🏷️ Last release check (21 Dec): `main` vs `v1.2.0`: ⛔ 1 regression · [tracking issue](https://github.com/o/r/issues/12)',
     );

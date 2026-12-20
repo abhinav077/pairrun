@@ -141,7 +141,7 @@ export function historyLines(history: HistorySignal, escape: (text: string) => s
   const lines: string[] = [];
   for (const row of history.rows.filter((r) => r.creep)) {
     lines.push(
-      `📈 **Slow creep:** \`${escape(row.flow)}\` ${row.metric} ${change(row.sum, row.scale)} over the last ${plural(row.prs, 'merged PR')} together (95%: ${change(row.low, row.scale)} to ${change(row.high, row.scale)}), though none blocked on it on its own; this PR: ${change(row.thisPr, row.scale)}. A second signal from earlier results: it doesn't change the verdict.`,
+      `📈 **Slow creep:** \`${escape(row.flow)}\` ${row.metric} ${change(row.sum, row.scale)} over the last ${plural(row.prs, 'merged PR')} together (95%: ${change(row.low, row.scale)} to ${change(row.high, row.scale)}); this PR: ${change(row.thisPr, row.scale)}. A second signal from earlier results: it doesn't change the verdict.`,
       '',
     );
   }

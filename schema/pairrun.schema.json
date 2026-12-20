@@ -303,6 +303,12 @@
       "description": "Put a review comment on each changed line a regression or warning names. Default on.",
       "enum": ["on", "off", true, false, "true", "false"]
     },
+    "history": {
+      "description": "How many merged PRs' results the PR comment adds up as a second signal (slow creep across PRs too small to block on their own), 0 to 50; 0 turns it off. Read from the default branch. Default 20.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 50
+    },
     "ignore": {
       "description": "File patterns whose changes never need a run. Default: Markdown files, docs/ and test files.",
       "type": "array",

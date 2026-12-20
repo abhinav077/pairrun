@@ -103,6 +103,11 @@ export interface CompareRefsOptions {
   readonly pr: string;
   /** pairrun.yml's path, relative to `cwd`. */
   readonly configFile: string;
+  /**
+   * Whose pairrun.yml to use (spec §13 J3a). Default `base` (G14: a PR can't change how it's
+   * judged). `pr`: the PR commit's, for trusted comparisons such as the last release vs `main`.
+   */
+  readonly configFrom?: 'base' | 'pr';
   /** Pairs asked for (`--pairs`). Default: `defaultPairs`, or QUICK_RUNS in quick mode. */
   readonly pairs?: number;
   /** Pairs of a full run when `pairs` isn't given. */
@@ -317,15 +322,19 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       throw new UsageError(errorMessage(error));
     });
     const configPath = posix.normalize(posix.join(repo.prefix, toPosix(options.configFile)));
+    const configChoice = options.configFrom ?? 'base';
     const { config: mergeBaseConfig, from: configFrom } = await readConfig(
       repo.root,
       configPath,
       baseSha,
       prSha,
+      configChoice,
     );
+    // G15: base has no pairrun.yml yet, so this is the PR that sets pairrun up.
+    const firstPr = configFrom === 'pr' && configChoice === 'base';
     // G6b: a calibration made after the PR branched still counts.
     const { config, note: noiseNote } =
-      configFrom === 'base' && tip !== baseSha
+      configFrom === 'base' && configChoice === 'base' && tip !== baseSha
         ? noiseFromTip(
             mergeBaseConfig,
             await readFileAtCommit(repo.root, tip, configPath),
@@ -338,7 +347,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       `pairrun: base ${options.base} → merge base ${shortSha(baseSha)}, PR ${options.pr} ${shortSha(prSha)}`,
     );
     log(
-      `pairrun: ${configPath} from the ${configFrom === 'base' ? 'base commit' : 'PR (base has none yet)'}; ` +
+      `pairrun: ${configPath} from the ${configFrom === 'base' ? (configChoice === 'pr' ? 'base commit (the PR has none)' : 'base commit') : configChoice === 'pr' ? 'PR commit (--config-from pr)' : 'PR (base has none yet)'}; ` +
         `the app starts with ${config.app.mode === 'compose' ? 'Docker Compose' : 'plain commands'}`,
     );
     if (noiseNote !== undefined) log(`pairrun: ${noiseNote}`);
@@ -410,7 +419,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       config,
       appPath,
       coverageDir,
-      off: options.allFlows === true || configFrom === 'pr',
+      off: options.allFlows === true || firstPr,
     });
     if (plan.line !== '') log(`pairrun: ${plan.line}`);
     const { selection } = plan;
@@ -1121,11 +1130,13 @@ export async function readConfig(
   path: string,
   baseSha: string,
   prSha: string,
+  prefer: 'base' | 'pr' = 'base',
 ): Promise<{ readonly config: PairrunConfig; readonly from: 'base' | 'pr' }> {
-  const fromBase = await readFileAtCommit(root, baseSha, path);
-  if (fromBase !== undefined) return { config: parseConfig(fromBase, path), from: 'base' };
-  const fromPr = await readFileAtCommit(root, prSha, path);
-  if (fromPr !== undefined) return { config: parseConfig(fromPr, path), from: 'pr' };
+  const order = prefer === 'base' ? (['base', 'pr'] as const) : (['pr', 'base'] as const);
+  for (const from of order) {
+    const text = await readFileAtCommit(root, from === 'base' ? baseSha : prSha, path);
+    if (text !== undefined) return { config: parseConfig(text, path), from };
+  }
   const local = existsSync(join(root, path))
     ? ' It exists in your folder: commit it first, since pairrun compares commits.'
     : '';

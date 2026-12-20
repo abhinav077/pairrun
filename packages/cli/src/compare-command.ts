@@ -133,6 +133,8 @@ export interface RefArgs extends CommonArgs {
   readonly coverageCache?: string;
   /** `--all-flows`: run every flow, whatever the PR changed (B6g). */
   readonly allFlows: boolean;
+  /** `--config-from`: whose pairrun.yml (§13 J3a). `pr` only for comparisons you trust. */
+  readonly configFrom: 'base' | 'pr';
 }
 
 export type CompareArgs = UrlArgs | RefArgs;
@@ -153,6 +155,10 @@ Two commits (builds, starts and seeds both, as pairrun.yml says):
                      while the merge base and pairrun.yml's app settings stay
                      the same (plain commands only; the Action keeps the folder)
   --all-flows        run every flow, even those the PR's changes can't reach
+  --config-from <base|pr>
+                     whose pairrun.yml to use (default base, so a PR can't
+                     change how it's judged); pr for a comparison you trust,
+                     like your last release against main
   --coverage-cache <dir>
                      keep which files each flow loads in this folder (default:
                      pairrun's cache folder); pairrun runs only the flows a PR
@@ -196,6 +202,11 @@ Options:
 Exit codes: 0 pass (or warnings only), 1 blocking regression, 2 inconclusive,
 3 pairrun error, 4 bad options, 130 stopped with Ctrl-C.`;
 
+function configFrom(value: string | undefined): 'base' | 'pr' {
+  if (value === undefined || value === 'base' || value === 'pr') return value ?? 'base';
+  throw new ConfigError(`--config-from must be base or pr, got "${value}"`);
+}
+
 export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' {
   let parsed;
   try {
@@ -209,6 +220,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         'build-cache': { type: 'string' },
         'coverage-cache': { type: 'string' },
         'all-flows': { type: 'boolean' },
+        'config-from': { type: 'string' },
         study: { type: 'string' },
         'base-url': { type: 'string' },
         'pr-url': { type: 'string' },
@@ -277,7 +289,17 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
 
   const urlFlags = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] !== undefined);
   const refFlags = (
-    ['base', 'pr', 'config', 'keep', 'study', 'build-cache', 'coverage-cache', 'all-flows'] as const
+    [
+      'base',
+      'pr',
+      'config',
+      'config-from',
+      'keep',
+      'study',
+      'build-cache',
+      'coverage-cache',
+      'all-flows',
+    ] as const
   ).filter((k) => v[k] !== undefined);
   if (urlFlags.length > 0 && refFlags.length > 0) {
     throw new ConfigError(
@@ -319,6 +341,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
     ...(v['build-cache'] === undefined ? {} : { buildCache: v['build-cache'] }),
     ...(v['coverage-cache'] === undefined ? {} : { coverageCache: v['coverage-cache'] }),
     allFlows: v['all-flows'] === true,
+    configFrom: configFrom(v['config-from']),
   };
 }
 
@@ -496,6 +519,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...(args.buildCache === undefined ? {} : { buildCache: args.buildCache }),
     ...(args.coverageCache === undefined ? {} : { coverageCache: args.coverageCache }),
     allFlows: args.allFlows,
+    configFrom: args.configFrom,
     log: (line) => {
       io.stderr(`${line}\n`);
     },

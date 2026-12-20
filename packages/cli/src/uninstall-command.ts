@@ -17,14 +17,16 @@ import {
   COMMAND_STUB_PATH,
   MEASURE_STUB_PATH,
   REPORT_STUB_PATH,
+  TREND_STUB_PATH,
   WARM_STUB_PATH,
 } from './init/templates.js';
 
 export const UNINSTALL_USAGE = `Usage: pairrun uninstall [options]
 
 Removes .github/workflows/pairrun-measure.yml, pairrun-report.yml,
-pairrun-calibrate.yml, pairrun-warm.yml, pairrun-command.yml, .github/pairrun-badge.json and pairrun.yml (your
-flows in perf/ stay). Then removes "pairrun" from the
+pairrun-calibrate.yml, pairrun-warm.yml, pairrun-command.yml,
+pairrun-trend.yml, .github/pairrun-badge.json and pairrun.yml (your flows in
+perf/ stay). Then removes "pairrun" from the
 default branch's required status checks if the GitHub CLI (gh) is logged in,
 or tells you where to do it. Commit the removal afterwards.
 
@@ -80,6 +82,7 @@ export async function runUninstall(args: UninstallArgs, io: UninstallIo): Promis
     join(root, CALIBRATE_STUB_PATH),
     join(root, WARM_STUB_PATH),
     join(root, COMMAND_STUB_PATH),
+    join(root, TREND_STUB_PATH),
     join(root, BADGE_PATH),
     resolve(cwd, args.configFile),
   ];

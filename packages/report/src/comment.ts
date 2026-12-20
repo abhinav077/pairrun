@@ -27,6 +27,7 @@ import {
 import { logShiftToPercent } from '@pairrun/stats';
 
 import { problemId, type Dismissal } from './dismiss.js';
+import { historyLines, timingEntries, type HistorySignal } from './history.js';
 import { findingKey, metricKind, problems } from './problems.js';
 
 export const COMMENT_MARKER = '<!-- pairrun -->';
@@ -72,6 +73,8 @@ export interface CommentContext {
   readonly github?: GithubContext;
   /** Problems dismissed with `/pairrun dismiss` (spec §13 G7b), already out of the analysis. */
   readonly dismissed?: readonly Dismissal[];
+  /** Merged PRs' results added up, and the last release check (spec §13 H4). Report workflow only. */
+  readonly history?: HistorySignal;
 }
 
 /** One side's spans over its measured runs (spec §13 D6f). */
@@ -152,6 +155,8 @@ export interface GithubContext {
    * problems get an id column and the comment says how to dismiss one.
    */
   readonly commands?: 'write' | 'maintain' | 'admin' | 'off';
+  /** The weekly release check's tracking issue (spec §13 J3c): ids, but nothing to dismiss. */
+  readonly trend?: boolean;
 }
 
 export interface ComparedUrls {
@@ -216,11 +221,15 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   visible.sort((a, b) => a.order - b.order);
 
   const dismissed = context.dismissed ?? [];
-  const withIds =
+  const commands =
     context.github !== undefined &&
     context.github.firstPr !== true &&
+    context.github.trend !== true &&
     context.github.commands !== undefined &&
-    context.github.commands !== 'off';
+    context.github.commands !== 'off'
+      ? context.github.commands
+      : undefined;
+  const withIds = commands !== undefined || context.github?.trend === true;
   const lines: string[] = [COMMENT_MARKER, `## ${headline(analysis, dismissed.length)}`, ''];
   if (context.github?.firstPr === true) {
     lines.push(
@@ -256,9 +265,9 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
       lines.push('', `…and ${String(visible.length - MAX_VISIBLE_ROWS)} more in the raw results.`);
     }
     lines.push('');
-    if (withIds && visible.some((row) => row.key !== undefined)) {
+    if (commands !== undefined && visible.some((row) => row.key !== undefined)) {
       lines.push(
-        `Not a real problem? Comment \`/pairrun dismiss <id> <why>\` (people with ${context.github.commands} access; \`/pairrun help\` lists the commands).`,
+        `Not a real problem? Comment \`/pairrun dismiss <id> <why>\` (people with ${commands} access; \`/pairrun help\` lists the commands).`,
         '',
       );
     }
@@ -267,6 +276,8 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   // Where each regression and warning came from (F2, F6), most serious first.
   const causes = causeLines(analysis);
   if (causes.length > 0) lines.push(...causes, '');
+  // H4: a second signal from the merged PRs' results and the last release check.
+  if (context.history !== undefined) lines.push(...historyLines(context.history, escape));
   const remarks = [
     ...lcpLines(analysis),
     ...analysis.links.map(linkLine),
@@ -345,7 +356,7 @@ function escapeLogin(login: string): string {
 
 /**
  * The hidden data line (G7c): the problems shown and those dismissed, as JSON that can't end
- * the HTML comment it sits in (`<`, `>`, `&` and `-` written as \u escapes).
+ * the HTML comment it sits in or read as Markdown (written as \u escapes inside its strings).
  */
 function dataLine(analysis: ComparisonAnalysis, context: CommentContext): string {
   const shown = problems(analysis).filter((p) => p.key !== 'app');
@@ -353,6 +364,7 @@ function dataLine(analysis: ComparisonAnalysis, context: CommentContext): string
     v: 1,
     ...(context.compared.kind === 'commits' ? { sha: context.compared.pr.sha } : {}),
     outcome: analysis.outcome,
+    mode: analysis.mode,
     problems: shown.map((p) => ({ id: problemId(p), kind: p.kind, verdict: p.verdict })),
     dismissed: (context.dismissed ?? []).map((d) => ({
       id: d.id,
@@ -360,12 +372,35 @@ function dataLine(analysis: ComparisonAnalysis, context: CommentContext): string
       verdict: d.verdict,
       by: d.by,
     })),
+    // H1: each timing result's change and interval, read back as history by later PRs.
+    timing: timingEntries(analysis),
   };
-  const json = JSON.stringify(data).replace(
-    /[<>&-]/g,
-    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
-  );
-  return `${DATA_MARKER}${json} -->`;
+  return `${DATA_MARKER}${escapeJsonStrings(JSON.stringify(data))} -->`;
+}
+
+/**
+ * Writes the characters that could end the HTML comment or read as Markdown, links or mentions
+ * as `\\u` escapes, inside JSON strings only: numbers keep their minus sign, and JSON.parse
+ * reads the escapes back.
+ */
+export function escapeJsonStrings(json: string): string {
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < json.length; i++) {
+    const c = json.charAt(i);
+    if (inString && c === '\\') {
+      out += c + json.charAt(i + 1);
+      i += 1;
+    } else if (c === '"') {
+      inString = !inString;
+      out += c;
+    } else if (inString && /[<>&\-[\]()@`*_!#|~]/.test(c)) {
+      out += `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`;
+    } else {
+      out += c;
+    }
+  }
+  return out;
 }
 
 /** At most this many cause lines; the rest are in the raw results. */

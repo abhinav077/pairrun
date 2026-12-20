@@ -18,7 +18,7 @@
  */
 
 import type { ComparisonAnalysis } from '@pairrun/analysis';
-import { parseConfig } from '@pairrun/config';
+import { DEFAULT_HISTORY, parseConfig } from '@pairrun/config';
 import {
   applyDismissals,
   COMMENT_MARKER,
@@ -30,6 +30,7 @@ import {
   type DismissCommand,
 } from '@pairrun/report';
 
+import { readHistory } from './history.js';
 import { REPORT_ARTIFACT, REPORT_FILE } from './report-file.js';
 import { lineComments, syncReviewComments, type PrFile } from './review-comments.js';
 import { MAX_REPORT_BYTES, parseReport } from './report-schema.js';
@@ -216,8 +217,24 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
   if (dismissed.length > 0) {
     log.push(`Dismissed: ${dismissed.map((d) => `${d.id} by @${d.by}`).join(', ')}.`);
   }
+  // §13 H2: the merged PRs' results and the last release check, as a second signal.
+  const history =
+    config.comment === 'never'
+      ? undefined
+      : await readHistory(
+          api,
+          analysis,
+          {
+            repo,
+            defaultBranch: event.repository.default_branch,
+            prs: config.history,
+            bot: settings.botLogin ?? ACTIONS_BOT,
+          },
+          log,
+        );
   const context: CommentContext = {
     ...loaded.context,
+    ...(history === undefined ? {} : { history }),
     github: {
       blocking: config.blocking,
       runUrl,
@@ -507,6 +524,8 @@ export interface ReportConfig {
   readonly comment: 'changes' | 'always' | 'never';
   readonly commands: 'write' | 'maintain' | 'admin' | 'off';
   readonly reviewComments: boolean;
+  /** Merged PRs the comment's history reads (spec §13 H2); 0 = off. */
+  readonly history: number;
 }
 
 /**
@@ -524,6 +543,7 @@ export async function readConfig(
     comment: 'changes',
     commands: 'write',
     reviewComments: true,
+    history: DEFAULT_HISTORY,
   };
   const text = await api.file(configPath, defaultBranch);
   if (text === undefined) {
@@ -537,6 +557,7 @@ export async function readConfig(
       comment: config.comment,
       commands: config.commands,
       reviewComments: config.reviewComments,
+      history: config.history,
     };
   } catch (error) {
     log.push(

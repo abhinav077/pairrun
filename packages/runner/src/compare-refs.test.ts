@@ -20,6 +20,7 @@ import {
   noiseFromTip,
   probeNotes,
   processStart,
+  readConfig,
   takeLock,
   UsageError,
   type CompareRefsOptions,
@@ -687,5 +688,40 @@ describe('noiseFromTip (G6b)', () => {
     const broken = fromTip('version: 2\n');
     expect(broken.config.noise).toEqual({ '/': { lcp: 5 } });
     expect(broken.note).toMatch(/can't be read, so noise: comes from the merge base/);
+  });
+});
+
+describe('readConfig (§13 J3a)', () => {
+  it("takes base's pairrun.yml by default and the PR's with configFrom pr, each falling back to the other", async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pairrun-config-from-'));
+    try {
+      const git = (...args: string[]): string =>
+        execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+      git('init', '-q', '-b', 'main');
+      git('config', 'user.email', 't@example.com');
+      git('config', 'user.name', 't');
+      writeFileSync(join(root, 'README'), 'no config yet\n');
+      git('add', '.');
+      git('commit', '-q', '-m', 'before pairrun');
+      const old = git('rev-parse', 'HEAD');
+      writeFileSync(join(root, 'pairrun.yml'), CONFIG.replace('url: /', 'url: /old'));
+      git('add', '.');
+      git('commit', '-q', '-m', 'release');
+      const release = git('rev-parse', 'HEAD');
+      writeFileSync(join(root, 'pairrun.yml'), CONFIG.replace('url: /', 'url: /new'));
+      git('commit', '-q', '-am', 'main');
+      const main = git('rev-parse', 'HEAD');
+      const url = async (base: string, prefer?: 'base' | 'pr') => {
+        const { config, from } = await readConfig(root, 'pairrun.yml', base, main, prefer);
+        return [from, JSON.stringify(config.flows)];
+      };
+      expect(await url(release)).toEqual(['base', expect.stringContaining('/old')]);
+      expect(await url(release, 'pr')).toEqual(['pr', expect.stringContaining('/new')]);
+      // A release made before pairrun was added: main's either way.
+      expect(await url(old)).toEqual(['pr', expect.stringContaining('/new')]);
+      expect(await url(old, 'pr')).toEqual(['pr', expect.stringContaining('/new')]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

@@ -36,6 +36,7 @@ The result is a PR comment and a `pairrun` status, plus the run's summary page, 
 | `pairrun compare --base-url … --pr-url … --flow …` | Compares two running copies of an app, like two preview deploys.                                                                                                |
 | `pairrun calibrate-report <folder>`                | How noisy each metric is, from A/A runs. `--write` puts the calibration into `pairrun.yml`; `calibrate-check` says when it needs redoing.                       |
 | `pairrun dismissals`                               | How often each kind of problem was dismissed with `/pairrun dismiss` on recent PRs (`--repo`, `--prs`, `--json`).                                               |
+| `pairrun mcp`                                      | Lets an AI coding agent run pairrun: an MCP server with quick, compare, doctor and last-result tools ([AI agents](guide/agents.md)).                            |
 | `pairrun uninstall`                                | Removes the files and the required `pairrun` check.                                                                                                             |
 
 Exit codes: 0 pass or warnings, 1 blocking regression, 2 inconclusive, 3 pairrun error, 4 setup problem, 130 stopped. Local runs need Node 22.18+, Chrome, and Docker when the app or its database runs in Compose.
@@ -89,15 +90,16 @@ More on each of these, and on which `pairrun.yml` a pull request uses: [Settings
 
 ## On GitHub
 
-pairrun runs as three workflows on pull requests, plus two on your default branch:
+pairrun runs as three workflows on pull requests, plus three on your default branch:
 
 - **measure** (on every pull request) runs your flows on the PR's merge base and on the PR, alternating on one GitHub machine. It writes the full result to the run's summary page, puts a note on each changed line that caused a problem, and uploads the raw files (samples, traces, network files, screenshots) as the `pairrun-results` artifact. It runs the PR's code, so on fork PRs it only gets a read-only token.
 - **report** (when measure finishes) runs from your default branch and never runs the PR's code. It writes one comment on the PR and sets the `pairrun` commit status. It works for fork PRs too.
 - **command** (when someone comments on a PR) answers `/pairrun` commands: dismiss a problem, or measure again with every flow. It runs from your default branch, never runs the PR's code, and only acts for people with write access. See [Talking to pairrun on the PR](#talking-to-pairrun-on-the-pr).
 - **calibrate** (weekly, and when `pairrun.yml` or a flow changes on the default branch) measures how noisy your app is and opens a PR that writes it into `pairrun.yml`. See [Warn-only, then blocking](#warn-only-then-blocking).
 - **warm** (on every push to the default branch) builds that commit and records which of your files each flow loads, so PRs build only their own side and run only the flows they reach. See [Faster PRs](#faster-prs).
+- **trend** (every Monday) compares your last release with the default branch, every flow, and writes the result to one tracking issue. See [Slow creep across PRs](#slow-creep-across-prs).
 
-`pairrun init` writes the five files into `.github/workflows/`. They call pairrun's own reusable workflows:
+`pairrun init` writes the six files into `.github/workflows/`. They call pairrun's own reusable workflows:
 
 ```yaml
 # .github/workflows/pairrun-measure.yml
@@ -139,6 +141,8 @@ permissions:
   statuses: write
   actions: read
   contents: read
+  # Reads the weekly release check's tracking issue for the comment (pairrun-trend.yml).
+  issues: read
 concurrency:
   group: pairrun-report-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
 jobs:
@@ -220,6 +224,34 @@ jobs:
     uses: abhinav077/pairrun/.github/workflows/command.yml@v1
 ```
 
+```yaml
+# .github/workflows/pairrun-trend.yml
+# Every Monday, compares your last release with the default branch, every flow,
+# to catch slow creep no single PR showed. The result goes to one tracking issue.
+name: pairrun trend
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 'The release to compare with (a tag or commit). Default: the latest release.'
+        type: string
+        default: ''
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: pairrun-trend
+jobs:
+  trend:
+    if: github.ref_name == github.event.repository.default_branch
+    uses: abhinav077/pairrun/.github/workflows/trend.yml@v1
+    with:
+      base: ${{ inputs.base }}
+    secrets: inherit
+```
+
 `@v1` is a tag that moves with every 1.x release, so fixes arrive without editing these files; pin a commit SHA instead if you'd rather update by hand.
 
 Measure's inputs are `config`, `mode` (`quick`, `full` or `aa`), `pairs`, `memory`, `all-flows`, `fail-on-regression`, `retention-days`, `cache`, `runs-on` and `timeout-minutes`. Without `pairs`, a full run checks its results after 20, 30 and 40 pairs and stops as soon as the answer is clear, and always 10 minutes before `timeout-minutes` (see [how many pairs](guide/how-it-measures.md#how-many-pairs)). With `cache` on (the default) it keeps package downloads, Playwright's browser and base's build between runs, so a new push to the same PR doesn't build base again; Compose apps use Docker's build cache in GitHub's cache. Both workflows install the pairrun release that matches the `@v1` tag from npm, rather than building pairrun on every run.
@@ -265,6 +297,13 @@ pairrun answers with a 👍 (👀 while a measurement is still running: its repo
 **Notes on the changed lines.** When a problem's likely cause is a line in the PR's diff, the report workflow also leaves a review comment on that line (once; at most 10 lines). When the problem goes away or is dismissed, the note says so. `review_comments: off` in `pairrun.yml` turns them off; `comment: never` does too.
 
 **How often is pairrun wrong?** `pairrun dismissals` reads pairrun's comments on your recent PRs and counts, per kind of problem, how many were shown and how many were dismissed. A kind that people keep dismissing is noise for your app: calibrate again, or leave those files out with `ignore`.
+
+### Slow creep across PRs
+
+A metric can creep up a little with every PR, each time too little to call. pairrun watches for that in two ways, both warn-only:
+
+- **History in the comment.** Each pairrun comment keeps its timing results in a hidden line. When a PR is reported, pairrun reads those lines from the last 20 PRs merged into your default branch and adds up their changes for each flow and metric. When the sum is clearly above zero and at least the metric's threshold, the comment says so: "📈 Slow creep: `browse` LCP +8.1% over the last 12 merged PRs together". The full table is folded below. `history: 0` in `pairrun.yml` turns it off; `history: 50` looks further back.
+- **The weekly release check.** `pairrun-trend.yml` (written by `init`) compares your last release with the default branch every Monday, every flow, in full, and writes the result to one tracking issue, "pairrun: main vs the last release". A new ⛔ gets a comment on the issue, so people watching it hear about it, and every PR comment links the latest result. The last release is GitHub's latest release, else the newest tag; run it by hand with another `base` to compare with any commit. It is one run a week: free on public repositories, about 15 to 30 minutes of a private repository's free minutes.
 
 ### The first PR
 
@@ -357,6 +396,7 @@ It prints `⛔ LCP regression in "browse"`, and lists the swapped image requests
 - [Flows: using your Playwright tests](guide/flows.md)
 - [Settings for real apps](guide/real-apps.md)
 - [Error codes and exit codes](guide/errors.md)
+- [AI coding agents (MCP)](guide/agents.md)
 - [pairrun, Lighthouse CI and perfgate](guide/comparison.md)
 - [Dependabot and Renovate](guide/dependabot.md)
 

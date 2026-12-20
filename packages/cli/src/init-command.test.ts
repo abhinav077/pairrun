@@ -7,7 +7,14 @@ import { parseConfig } from '@pairrun/config';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { detectProject, isDevServer } from './init/detect.js';
-import { calibrateStub, commandStub, measureStub, reportStub, warmStub } from './init/templates.js';
+import {
+  calibrateStub,
+  commandStub,
+  measureStub,
+  reportStub,
+  trendStub,
+  warmStub,
+} from './init/templates.js';
 import { badgeLine, parseInitArgs, runInit, type InitIo } from './init-command.js';
 
 const ROOT = join(import.meta.dirname, '../../..');
@@ -102,6 +109,11 @@ describe('pairrun init', () => {
     // C1b: the warm-up workflow, on pushes to the default branch.
     expect(read(dir, '.github/workflows/pairrun-warm.yml')).toBe(warmStub());
     expect(read(dir, '.github/workflows/pairrun-command.yml')).toBe(commandStub());
+    // §13 J3b: the weekly release check, with issues: write for its tracking issue.
+    expect(read(dir, '.github/workflows/pairrun-trend.yml')).toBe(trendStub());
+    expect(trendStub()).toContain("    - cron: '17 4 * * 1'\n");
+    expect(trendStub()).toContain('  issues: write\n');
+    expect(trendStub('app/pairrun.yml')).toContain('      config: app/pairrun.yml\n');
     expect(warmStub('app/pairrun.yml')).toContain('    with:\n      config: app/pairrun.yml\n');
     expect(JSON.parse(read(dir, '.github/pairrun-badge.json'))).toMatchObject({
       message: 'not calibrated',

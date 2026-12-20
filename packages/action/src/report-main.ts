@@ -20,6 +20,7 @@ import {
   type ReportOutcome,
   type WorkflowRunEvent,
 } from './report-workflow.js';
+import { publishTrend } from './trend.js';
 
 export class GithubApiError extends Error {
   override name = 'GithubApiError';
@@ -229,6 +230,64 @@ export async function firstPrMain(
     );
   }
   return 0;
+}
+
+/**
+ * `node report-main.js trend`: the trend workflow's publish job (spec §13 J3c). Writes the
+ * release check's result to its tracking issue. Needs GITHUB_TOKEN with issues: write.
+ * PAIRRUN_REPORT_FILE is report.json (missing when the measure job left none),
+ * PAIRRUN_TREND_BASE / _BASE_SHA the release, GITHUB_REF_NAME and GITHUB_SHA the branch tip.
+ */
+export async function trendMain(
+  env: NodeJS.ProcessEnv,
+  log: (line: string) => void,
+): Promise<number> {
+  const token = env['GITHUB_TOKEN'];
+  const repo = env['GITHUB_REPOSITORY'];
+  const base = env['PAIRRUN_TREND_BASE'];
+  const baseSha = env['PAIRRUN_TREND_BASE_SHA'];
+  const headSha = env['GITHUB_SHA'];
+  const runId = env['GITHUB_RUN_ID'];
+  if (!token || !repo || !base || !baseSha || !headSha || !runId) {
+    log('::error title=pairrun trend::A variable is missing (GITHUB_TOKEN, PAIRRUN_TREND_BASE…).');
+    return 1;
+  }
+  const file = nonEmpty(env['PAIRRUN_REPORT_FILE']);
+  let report: Uint8Array | undefined;
+  try {
+    report = file === undefined ? undefined : readFileSync(file);
+  } catch {
+    report = undefined;
+  }
+  const serverUrl = env['GITHUB_SERVER_URL'] ?? 'https://github.com';
+  const api = restApi({ apiUrl: env['GITHUB_API_URL'] ?? 'https://api.github.com', token, repo });
+  try {
+    const outcome = await publishTrend(api, {
+      repo,
+      report,
+      base: { ref: base, sha: baseSha },
+      head: { ref: nonEmpty(env['GITHUB_REF_NAME']) ?? 'main', sha: headSha },
+      runUrl: `${serverUrl}/${repo}/actions/runs/${runId}`,
+      now: new Date(),
+    });
+    for (const line of outcome.log) log(line);
+    const url = `${serverUrl}/${repo}/issues/${String(outcome.issue)}`;
+    const summary = env['GITHUB_STEP_SUMMARY'];
+    if (summary !== undefined && summary !== '') {
+      appendFileSync(
+        summary,
+        `### pairrun release check\n\nResult written to [issue #${String(outcome.issue)}](${url}).\n`,
+      );
+    }
+    return 0;
+  } catch (error) {
+    const hint =
+      error instanceof GithubApiError && (error.status === 403 || error.status === 404)
+        ? ' Give the workflow issues: write, or set issue: false.'
+        : '';
+    log(`::error title=pairrun trend::${oneLine(String(error))}.${hint}`);
+    return 1;
+  }
 }
 
 /** The command workflow's step (§13 G8c): the `/pairrun` commands in a new PR comment. */

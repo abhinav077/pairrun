@@ -17,6 +17,8 @@ export const CALIBRATE_STUB_PATH = '.github/workflows/pairrun-calibrate.yml';
 export const WARM_STUB_PATH = '.github/workflows/pairrun-warm.yml';
 /** §13 G8c: the stub that answers `/pairrun` commands in PR comments. */
 export const COMMAND_STUB_PATH = '.github/workflows/pairrun-command.yml';
+/** §13 J3b: the stub of the weekly last-release-vs-main check. */
+export const TREND_STUB_PATH = '.github/workflows/pairrun-trend.yml';
 /** G17: the badge file the calibration PR updates. */
 export const BADGE_PATH = '.github/pairrun-badge.json';
 
@@ -202,6 +204,8 @@ export function reportStub(): string {
     '  statuses: write',
     '  actions: read',
     '  contents: read',
+    "  # Reads the weekly release check's tracking issue for the comment (pairrun-trend.yml).",
+    '  issues: read',
     'concurrency:',
     '  group: pairrun-report-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}',
     'jobs:',
@@ -318,6 +322,44 @@ export function warmStub(configPath = 'pairrun.yml'): string {
     '    # Only the default branch: its caches are the ones every PR can read.',
     '    if: github.ref_name == github.event.repository.default_branch',
     `    uses: abhinav077/pairrun/.github/workflows/warm.yml@${PAIRRUN_REF}`,
+    ...config,
+    '    secrets: inherit',
+    '',
+  ].join('\n');
+}
+
+/**
+ * §13 J3b: every Monday, the last release against the default branch's tip, every flow, in
+ * full; the result goes to one tracking issue. Free on public repositories; on private ones,
+ * one run (about 15 to 30 minutes) a week from the free minutes.
+ */
+export function trendStub(configPath = 'pairrun.yml'): string {
+  const config = configPath === 'pairrun.yml' ? [] : [`      config: ${configPath}`];
+  return [
+    '# .github/workflows/pairrun-trend.yml',
+    '# Every Monday, compares your last release with the default branch, every flow,',
+    '# to catch slow creep no single PR showed. The result goes to one tracking issue.',
+    'name: pairrun trend',
+    'on:',
+    '  schedule:',
+    "    - cron: '17 4 * * 1'",
+    '  workflow_dispatch:',
+    '    inputs:',
+    '      base:',
+    "        description: 'The release to compare with (a tag or commit). Default: the latest release.'",
+    '        type: string',
+    "        default: ''",
+    'permissions:',
+    '  contents: read',
+    '  issues: write',
+    'concurrency:',
+    '  group: pairrun-trend',
+    'jobs:',
+    '  trend:',
+    '    if: github.ref_name == github.event.repository.default_branch',
+    `    uses: abhinav077/pairrun/.github/workflows/trend.yml@${PAIRRUN_REF}`,
+    '    with:',
+    '      base: ${{ inputs.base }}',
     ...config,
     '    secrets: inherit',
     '',

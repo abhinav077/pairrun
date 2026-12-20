@@ -84,6 +84,9 @@ inputs:
   artifact-suffix:
     description: 'Added to the names of the two artifacts this step uploads, for a job that runs pairrun more than once. The report workflow reads only the unsuffixed pairrun-report.'
     default: ''
+  config-from:
+    description: "Whose pairrun.yml to use: base (default, so a PR can't change how it's judged) or pr, for a comparison of two commits you trust, like the weekly last release vs main (§13 J3a). With pr, the first-PR rule (G15) is off."
+    default: ''
   pairrun-version:
     description: "Which pairrun to run: a version from npm like 1.2.3, or source to build this Action's checkout. Default: the npm release matching this Action's version, or the checkout built from source when npm doesn't have it yet."
     default: ''
@@ -118,6 +121,7 @@ runs:
         INPUT_BASE: ${{ inputs.base }}
         INPUT_PR: ${{ inputs.pr }}
         INPUT_MODE: ${{ inputs.mode }}
+        INPUT_CONFIG_FROM: ${{ inputs.config-from }}
         CONFIG: ${{ inputs.config }}
         PR_BASE_REF: ${{ github.base_ref }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -130,6 +134,10 @@ runs:
         case "$INPUT_MODE" in
           ''|quick|full|warm) ;;
           *) echo "::error title=pairrun::The mode input must be quick, full or warm, got \"$INPUT_MODE\"."; exit 1 ;;
+        esac
+        case "$INPUT_CONFIG_FROM" in
+          ''|base|pr) ;;
+          *) echo "::error title=pairrun::The config-from input must be base or pr, got \"$INPUT_CONFIG_FROM\"."; exit 1 ;;
         esac
         echo "pairrun-lock=$(sha256sum "$GITHUB_ACTION_PATH/pnpm-lock.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
         mkdir -p ~/.cache/pairrun-action/builds ~/.cache/pairrun-action/coverage
@@ -176,7 +184,8 @@ runs:
         # G15: base has no pairrun.yml yet, so this PR sets pairrun up: quick mode, unless asked otherwise.
         first_pr=false
         mode="$INPUT_MODE"
-        if ! git cat-file -e "$merge_base:$CONFIG" 2> /dev/null; then
+        # J3a: with config-from pr both commits are trusted and the PR's pairrun.yml is used.
+        if [ "$INPUT_CONFIG_FROM" != pr ] && ! git cat-file -e "$merge_base:$CONFIG" 2> /dev/null; then
           first_pr=true
           mode="${mode:-quick}"
           echo "pairrun: base has no $CONFIG yet, so this PR sets pairrun up: ${mode} mode, with the PR's $CONFIG."
@@ -282,6 +291,7 @@ runs:
         FLOW: ${{ inputs.flow }}
         ALLOW: ${{ inputs.allow }}
         ALL_FLOWS: ${{ inputs.all-flows }}
+        CONFIG_FROM: ${{ inputs.config-from }}
         # I5: pairrun takes this out of its own environment and passes on only app.secrets' names.
         PAIRRUN_SECRETS_JSON: ${{ inputs.secrets }}
       run: |
@@ -322,6 +332,7 @@ runs:
         fi
         if [ "$MEMORY" = false ]; then args+=(--no-memory); fi
         if [ "$ALL_FLOWS" = true ] && [ "${URLS:-}" != true ]; then args+=(--all-flows); fi
+        if [ "$CONFIG_FROM" = pr ] && [ "${URLS:-}" != true ]; then args+=(--config-from pr); fi
         if [ "$CACHE" = true ] && [ "${URLS:-}" != true ]; then
           args+=(--build-cache ~/.cache/pairrun-action/builds --coverage-cache ~/.cache/pairrun-action/coverage)
           if [ "$APP_MODE" = compose ]; then export PAIRRUN_DOCKER_CACHE=gha; fi

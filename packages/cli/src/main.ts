@@ -17,6 +17,7 @@ import { DISMISSALS_USAGE, parseDismissalsArgs, runDismissals } from './dismissa
 import { DOCTOR_USAGE, parseDoctorArgs, runDoctor } from './doctor-command.js';
 import { parseUninstallArgs, runUninstall, UNINSTALL_USAGE } from './uninstall-command.js';
 import { INIT_USAGE, parseInitArgs, runInit, type InitIo } from './init-command.js';
+import { MCP_USAGE, parseMcpArgs, runMcp } from './mcp-command.js';
 import { pairrunVersion } from './version.js';
 import { parseWarmArgs, runWarm, WARM_USAGE } from './warm-command.js';
 
@@ -38,6 +39,8 @@ Commands:
   calibrate-check    whether this repository needs a new calibration
   dismissals         how often each kind of problem was dismissed with
                      /pairrun dismiss on recent PRs
+  mcp                serve pairrun's tools to AI coding agents (Model Context
+                     Protocol, on stdin and stdout)
   warm               build a default-branch commit and record which files each
                      flow loads, so PRs reuse the build and run only the flows
                      they reach
@@ -107,6 +110,13 @@ export async function main(
         return EXIT.pass;
       }
       return await runUninstall(args, io);
+    }
+    if (command === 'mcp') {
+      if (parseMcpArgs(rest) === 'help') {
+        io.stdout(`${MCP_USAGE}\n`);
+        return EXIT.pass;
+      }
+      return await runMcp(io, signal);
     }
     if (command === 'warm') {
       const args = parseWarmArgs(rest);
@@ -178,6 +188,7 @@ function usageFor(command: string | undefined): string {
   if (command === 'doctor') return DOCTOR_USAGE;
   if (command === 'uninstall') return UNINSTALL_USAGE;
   if (command === 'warm') return WARM_USAGE;
+  if (command === 'mcp') return MCP_USAGE;
   if (command === 'dismissals') return DISMISSALS_USAGE;
   return USAGE;
 }

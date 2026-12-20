@@ -178,6 +178,8 @@ class FakeGithub implements GithubApi {
   stopsAfter = 1;
   config: string | undefined = undefined;
   artifacts: { id: number; expired: boolean; created_at: string; zip: Buffer }[] = [];
+  /** What GraphQL answers for the merged PRs (§13 H2). */
+  graphql: unknown = { data: { repository: { pullRequests: { nodes: [] } } } };
 
   withReport(report: unknown): this {
     this.artifacts.push({
@@ -193,6 +195,8 @@ class FakeGithub implements GithubApi {
     this.calls.push({ method, path, ...(body === undefined ? {} : { body }) });
     const ok = (json: unknown): Promise<ApiResponse> => Promise.resolve({ status: 200, json });
     const [route = ''] = path.split('?');
+    if (method === 'POST' && route === '/graphql') return ok(this.graphql);
+    if (method === 'GET' && route === `/repos/${REPO}/issues`) return ok([]);
     if (method === 'GET' && route === `/repos/${REPO}/pulls`) return ok(this.pulls);
     if (method === 'GET' && route === `/repos/${REPO}/pulls/2`) {
       return ok({ number: 2, state: this.prState, head: { sha: this.headNow } });
@@ -338,6 +342,37 @@ describe('the report workflow (M11)', () => {
     );
     // pairrun.yml is read from the default branch, never the PR.
     expect(gh.calls).toContainEqual({ method: 'FILE', path: 'pairrun.yml@main' });
+  });
+
+  it("adds the merged PRs' results up as a second signal, without changing the status (§13 H2–H4)", async () => {
+    const creeping = (pr: number) => ({
+      number: pr,
+      mergedAt: `2026-12-0${String(pr)}T10:00:00Z`,
+      comments: {
+        nodes: [
+          {
+            author: { login: 'github-actions' },
+            body: `<!-- pairrun -->\n<!-- pairrun:data {"v":1,"problems":[],"dismissed":[],"timing":[{"f":"browse","m":"LCP","s":0.03,"lo":0.01,"hi":0.05}]} -->`,
+          },
+        ],
+      },
+    });
+    const gh = new FakeGithub().withReport(resultReport());
+    gh.graphql = {
+      data: { repository: { pullRequests: { nodes: [1, 2, 3, 4].map(creeping) } } },
+    };
+    // History alone never makes a comment worth posting; this repo asks for one every time.
+    gh.config = 'version: 1\napp: { start: x, ready: / }\nflows: [a.ts]\ncomment: always\n';
+    const outcome = await runReport(gh, settings());
+    const body = gh.comments[0]?.body ?? '';
+    expect(body).toContain('📈 **Slow creep:** `browse` LCP +12.7% over the last 4 merged PRs');
+    expect(outcome.status).toEqual({ state: 'success', description: '✅ passed' });
+    expect(outcome.log.join('\n')).toContain('History: 4 of 4 merged PRs had results');
+    // history: 0 in pairrun.yml turns it off.
+    const off = new FakeGithub().withReport(resultReport());
+    off.config = 'version: 1\napp: { start: x, ready: / }\nflows: [a.ts]\nhistory: 0\n';
+    await runReport(off, settings());
+    expect(off.calls.some((c) => c.path === '/graphql')).toBe(false);
   });
 
   it('finds a fork PR by its owner and branch, and checks its head commit', async () => {

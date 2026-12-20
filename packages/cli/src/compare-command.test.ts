@@ -131,6 +131,7 @@ describe('parseCompareArgs', () => {
       keep: false,
       study: DEFAULT_STUDY,
       allFlows: false,
+      configFrom: 'base',
       json: false,
       outDir: '.pairrun',
       privateRepo: false,
@@ -156,6 +157,24 @@ describe('parseCompareArgs', () => {
     expect(
       parseCompareArgs(['--base', 'main', '--all-flows', '--coverage-cache', '/tmp/cov']),
     ).toMatchObject({ allFlows: true, coverageCache: '/tmp/cov' });
+    expect(parseCompareArgs(['--base', 'v1.0.0', '--config-from', 'pr'])).toMatchObject({
+      configFrom: 'pr',
+    });
+    expect(() => parseCompareArgs(['--base', 'main', '--config-from', 'main'])).toThrow(
+      '--config-from must be base or pr',
+    );
+    expect(() =>
+      parseCompareArgs([
+        '--base-url',
+        'http://a',
+        '--pr-url',
+        'http://b',
+        '--flow',
+        'f.ts',
+        '--config-from',
+        'pr',
+      ]),
+    ).toThrow('not both');
     expect(() =>
       parseCompareArgs([
         '--base-url',

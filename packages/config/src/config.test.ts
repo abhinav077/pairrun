@@ -137,6 +137,7 @@ describe('parseConfig: valid files', () => {
       blocking: false,
       commands: 'write',
       reviewComments: true,
+      history: 20,
       ignore: DEFAULT_IGNORE,
       artifacts: {},
       notes: [],
@@ -204,6 +205,7 @@ describe('parseConfig: valid files', () => {
       blocking: true,
       commands: 'write',
       reviewComments: true,
+      history: 20,
       ignore: DEFAULT_IGNORE,
       artifacts: {},
       notes: [],
@@ -238,6 +240,7 @@ describe('parseConfig: valid files', () => {
       blocking: false,
       commands: 'write',
       reviewComments: true,
+      history: 20,
       ignore: DEFAULT_IGNORE,
       artifacts: { retentionDays: 30 },
       notes: [],
@@ -257,6 +260,7 @@ describe('parseConfig: valid files', () => {
       blocking: false,
       commands: 'write',
       reviewComments: true,
+      history: 20,
       ignore: DEFAULT_IGNORE,
       artifacts: {},
       notes: [],
@@ -638,9 +642,19 @@ describe('parseConfig: unknown and missing keys', () => {
     ]);
   });
 
+  it('reads history: merged PRs to add up, 0 to 50 (§13 H2)', () => {
+    const read = (line?: string) =>
+      parseConfig(file(...MINIMAL, ...(line === undefined ? [] : [line])), 'pairrun.yml').history;
+    expect(read()).toBe(20);
+    expect(read('history: 0')).toBe(0);
+    expect(read('history: 50')).toBe(50);
+    expect(problems(file(...MINIMAL, 'history: 51'))).toHaveLength(1);
+    expect(problems(file(...MINIMAL, 'history: lots'))).toHaveLength(1);
+  });
+
   it('lists the known keys when nothing is close', () => {
     expect(problems(file(...MINIMAL, 'colour: blue'))).toEqual([
-      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, noise, calibration, run, comment, blocking, ignore, artifacts, test_id_attribute, commands, review_comments)',
+      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, noise, calibration, run, comment, blocking, ignore, artifacts, test_id_attribute, commands, review_comments, history)',
     ]);
   });
 

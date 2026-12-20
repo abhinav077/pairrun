@@ -30,6 +30,9 @@ import {
 export const CONFIG_FILE = 'pairrun.yml';
 
 /** Everything `pairrun.yml` says, with every default filled in. Plain data, no YAML nodes. */
+/** Merged PRs the comment's history reads back (spec §13 H2). */
+export const DEFAULT_HISTORY = 20;
+
 export interface PairrunConfig {
   readonly version: 1;
   readonly app: AppConfig;
@@ -76,6 +79,11 @@ export interface PairrunConfig {
   readonly commands: 'write' | 'maintain' | 'admin' | 'off';
   /** From `review_comments` (G9): line comments on the changed lines a finding names. Default true. */
   readonly reviewComments: boolean;
+  /**
+   * From `history` (spec §13 H2): how many merged PRs' results the comment adds up as a second
+   * signal, 0 to 50; 0 turns it off. Read from the default branch. Default 20.
+   */
+  readonly history: number;
   /** File patterns whose changes never need a run. Default: Markdown files, docs/, test files. */
   readonly ignore: readonly string[];
   /** From `retention_days`, a whole number from 1 to 90 (I4). */
@@ -272,6 +280,7 @@ const TOP_KEYS = [
   'test_id_attribute',
   'commands',
   'review_comments',
+  'history',
 ] as const;
 const APP_KEYS = [
   'build',
@@ -589,6 +598,7 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
   const blocking = readBlocking(r, top.get('blocking')) ?? false;
   const commands = readCommands(r, top.get('commands')) ?? 'write';
   const reviewComments = readBlocking(r, top.get('review_comments')) ?? true;
+  const history = r.wholeNumber(top.get('history'), 0, 50) ?? DEFAULT_HISTORY;
   const ignore = readIgnore(r, top.get('ignore')) ?? [...DEFAULT_IGNORE];
   const artifacts = readArtifacts(r, top.get('artifacts'));
   const testIdAttribute = readAttributeName(r, top.get('test_id_attribute'));
@@ -608,6 +618,7 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
     blocking,
     commands,
     reviewComments,
+    history,
     ignore,
     artifacts,
     ...(testIdAttribute === undefined ? {} : { testIdAttribute }),

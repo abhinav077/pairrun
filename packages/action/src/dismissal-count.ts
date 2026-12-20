@@ -5,7 +5,7 @@
  * dismissed: a kind people keep dismissing is worth a look.
  */
 
-import { COMMENT_MARKER, DATA_MARKER } from '@pairrun/report';
+import { COMMENT_MARKER, DATA_MARKER, type TimingEntry } from '@pairrun/report';
 
 import { ACTIONS_BOT, type GithubApi } from './report-workflow.js';
 
@@ -18,6 +18,9 @@ interface DataProblem {
 /** The data line of one pairrun comment. */
 export interface CommentData {
   readonly sha?: string;
+  readonly outcome?: string;
+  /** Each timing result's change and interval (§13 H1); missing in comments before M23. */
+  readonly timing?: readonly TimingEntry[];
   readonly problems: readonly DataProblem[];
   readonly dismissed: readonly (DataProblem & { readonly by: string })[];
 }
@@ -38,8 +41,18 @@ export function parseCommentData(body: string): CommentData | undefined {
     const x = p as Partial<DataProblem> | null;
     return typeof x?.id === 'string' && typeof x.kind === 'string' && typeof x.verdict === 'string';
   };
+  const entry = (t: unknown): t is TimingEntry => {
+    const x = t as Partial<TimingEntry> | null;
+    return (
+      typeof x?.f === 'string' &&
+      typeof x.m === 'string' &&
+      [x.s, x.lo, x.hi].every((n) => typeof n === 'number' && Number.isFinite(n))
+    );
+  };
   return {
     ...(typeof d.sha === 'string' ? { sha: d.sha } : {}),
+    ...(typeof d.outcome === 'string' ? { outcome: d.outcome } : {}),
+    ...(Array.isArray(d.timing) ? { timing: (d.timing as unknown[]).filter(entry) } : {}),
     problems: d.problems.filter(problem),
     dismissed: d.dismissed.filter(
       (p): p is DataProblem & { by: string } =>

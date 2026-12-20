@@ -11,3 +11,6 @@ app:
 flows:
   - notes.flow.ts
   - note.flow.ts
+  # The memory check's flow: list → note → list, through the app's own links.
+  - file: browse.flow.ts
+    memory: true

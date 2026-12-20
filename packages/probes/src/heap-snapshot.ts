@@ -15,6 +15,8 @@
  * of the page's data is kept: kinds, names of constructors, functions and properties, sizes.
  */
 
+import type { HeapSamplingSummary } from './profiles.js';
+
 /** No snapshots when the page's used heap is above this before the first one (MB). */
 export const HEAP_SNAPSHOT_MAX_HEAP_MB = 256;
 /** A snapshot whose text is longer than this is dropped (bytes, as UTF-16 code units). */
@@ -38,8 +40,20 @@ export interface RetainerStep {
   /** What it is: `Window`, `(event listener)`, `onResize`, `Array`, `(closure scope)`, `…`. */
   readonly name: string;
   readonly kind: 'object' | 'closure' | 'native' | 'string' | 'internal' | 'gap';
-  /** For a closure: where its code is (mapped by the runner). */
+  /** For a closure: where its code is, as V8 knows it (the runner maps it to `source`). */
   readonly at?: ScriptPosition;
+  /** For a closure: the app's own file and line its code is on. */
+  readonly source?: { readonly file: string; readonly line: number };
+}
+
+/** What a memory evidence run found in one place on one side (§13 F4, D4.2). */
+export interface LeakEvidence {
+  /** Where the memory that stayed alive was allocated (F4). */
+  readonly allocations?: HeapSamplingSummary;
+  /** Objects made between the snapshots and still alive (D4.2): the browser only. */
+  readonly kept?: SnapshotDiff;
+  /** Why a part is missing, in plain sentences. */
+  readonly notes: readonly string[];
 }
 
 /** Objects of one kind made between the snapshots and still alive. */

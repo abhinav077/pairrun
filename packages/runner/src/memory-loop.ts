@@ -19,8 +19,25 @@
  * memory check stops: every other run would hit the same thing.
  */
 
-import { measureHeap, NetworkRecorder, type SettleOptions } from '@pairrun/probes';
-import type { Browser, BrowserContext, Page } from '@playwright/test';
+import {
+  BYTES_PER_MB,
+  diffSnapshots,
+  FunctionLocator,
+  HEAP_SNAPSHOT_MAX_HEAP_MB,
+  HEAP_SNAPSHOT_MAX_TEXT_BYTES,
+  maxObjectId,
+  measureHeap,
+  NetworkRecorder,
+  summarizeHeapSampling,
+  type HeapSamplingSummary,
+  type LeakEvidence,
+  type RetainerStep,
+  type SettleOptions,
+  type SnapshotDiff,
+  type SourceMaps,
+  type V8SamplingHeapProfile,
+} from '@pairrun/probes';
+import type { Browser, BrowserContext, CDPSession, Page } from '@playwright/test';
 
 import { useTestIdAttribute } from './browser.js';
 import type { Flow } from './flow-api.js';
@@ -60,6 +77,21 @@ export interface MemoryRunRecord {
   readonly failure?: RunFailure;
   /** Why the loops couldn't stay in one document. The memory check stops after this run. */
   readonly notLooped?: string;
+  /**
+   * The app's Node processes' heap after each loop (§13 D4.3), MB: the sum over the processes
+   * that answered after every loop. Missing when none did.
+   */
+  readonly serverHeapMb?: readonly number[];
+  /** An evidence run (§13 F4): its readings are never compared. */
+  readonly evidence?: true;
+  /** What an evidence run found: where kept memory was allocated, and what holds it. */
+  readonly leak?: { readonly browser?: LeakEvidence; readonly server?: LeakEvidence };
+}
+
+/** Which evidence an evidence run records (§13 F4, D4.2). */
+export interface MemoryEvidenceWanted {
+  readonly browser: boolean;
+  readonly server: boolean;
 }
 
 /** The memory check of a comparison: which flow, its runs, and why it stopped, if it did. */
@@ -68,6 +100,8 @@ export interface MemoryReport {
   readonly runs: readonly MemoryRunRecord[];
   /** Why the check stopped or didn't run, e.g. "no link on /products/a leads back to /". */
   readonly stopped?: string;
+  /** The evidence runs (§13 F4), base then PR, when growth was suspected. */
+  readonly evidence?: readonly MemoryRunRecord[];
 }
 
 export interface MemoryRunArgs {
@@ -87,7 +121,14 @@ export interface MemoryRunArgs {
   readonly loops?: number;
   readonly strays: StrayErrors;
   readonly signal?: AbortSignal;
+  /** Make it an evidence run (§13 F4): profile what stays, in these places. */
+  readonly evidence?: MemoryEvidenceWanted;
+  /** The side's scripts and source maps, to place the browser's allocating functions. */
+  readonly maps?: SourceMaps;
 }
+
+/** The sampling heap profiler's interval (§13 F4), bytes. */
+export const HEAP_SAMPLING_INTERVAL = 32_768;
 
 /** Thrown inside a run when the loops can't stay in one document. */
 class NotLooped extends Error {}
@@ -151,6 +192,13 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
   const contextOptions = runContextOptions(flow.use, target.url, target.storageState);
   const restoreTestId = useTestIdAttribute(flow.use.testIdAttribute);
   const heapMb: number[] = [];
+  const serverLoops: (Readonly<Record<number, number>> | undefined)[] = [];
+  const wanted = args.evidence;
+  const browserEvidence =
+    wanted?.browser === true
+      ? new BrowserLeakEvidence(new URL(target.url).origin, args.maps)
+      : undefined;
+  let serverLeak: LeakEvidence | undefined;
   let failure: RunFailure | undefined;
   let notLooped: string | undefined;
   let opened: BrowserContext | undefined;
@@ -218,6 +266,19 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
           );
         }
         heapMb.push(await measureHeap(session));
+        serverLoops.push(await target.serverMemory?.heap().catch(() => undefined));
+        if (wanted === undefined) continue;
+        // The evidence (§13 F4, D4.2): what's allocated from here on and stays, and two
+        // snapshots, after loop 2 and after the last.
+        if (loop === 0) {
+          await browserEvidence?.start(session);
+          if (wanted.server) await target.serverMemory?.startSampling().catch(() => undefined);
+        }
+        if (loop === 1) await browserEvidence?.firstSnapshot(session, heapMb[1] ?? 0);
+        if (loop === loops - 1) {
+          await browserEvidence?.finish(session);
+          if (wanted.server) serverLeak = await serverEvidence(target);
+        }
       }
     };
     await Promise.race([body(), limit.promise, interrupted]);
@@ -235,6 +296,15 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
       if (signal?.aborted !== true) await target.afterRun?.();
     }
   }
+  const serverHeapMb = serverReadings(serverLoops);
+  const browserLeak = browserEvidence?.result();
+  const leak =
+    browserLeak === undefined && serverLeak === undefined
+      ? undefined
+      : {
+          ...(browserLeak === undefined ? {} : { browser: browserLeak }),
+          ...(serverLeak === undefined ? {} : { server: serverLeak }),
+        };
   return {
     flow: flow.name,
     side,
@@ -244,5 +314,216 @@ export async function runMemoryOnce(args: MemoryRunArgs): Promise<MemoryRunRecor
     duration: performance.now() - started,
     ...(failure === undefined ? {} : { failure }),
     ...(notLooped === undefined ? {} : { notLooped }),
+    ...(serverHeapMb === undefined ? {} : { serverHeapMb }),
+    ...(wanted === undefined ? {} : { evidence: true as const }),
+    ...(leak === undefined ? {} : { leak }),
   };
+}
+
+/**
+ * A run's server readings (§13 D4.3), MB per loop: the sum over the processes (by pid) that
+ * answered after every loop; undefined when a loop has no reading or no process answered
+ * every time.
+ */
+export function serverReadings(
+  loops: readonly (Readonly<Record<number, number>> | undefined)[],
+): number[] | undefined {
+  if (loops.length === 0 || loops.some((loop) => loop === undefined)) return undefined;
+  const present = loops.map((loop) => new Set(Object.keys(loop ?? {})));
+  const pids = [...(present[0] ?? [])].filter((pid) => present.every((set) => set.has(pid)));
+  if (pids.length === 0) return undefined;
+  return loops.map(
+    (loop) => pids.reduce((sum, pid) => sum + (loop?.[Number(pid)] ?? 0), 0) / BYTES_PER_MB,
+  );
+}
+
+/** The server's allocation sites of an evidence run (F4). Never rejects. */
+async function serverEvidence(target: SideTarget): Promise<LeakEvidence> {
+  const take = target.serverMemory?.takeSampling;
+  if (take === undefined) {
+    return {
+      notes: [
+        "the server's allocation sites need the app's scripts, which only a plain-commands app has on this machine",
+      ],
+    };
+  }
+  const allocations = await take().catch(() => undefined);
+  return allocations === undefined
+    ? { notes: ['no Node process sent its allocations'] }
+    : { allocations, notes: [] };
+}
+
+/** The browser's evidence in an evidence run (§13 F4, D4.2), over the page's DevTools session. */
+class BrowserLeakEvidence {
+  readonly #origin: string;
+  readonly #maps: SourceMaps | undefined;
+  readonly #notes: string[] = [];
+  readonly #scripts = new Map<string, string>();
+  #sampling = false;
+  #firstMaxId: number | undefined;
+  #allocations: HeapSamplingSummary | undefined;
+  #kept: SnapshotDiff | undefined;
+
+  constructor(origin: string, maps: SourceMaps | undefined) {
+    this.#origin = origin;
+    this.#maps = maps;
+  }
+
+  /** After loop 1: sample what's allocated from here on; learn the scripts' addresses. */
+  async start(session: CDPSession): Promise<void> {
+    try {
+      session.on('Debugger.scriptParsed', (event) => {
+        this.#scripts.set(event.scriptId, event.url);
+      });
+      await session.send('Debugger.enable');
+      await session.send('HeapProfiler.startSampling', {
+        samplingInterval: HEAP_SAMPLING_INTERVAL,
+      });
+      this.#sampling = true;
+    } catch {
+      this.#notes.push("the browser's heap profiler didn't start");
+    }
+  }
+
+  /** After loop 2: the first snapshot, of which only the highest object id is kept. */
+  async firstSnapshot(session: CDPSession, heapMb: number): Promise<void> {
+    if (heapMb > HEAP_SNAPSHOT_MAX_HEAP_MB) {
+      this.#notes.push(
+        `no heap snapshots: the page's heap was ${heapMb.toFixed(0)} MB, over the ${String(HEAP_SNAPSHOT_MAX_HEAP_MB)} MB cap`,
+      );
+      return;
+    }
+    const text = await takeSnapshot(session);
+    if (text === undefined) {
+      this.#notes.push(snapshotTooBig());
+      return;
+    }
+    try {
+      this.#firstMaxId = maxObjectId(text);
+    } catch {
+      this.#notes.push("the first heap snapshot couldn't be read");
+    }
+  }
+
+  /** After the last loop: the allocations still alive, and the second snapshot. */
+  async finish(session: CDPSession): Promise<void> {
+    if (this.#sampling) {
+      try {
+        await session.send('HeapProfiler.collectGarbage');
+        const { profile } = (await session.send('HeapProfiler.getSamplingProfile')) as {
+          profile: V8SamplingHeapProfile;
+        };
+        await session.send('HeapProfiler.stopSampling');
+        this.#allocations = await this.#summarize(session, profile);
+      } catch {
+        this.#notes.push("the browser's allocations couldn't be read");
+      }
+    }
+    if (this.#firstMaxId === undefined) return;
+    const text = await takeSnapshot(session);
+    if (text === undefined) {
+      this.#notes.push(snapshotTooBig());
+      return;
+    }
+    try {
+      this.#kept = await this.#placeClosures(diffSnapshots(this.#firstMaxId, text));
+    } catch {
+      this.#notes.push("the second heap snapshot couldn't be read");
+    }
+  }
+
+  result(): LeakEvidence {
+    return {
+      ...(this.#allocations === undefined ? {} : { allocations: this.#allocations }),
+      ...(this.#kept === undefined ? {} : { kept: this.#kept }),
+      notes: this.#notes,
+    };
+  }
+
+  async #summarize(
+    session: CDPSession,
+    profile: V8SamplingHeapProfile,
+  ): Promise<HeapSamplingSummary | undefined> {
+    if (this.#maps === undefined) return undefined;
+    const locator = new FunctionLocator(this.#maps, {
+      isOwnScript: (url) => URL.parse(url)?.origin === this.#origin,
+    });
+    // Where the functions are, so allocating ones get their lines.
+    try {
+      await session.send('Profiler.enable');
+      const coverage = (await session.send('Profiler.getBestEffortCoverage')) as {
+        result: {
+          url: string;
+          functions: { ranges: { startOffset: number; endOffset: number }[] }[];
+        }[];
+      };
+      for (const script of coverage.result) {
+        if (URL.parse(script.url)?.origin !== this.#origin) continue;
+        locator.addRanges(
+          script.url,
+          script.functions.flatMap((fn) => {
+            const range = fn.ranges[0];
+            return range === undefined ? [] : [[range.startOffset, range.endOffset] as const];
+          }),
+        );
+      }
+    } catch {
+      // Functions without lines: sites still have their first line.
+    }
+    return summarizeHeapSampling(profile, locator);
+  }
+
+  /** Each closure on a path gets the app's own file and line. */
+  async #placeClosures(diff: SnapshotDiff): Promise<SnapshotDiff> {
+    const maps = this.#maps;
+    const place = async (step: RetainerStep): Promise<RetainerStep> => {
+      if (step.at === undefined) return step;
+      const { at, ...rest } = step;
+      const url = this.#scripts.get(at.scriptId);
+      if (maps === undefined || url === undefined || URL.parse(url)?.origin !== this.#origin) {
+        return rest;
+      }
+      const frame = await maps.frame(url, at.line, at.column).catch(() => undefined);
+      return frame === undefined
+        ? rest
+        : { ...rest, source: { file: frame.file, line: frame.line } };
+    };
+    const groups = [];
+    for (const group of diff.groups) {
+      if (group.path === undefined) {
+        groups.push(group);
+        continue;
+      }
+      const path: RetainerStep[] = [];
+      for (const step of group.path) path.push(await place(step));
+      groups.push({ ...group, path });
+    }
+    return { ...diff, groups };
+  }
+}
+
+function snapshotTooBig(): string {
+  return `a heap snapshot was over the ${String(HEAP_SNAPSHOT_MAX_TEXT_BYTES / 1024 / 1024)} MB cap, so it was dropped`;
+}
+
+/** A heap snapshot's text; undefined when it passes the cap (D4.2). */
+async function takeSnapshot(session: CDPSession): Promise<string | undefined> {
+  const text = { size: 0, chunks: [] as string[], tooBig: false };
+  const onChunk = (event: { chunk: string }): void => {
+    if (text.tooBig) return;
+    text.size += event.chunk.length;
+    if (text.size > HEAP_SNAPSHOT_MAX_TEXT_BYTES) {
+      text.tooBig = true;
+      text.chunks = [];
+    } else text.chunks.push(event.chunk);
+  };
+  session.on('HeapProfiler.addHeapSnapshotChunk', onChunk);
+  try {
+    await session.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false });
+  } catch {
+    return undefined;
+  } finally {
+    session.off('HeapProfiler.addHeapSnapshotChunk', onChunk);
+  }
+  return text.tooBig ? undefined : text.chunks.join('');
 }

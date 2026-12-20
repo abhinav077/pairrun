@@ -158,6 +158,7 @@ export {
   MAX_PATH_STEPS,
   maxObjectId,
   type KeptGroup,
+  type LeakEvidence,
   type RetainerStep,
   type ScriptPosition,
   type SnapshotDiff,

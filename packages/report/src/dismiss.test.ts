@@ -98,18 +98,31 @@ describe('problem ids (G7a)', () => {
   it('differ between flows, metrics and findings', () => {
     const ids = problems(
       analysisWith({
-        results: [lcp(), lcp({ flow: 'browse' }), lcp({ metric: 'CLS', unit: 'score' })],
+        results: [
+          lcp(),
+          lcp({ flow: 'browse' }),
+          lcp({ metric: 'CLS', unit: 'score' }),
+          lcp({
+            metric: 'Main-thread CPU' as TimingResult['metric'],
+            blocking: false,
+            verdict: 'warning',
+          }),
+        ],
         findings: [nPlusOne, consoleError],
       }),
     ).map(problemId);
-    expect(new Set(ids).size).toBe(5);
+    expect(new Set(ids).size).toBe(6);
     expect(ids.map((id) => id.replace(/-[0-9a-f]{6}$/, ''))).toEqual([
       'lcp',
       'lcp',
       'cls',
       'n-plus-one',
+      'main-thread-cpu',
       'new-error',
     ]);
+    // Every id can be typed in a command.
+    for (const id of ids)
+      expect(parseCommands(`/pairrun dismiss ${id}`)[0]).toMatchObject({ target: id });
   });
 
   it('a target names a problem by id, kind or all', () => {

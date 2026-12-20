@@ -27,7 +27,7 @@ import {
 import { logShiftToPercent } from '@pairrun/stats';
 
 import { problemId, type Dismissal } from './dismiss.js';
-import { findingKey, problems } from './problems.js';
+import { findingKey, metricKind, problems } from './problems.js';
 
 export const COMMENT_MARKER = '<!-- pairrun -->';
 /** At most this many rows in the visible table (G3). */
@@ -625,7 +625,7 @@ function visibleRow(result: MetricResult): Row | undefined {
   const id =
     result.verdict === 'inconclusive'
       ? {}
-      : { key: `timing|${result.flow}|${result.metric}`, kind: result.metric.toLowerCase() };
+      : { key: `timing|${result.flow}|${result.metric}`, kind: metricKind(result.metric) };
   return {
     icon: m.icon,
     order: m.order,

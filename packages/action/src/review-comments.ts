@@ -93,7 +93,7 @@ export function lineComments(
     const icon = (text: string): string => `${level === 'regression' ? '⛔' : '⚠️'} ${text}`;
     const body = [
       `${LINE_MARKER}${key} ${ids.join(',')} -->`,
-      `**pairrun** · likely cause (${CAUSE_LABELS[cause.label]})`,
+      `**pairrun** · ${cause.label === 'likely' ? 'likely cause' : `cause (${CAUSE_LABELS[cause.label]})`}`,
       '',
       ...items.map((i) => `- ${icon(escape(i.text))} · \`${i.id}\``),
       '',

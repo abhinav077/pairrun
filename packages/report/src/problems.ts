@@ -48,7 +48,7 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
       if (r.kind !== 'timing' || r.verdict !== verdict || r.blocking !== blocking) return [];
       const name = blocking ? `${r.metric} regression` : `${r.metric} got slower`;
       const cause = r.cause === undefined ? {} : { cause: r.cause };
-      const id = { key: `timing|${r.flow}|${r.metric}`, kind: r.metric.toLowerCase() };
+      const id = { key: `timing|${r.flow}|${r.metric}`, kind: metricKind(r.metric) };
       if (r.scale === 'diff') {
         return [
           { verdict, text: `${name} in "${r.flow}": +${r.shift.toFixed(3)}`, ...id, ...cause },
@@ -107,6 +107,14 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
     ...failedInPr,
     ...memory,
   ];
+}
+
+/** A timing metric's kind in ids (G7a): lower case, words joined by `-` (`main-thread-cpu`). */
+export function metricKind(metric: string): string {
+  return metric
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
 }
 
 /** A finding's key (G7a): what it is, without its numbers, which change from run to run. */

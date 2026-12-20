@@ -39,7 +39,10 @@ export {
   type CdpSessionLike,
 } from './evidence-recorder.js';
 export {
+  functionLines,
+  hasMap,
   isDependency,
+  lineOf,
   ranLines,
   sourcePath,
   SourceMaps,
@@ -127,3 +130,34 @@ export {
   type PlanSummary,
   type QueryPlans,
 } from './query-plans.js';
+export {
+  FunctionLocator,
+  functionKey,
+  MAX_ALLOCATION_SITES,
+  MAX_CPU_FUNCTIONS,
+  summarizeCpuProfiles,
+  summarizeHeapSampling,
+  type AllocationSite,
+  type CpuFunction,
+  type CpuProfileSummary,
+  type FunctionRanges,
+  type FunctionRef,
+  type HeapSamplingSummary,
+  type LocatedFrame,
+  type V8CallFrame,
+  type V8CpuProfile,
+  type V8SamplingHeapProfile,
+  type V8SamplingNode,
+} from './profiles.js';
+export {
+  diffSnapshots,
+  HEAP_SNAPSHOT_MAX_HEAP_MB,
+  HEAP_SNAPSHOT_MAX_TEXT_BYTES,
+  MAX_KEPT_GROUPS,
+  MAX_PATH_STEPS,
+  maxObjectId,
+  type KeptGroup,
+  type RetainerStep,
+  type ScriptPosition,
+  type SnapshotDiff,
+} from './heap-snapshot.js';

@@ -16,7 +16,14 @@ import { readFile } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { isDependency, sourcePath, SourceMaps, type LoadedScript } from '@pairrun/probes';
+import {
+  functionLines,
+  hasMap,
+  isDependency,
+  sourcePath,
+  SourceMaps,
+  type LoadedScript,
+} from '@pairrun/probes';
 
 import type { RawServerCoverage } from './otel-receiver.js';
 
@@ -175,84 +182,6 @@ export function v8Coverage(scripts: readonly unknown[]): RawServerCoverage {
     else loaded.push(script.url);
   }
   return { pid: 0, scripts: out, loaded };
-}
-
-/**
- * The file and lines one function holds, or undefined when that isn't sure: the script's top
- * level (offset 0), code that maps to no file or to several, a function whose first character
- * isn't the file's own code (a bundler's wrapper), or one that holds the whole file as the
- * script maps it (a module's wrapper: its lines run when the module loads).
- */
-export function functionLines(
-  script: LoadedScript,
-  start: number,
-  end: number,
-  ownPath: string | undefined,
-): { readonly source: string; readonly lines: LineRange } | undefined {
-  if (start <= 0 || end <= start) return undefined;
-  if (!hasMap(script)) {
-    if (ownPath === undefined) return undefined;
-    return { source: ownPath, lines: [lineOf(script, start), lineOf(script, end - 1)] };
-  }
-  const { segments } = script;
-  // The segment the function starts in: the last one at or before it, on its line.
-  const at = lastAtOrBefore(segments, start);
-  const first = at < 0 ? undefined : segments[at];
-  const lineStart = script.lineStarts[lineOf(script, start) - 1] ?? 0;
-  if (first === undefined || first.offset < lineStart || first.source === '') return undefined;
-  const source = first.source;
-  let from = first.line;
-  let to = first.line;
-  for (let i = at + 1; i < segments.length; i++) {
-    const segment = segments[i];
-    if (segment === undefined || segment.offset >= end) break;
-    if (segment.source === '') continue;
-    if (segment.source !== source) return undefined;
-    from = Math.min(from, segment.line);
-    to = Math.max(to, segment.line);
-  }
-  // The file's first and last line as this script maps them.
-  let fileFirst = Infinity;
-  let fileLast = -Infinity;
-  for (const segment of segments) {
-    if (segment.source !== source) continue;
-    fileFirst = Math.min(fileFirst, segment.line);
-    fileLast = Math.max(fileLast, segment.line);
-  }
-  if (from <= fileFirst && to >= fileLast) return undefined;
-  return { source, lines: [from, to] };
-}
-
-function hasMap(script: LoadedScript): boolean {
-  return script.segments.length > 0 || script.sources.length > 0;
-}
-
-/** The 1-based line of a character offset. */
-function lineOf(script: LoadedScript, offset: number): number {
-  const starts = script.lineStarts;
-  let low = 0;
-  let high = starts.length - 1;
-  while (low < high) {
-    const middle = (low + high + 1) >> 1;
-    if ((starts[middle] ?? 0) <= offset) low = middle;
-    else high = middle - 1;
-  }
-  return low + 1;
-}
-
-/** Index of the last segment whose offset is at or before `offset`; −1 when none is. */
-function lastAtOrBefore(segments: LoadedScript['segments'], offset: number): number {
-  let low = 0;
-  let high = segments.length - 1;
-  let found = -1;
-  while (low <= high) {
-    const middle = (low + high) >> 1;
-    if ((segments[middle]?.offset ?? Infinity) <= offset) {
-      found = middle;
-      low = middle + 1;
-    } else high = middle - 1;
-  }
-  return found;
 }
 
 function sortRanges(ranges: LineRange[]): LineRange[] {

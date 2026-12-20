@@ -21,7 +21,8 @@ Commit the new files and open a pull request. The first PR gets a quick result a
 - **Requests and errors** per flow step: new and duplicate requests, N+1 API calls, bigger downloads, large render-blocking files, lost caching, new console errors and exceptions.
 - **Database queries** (Postgres): more queries, N+1 queries and slower queries per step, with the line of your code that sent them (Node apps on `pg`); a query that lost its index shows as a full scan in Postgres's plan.
 - **Server spans** (OpenTelemetry): N+1 queries in other databases (MySQL, SQLite, MongoDB, Redis…) and N+1 calls from your server to other services. Node apps need no setup; apps in other languages send their usual OpenTelemetry traces.
-- **Memory** that grows each time a flow repeats.
+- **Memory** that grows each time a flow repeats, in the browser and on a Node server, with the function that allocated what stayed and what holds it.
+- **The function that got slower** when CPU time grows, from V8's CPU profiles in the browser and on a Node server.
 - **The cause:** the changed line behind each problem, from stack traces, source maps and coverage, or the package a dependency update bumped.
 
 The result is a PR comment and a `pairrun` status, plus the run's summary page, notes on the changed lines, and `pairrun-report.html` with a chart of every run. [How pairrun measures](guide/how-it-measures.md) explains each check.

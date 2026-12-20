@@ -4,6 +4,7 @@ export {
   CONFIG_FILE,
   CONFIG_KEYS,
   ConfigFileError,
+  DEFAULT_HISTORY,
   parseConfig,
   type AppConfig,
   type CalibrationInfo,

@@ -204,6 +204,8 @@ export function reportStub(): string {
     '  statuses: write',
     '  actions: read',
     '  contents: read',
+    "  # Reads the weekly release check's tracking issue for the comment (pairrun-trend.yml).",
+    '  issues: read',
     'concurrency:',
     '  group: pairrun-report-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}',
     'jobs:',

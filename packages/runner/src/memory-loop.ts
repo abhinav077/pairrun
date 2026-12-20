@@ -500,9 +500,16 @@ class BrowserLeakEvidence {
         return rest;
       }
       const frame = await maps.frame(url, at.line, at.column).catch(() => undefined);
-      return frame === undefined
-        ? rest
-        : { ...rest, source: { file: frame.file, line: frame.line } };
+      if (frame === undefined) return rest;
+      // The snapshot has the built code's name (`r`); the source has the developer's.
+      const name = await maps
+        .functionName(url, frame.file, frame.line, step.name)
+        .catch(() => step.name);
+      return {
+        ...rest,
+        name: name === '' ? step.name : name,
+        source: { file: frame.file, line: frame.line },
+      };
     };
     const groups = [];
     for (const group of diff.groups) {

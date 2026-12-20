@@ -112,6 +112,7 @@ export class FunctionLocator {
     const own = this.#ownPath(url);
     let file: string | undefined;
     let line: number | undefined;
+    let name = fn;
     if (hasMap(script)) {
       const frame = await this.#maps.frame(url, line0, column0, fn);
       if (frame === undefined) {
@@ -120,6 +121,8 @@ export class FunctionLocator {
       }
       file = frame.file;
       line = frame.line;
+      // Built code renames functions (`r`) or drops their names: read it from the source.
+      name = await this.#maps.functionName(url, file, line, fn);
     } else {
       if (own === undefined) {
         const pkg = packageOf(sourcePath(url));
@@ -129,7 +132,7 @@ export class FunctionLocator {
       line = line0 + 1;
     }
     const lines = this.#lines(script, url, offset, own, file);
-    return { kind: 'own', file, line, fn, ...(lines === undefined ? {} : { lines }) };
+    return { kind: 'own', file, line, fn: name, ...(lines === undefined ? {} : { lines }) };
   }
 
   /** The lines the function at `offset` holds: the innermost coverage range around it. */

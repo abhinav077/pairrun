@@ -113,6 +113,51 @@ describe('FunctionLocator', () => {
   });
 });
 
+describe('names from the source (§13 F3, F4)', () => {
+  // A minified bundle: `r` is the app's sortByRecency (line 3), `function(){}` its onResize (line 7).
+  const source = [
+    "'use client';", // 1
+    '', // 2
+    'function sortByRecency(ids: number[]): number[] {', // 3
+    '  return ids;', // 4
+    '}', // 5
+    'export function Gallery() {', // 6
+    '  const onResize = () => {', // 7
+    '  };', // 8
+    '  useEffect(() => {', // 9
+    '  });', // 10
+    '}', // 11
+  ].join('\n');
+  const url = 'http://localhost:3001/chunk.js';
+  const script = (content: boolean): string => {
+    const map = JSON.stringify({
+      version: 3,
+      sources: ['webpack://_N_E/./src/Gallery.tsx'],
+      ...(content ? { sourcesContent: [source] } : {}),
+      names: [],
+      // Line 1: column 0 → line 3; column 14 → line 7; column 28 → line 9.
+      mappings: 'AAEA,cAIA,cAEA',
+    });
+    return `function r(e){}function(){}(()=>{})\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(map).toString('base64')}`;
+  };
+  const locate = async (content: boolean, column: number, name: string) => {
+    const maps = new SourceMaps((u) => Promise.resolve(u === url ? script(content) : undefined));
+    const locator = new FunctionLocator(maps, { isOwnScript: (u) => u.startsWith(url) });
+    return locator.locate({ functionName: name, url, lineNumber: 0, columnNumber: column });
+  };
+
+  it("reads a built function's name from the line it starts on", async () => {
+    expect(await locate(true, 0, 'r')).toMatchObject({ line: 3, fn: 'sortByRecency' });
+    expect(await locate(true, 14, '')).toMatchObject({ line: 7, fn: 'onResize' });
+    // An anonymous callback stays anonymous; a built name the source doesn't have is dropped.
+    expect(await locate(true, 28, 'r')).toMatchObject({ line: 9, fn: '' });
+  });
+
+  it("keeps V8's name when the map has no source text", async () => {
+    expect(await locate(false, 0, 'r')).toMatchObject({ line: 3, fn: 'r' });
+  });
+});
+
 describe('summarizeCpuProfiles (F3)', () => {
   // root → sortAll → list → score (hot), list → lodash; (idle) beside them.
   const profile: V8CpuProfile = {

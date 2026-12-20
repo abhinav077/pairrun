@@ -38,6 +38,8 @@ export interface LoadedScript {
   readonly sources: readonly string[];
   /** The npm packages whose code is in the map (F10). */
   readonly packages?: readonly string[];
+  /** The app's own files' text, from the map's `sourcesContent`, by path. */
+  readonly contents?: ReadonlyMap<string, string>;
 }
 
 /** A V8 coverage range: character offsets and how often that code ran. */
@@ -96,6 +98,23 @@ export class SourceMaps {
       column: segment.column + 1,
       ...(fn === undefined || fn === '' ? {} : { fn }),
     };
+  }
+
+  /**
+   * A function's name as the developer wrote it (§13 F3, F4): built code renames functions or
+   * drops their names, so the name is read from the original line the function starts on
+   * (`function sortByRecency(`, `const onResize = () =>`). Without that line's text, the name
+   * V8 gave; with it, V8's name only when the line has it too, else `''`.
+   */
+  async functionName(url: string, file: string, line: number, runtime: string): Promise<string> {
+    const script = await this.load(url);
+    const text = script?.contents?.get(file)?.split('\n')[line - 1];
+    if (text === undefined) return runtime;
+    const declared = declaredName(text);
+    if (declared !== undefined) return declared;
+    return runtime !== '' && new RegExp(`(^|[^\\w$])${escapeRegExp(runtime)}([^\\w$]|$)`).test(text)
+      ? runtime
+      : '';
   }
 
   /** The npm package whose code is at a 0-based line and column (F10), if the map says. */
@@ -177,7 +196,17 @@ function appSegments(
   }
   const own = kinds.flatMap((kind) => (kind.own === undefined ? [] : [kind.own]));
   const packages = kinds.flatMap((kind) => (kind.pkg === undefined ? [] : [kind.pkg]));
-  return { segments, sources: [...new Set(own)], packages: [...new Set(packages)].sort() };
+  const contents = new Map<string, string>();
+  for (const [index, kind] of kinds.entries()) {
+    const text = map.sourcesContent?.[index];
+    if (kind.own !== undefined && typeof text === 'string') contents.set(kind.own, text);
+  }
+  return {
+    segments,
+    sources: [...new Set(own)],
+    packages: [...new Set(packages)].sort(),
+    ...(contents.size === 0 ? {} : { contents }),
+  };
 }
 
 /**
@@ -405,4 +434,44 @@ function lastAtOrBefore(segments: LoadedScript['segments'], offset: number): num
     } else high = middle - 1;
   }
   return found;
+}
+
+/** Words that look like a name before `(` but start a statement. */
+const KEYWORDS = new Set([
+  'if',
+  'for',
+  'while',
+  'switch',
+  'catch',
+  'function',
+  'return',
+  'with',
+  'await',
+  'typeof',
+  'new',
+]);
+
+const NAME = '[A-Za-z_$][\\w$]*';
+/** `function name(`, `function* name<T>(`. */
+const FUNCTION_DECLARATION = new RegExp(`\\bfunction\\s*\\*?\\s*(${NAME})\\s*[<(]`);
+/** `name = (`, `name: async function`, `name = x =>`, `name = async <T>(`. */
+const ASSIGNED = new RegExp(
+  `(${NAME})\\s*(?::\\s*[^=]*?)?[:=]\\s*(?:async\\s*)?(?:function\\b|<[^>]*>\\s*\\(|\\(|${NAME}\\s*=>)`,
+);
+/** A method: `name(…) {`, `async name(…): T {`, `get name() {`. */
+const METHOD = new RegExp(
+  `^\\s*(?:(?:public|private|protected|static|async|get|set|override)\\s+)*\\*?\\s*(${NAME})\\s*(?:<[^>]*>)?\\([^)]*\\)\\s*(?::[^{]*)?\\{`,
+);
+
+/** The name a line of source code declares a function under, if it does. */
+export function declaredName(line: string): string | undefined {
+  for (const pattern of [FUNCTION_DECLARATION, ASSIGNED, METHOD]) {
+    const name = pattern.exec(line)?.[1];
+    if (name !== undefined && !KEYWORDS.has(name)) return name;
+  }
+  return undefined;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

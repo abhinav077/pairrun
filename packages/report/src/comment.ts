@@ -1116,7 +1116,7 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
   }
   if (ran && analysis.mode !== 'quick' && (analysis.diagnostics ?? []).length > 0) {
     lines.push(
-      'The diagnostic runs also recorded CPU profiles (a sample every 250 µs, browser and Node server). A function counts as slower when both PR runs spent more time in it than both base runs, by at least 5 ms and 20%; it explains a CPU result but never decides one.',
+      "The diagnostic runs also recorded CPU profiles (a sample every 250 µs, browser and Node server). A function counts as slower when both PR runs spent more time in it than both base runs, by at least 5 ms and 20%; it explains a CPU result but never decides one. Those runs record coverage too, which keeps V8 from optimizing, so a function's times there are larger than in the timed runs: compare base's with the PR's.",
     );
   }
   if (hasQueries(analysis)) {

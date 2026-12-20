@@ -93,7 +93,10 @@ jobs:
           base="$INPUT_BASE"
           from="the base input"
           if [ -z "$base" ]; then
-            base=$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2> /dev/null || true)
+            # Only on success: on a 404 (no release yet) gh still prints the error's body.
+            if tag=$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2> /dev/null); then
+              base="$tag"
+            fi
             from="GitHub's latest release"
           fi
           if [ -z "$base" ]; then

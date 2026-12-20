@@ -668,9 +668,11 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
     });
   }
 
-  // ---------------------------------------------------------------- server coverage (B6h)
-  // pairrun asks, through a long poll on the receiver, to start or take V8's function
-  // coverage around a diagnostic run. Only when PAIRRUN_COVERAGE is set.
+  // ---------------------------------------------------------------- control channel
+  // pairrun asks, through a long poll on the receiver: to start or take V8's function coverage
+  // around a diagnostic run, with a CPU profile (B6h, F3); for the heap after garbage
+  // collection (D4.3); to start or take a sampling heap profile (F4). Only when
+  // PAIRRUN_CONTROL is set.
   function watchCoverage() {
     var inspector;
     var session;
@@ -681,12 +683,16 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
     } catch (e) {
       return;
     }
+    // The callback runs on the next turn: a second post from inside a callback (two garbage
+    // collections in a row) never completes and keeps the process from ending (found in M24).
     function post(method, params, callback) {
       try {
         session.post(method, params || {}, function (error, result) {
-          try {
-            callback(error, result);
-          } catch (e) {}
+          setImmediate(function () {
+            try {
+              callback(error, result);
+            } catch (e) {}
+          });
         });
       } catch (e) {
         callback(e);
@@ -707,7 +713,68 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
         if (ran.length > 0) scripts.push({ url: script.url, ran: ran });
         else loaded.push(script.url);
       }
-      return JSON.stringify({ pid: process.pid, scripts: scripts, loaded: loaded });
+      return { pid: process.pid, scripts: scripts, loaded: loaded };
+    }
+    var profiling = false;
+    function collect(done) {
+      post('HeapProfiler.collectGarbage', {}, function () {
+        post('HeapProfiler.collectGarbage', {}, function () { done(); });
+      });
+    }
+    function answer(fields) {
+      fields.pid = process.pid;
+      var body;
+      try {
+        body = JSON.stringify(fields);
+      } catch (e) {
+        body = JSON.stringify({ pid: process.pid, reply: fields.reply });
+      }
+      send('/pairrun/v1/coverage', body, poll);
+    }
+    function frameOf(callFrame) {
+      return { functionName: callFrame.functionName, url: callFrame.url, lineNumber: callFrame.lineNumber, columnNumber: callFrame.columnNumber };
+    }
+    // F3: V8's profile with each node's sample count; the samples list stays here.
+    function cpuProfile(profile) {
+      var hits = {};
+      var samples = profile.samples || [];
+      for (var i = 0; i < samples.length; i++) hits[samples[i]] = (hits[samples[i]] || 0) + 1;
+      var nodes = [];
+      for (var j = 0; j < profile.nodes.length; j++) {
+        var node = profile.nodes[j];
+        nodes.push({ id: node.id, callFrame: frameOf(node.callFrame), hitCount: samples.length > 0 ? hits[node.id] || 0 : node.hitCount || 0, children: node.children || [] });
+      }
+      return { startTime: profile.startTime, endTime: profile.endTime, nodes: nodes };
+    }
+    // F4: the sampling heap profile without the branches that hold nothing alive.
+    function liveTree(node) {
+      var children = [];
+      var bytes = node.selfSize || 0;
+      var list = node.children || [];
+      for (var i = 0; i < list.length; i++) {
+        var child = liveTree(list[i]);
+        if (child) {
+          children.push(child);
+          bytes += child.bytes;
+        }
+      }
+      if (bytes === 0) return null;
+      return { callFrame: frameOf(node.callFrame), selfSize: node.selfSize || 0, children: children, bytes: bytes };
+    }
+    function functionRanges(coverage) {
+      var scripts = [];
+      var list = (coverage && coverage.result) || [];
+      for (var i = 0; i < list.length; i++) {
+        var script = list[i];
+        if (typeof script.url !== 'string' || script.url.slice(0, 7) !== 'file://' || script.url.indexOf('/node_modules/') !== -1 || script.url === url.pathToFileURL(self).href) continue;
+        var ranges = [];
+        for (var j = 0; j < script.functions.length; j++) {
+          var range = script.functions[j].ranges[0];
+          if (range) ranges.push([range.startOffset, range.endOffset]);
+        }
+        if (ranges.length > 0) scripts.push({ url: script.url, ranges: ranges });
+      }
+      return scripts;
     }
     function poll() {
       try {
@@ -720,21 +787,80 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
             response.setEncoding('utf8');
             response.on('data', function (chunk) { text += chunk; });
             response.on('end', function () {
-              var command;
+              var message;
               try {
-                command = JSON.parse(text).command;
+                message = JSON.parse(text) || {};
               } catch (e) {
-                command = undefined;
+                message = {};
               }
+              var command = message.command;
               if (command === 'start') {
                 post('Profiler.enable', {}, function () {
-                  post('Profiler.startPreciseCoverage', { callCount: true, detailed: false }, function () { poll(); });
+                  post('Profiler.startPreciseCoverage', { callCount: true, detailed: false }, function () {
+                    if (!message.profile) return poll();
+                    // F3: a CPU profile alongside, sampled every 250 µs.
+                    post('Profiler.setSamplingInterval', { interval: 250 }, function () {
+                      post('Profiler.start', {}, function (error) {
+                        profiling = !error;
+                        poll();
+                      });
+                    });
+                  });
                 });
               } else if (command === 'take') {
                 post('Profiler.takePreciseCoverage', {}, function (error, result) {
-                  var body = error ? JSON.stringify({ pid: process.pid, scripts: [], loaded: [] }) : report(result);
-                  post('Profiler.stopPreciseCoverage', {}, function () {
-                    send('/pairrun/v1/coverage', body, poll);
+                  var body = error ? { pid: process.pid, scripts: [], loaded: [] } : report(result);
+                  var finish = function () {
+                    post('Profiler.stopPreciseCoverage', {}, function () {
+                      send('/pairrun/v1/coverage', JSON.stringify(body), poll);
+                    });
+                  };
+                  if (!profiling) return finish();
+                  profiling = false;
+                  post('Profiler.stop', {}, function (stopError, stopped) {
+                    if (!stopError && stopped && stopped.profile) {
+                      try {
+                        body.profile = cpuProfile(stopped.profile);
+                      } catch (e) {}
+                    }
+                    finish();
+                  });
+                });
+              } else if (command === 'heap') {
+                collect(function () {
+                  var bytes;
+                  try {
+                    bytes = v8 ? v8.getHeapStatistics().used_heap_size : process.memoryUsage().heapUsed;
+                  } catch (e) {
+                    bytes = undefined;
+                  }
+                  answer({ reply: 'heap', bytes: bytes });
+                });
+              } else if (command === 'heap-sampling-start') {
+                post('HeapProfiler.enable', {}, function () {
+                  collect(function () {
+                    post('HeapProfiler.startSampling', { samplingInterval: 32768 }, function () {
+                      answer({ reply: 'heap-sampling-start' });
+                    });
+                  });
+                });
+              } else if (command === 'heap-sampling-take') {
+                collect(function () {
+                  post('HeapProfiler.getSamplingProfile', {}, function (error, result) {
+                    var profile;
+                    try {
+                      profile = !error && result && result.profile ? { head: liveTree(result.profile.head) || { callFrame: {}, selfSize: 0 } } : undefined;
+                    } catch (e) {
+                      profile = undefined;
+                    }
+                    post('HeapProfiler.stopSampling', {}, function () {
+                      // Where the app's functions are, so pairrun can place the ones that allocated.
+                      post('Profiler.enable', {}, function () {
+                        post('Profiler.getBestEffortCoverage', {}, function (coverageError, coverage) {
+                          answer({ reply: 'heap-sampling-take', profile: profile, scripts: coverageError ? [] : functionRanges(coverage) });
+                        });
+                      });
+                    });
                   });
                 });
               } else later();
@@ -771,7 +897,7 @@ export const QUERY_SOURCE_PRELOAD = String.raw`'use strict';
       var timer = setInterval(flush, 100);
       if (timer.unref) timer.unref();
     } catch (e) {}
-    if (process.env.PAIRRUN_COVERAGE === '1') watchCoverage();
+    if (process.env.PAIRRUN_CONTROL === '1') watchCoverage();
   }
 
   // The app's own pg, found from its folder, and any pg (or other driver) loaded later.

@@ -328,6 +328,62 @@ describe('OtelReceiver', () => {
     });
     expect(await taking).toEqual([report]);
   });
+
+  it('asks for a CPU profile with the coverage, and collects every answer to a question', async () => {
+    const receiver = await start();
+    const poll = (pid: number): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port: receiver.port,
+            path: COVERAGE_PATH,
+            headers: { 'x-pairrun-pid': String(pid) },
+          },
+          (res) => {
+            let text = '';
+            res.on('data', (c: Buffer) => (text += c.toString()));
+            res.on('end', () => {
+              resolve(text);
+            });
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+    const waitFor = async (n: number): Promise<void> => {
+      while (receiver.coverageClients < n) await new Promise((r) => setTimeout(r, 5));
+    };
+    // Nobody listening: no answers, at once.
+    expect(await receiver.ask('heap', 50)).toEqual([]);
+    let first = poll(1);
+    await waitFor(1);
+    const started = receiver.coverage('start', 300, { profile: true });
+    expect(JSON.parse(await first)).toEqual({ command: 'start', profile: true });
+    await started;
+    // Two processes: both are asked, and both answers come back; others are ignored.
+    first = poll(1);
+    const second = poll(2);
+    await waitFor(2);
+    const asking = receiver.ask('heap', 1000);
+    expect(JSON.parse(await first)).toEqual({ command: 'heap' });
+    expect(JSON.parse(await second)).toEqual({ command: 'heap' });
+    const send = (answer: object): Promise<unknown> =>
+      post(receiver.port, COVERAGE_PATH, JSON.stringify(answer), {
+        'content-type': 'application/json',
+      });
+    await send({ pid: 1, reply: 'heap-sampling-take' });
+    await send({ pid: 1, reply: 'heap', bytes: 1000 });
+    await send({ pid: 2, reply: 'heap', bytes: 2000 });
+    expect(await asking).toEqual([
+      { pid: 1, reply: 'heap', bytes: 1000 },
+      { pid: 2, reply: 'heap', bytes: 2000 },
+    ]);
+    // A process that doesn't answer is left out after the wait.
+    void poll(3);
+    await waitFor(1);
+    expect(await receiver.ask('heap', 50)).toEqual([]);
+  });
 });
 
 describe('grpcMessages', () => {
@@ -346,6 +402,7 @@ describe('otelEnvironment', () => {
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'http://host.docker.internal:4318/v1/traces',
       OTEL_TRACES_SAMPLER: 'always_on',
       PAIRRUN_OTEL_URL: 'http://host.docker.internal:4318',
+      PAIRRUN_CONTROL: '1',
     });
   });
 });

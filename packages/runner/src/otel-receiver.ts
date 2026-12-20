@@ -32,6 +32,8 @@ import {
   spansToRun,
   type SpanRun,
   type SpanRunOptions,
+  type V8CpuProfile,
+  type V8SamplingHeapProfile,
 } from '@pairrun/probes';
 
 /** Largest request body taken. */
@@ -74,6 +76,29 @@ export interface RawServerCoverage {
   }[];
   /** App scripts that were loaded, whether or not anything in them ran. */
   readonly loaded: readonly string[];
+  /**
+   * The run's CPU profile (F3), when `start` asked for one: V8's nodes with their sample counts
+   * (the samples list itself is dropped in the app's process).
+   */
+  readonly profile?: V8CpuProfile;
+}
+
+/** Commands of the control channel that every process answers (§13 D4.3, F4). */
+export type ControlQuestion = 'heap' | 'heap-sampling-start' | 'heap-sampling-take';
+
+/** What a process answered: its pid and the command's own fields. */
+export interface ControlAnswer {
+  readonly pid: number;
+  readonly reply: ControlQuestion;
+  /** `heap`: the used JS heap after garbage collection, bytes. */
+  readonly bytes?: number;
+  /** `heap-sampling-take`: the live samples' tree. */
+  readonly profile?: V8SamplingHeapProfile;
+  /** `heap-sampling-take`: the function ranges of the app's scripts, to place functions. */
+  readonly scripts?: readonly {
+    readonly url: string;
+    readonly ranges: readonly (readonly [number, number])[];
+  }[];
 }
 
 /** Records one run's spans. Made by OtelReceiver.beginRun(). */
@@ -115,6 +140,12 @@ export class OtelReceiver {
   #appHosts: string[] = [];
   readonly #pollers = new Set<Poller>();
   #coverageWaiters: ((coverage: RawServerCoverage) => void)[] = [];
+  #answerWaiters: ((answer: ControlAnswer) => void)[] = [];
+  /**
+   * The processes the control channel knows: each one that started listening, until one fails
+   * to answer. A question waits (a little) for all of them to be listening again.
+   */
+  readonly #known = new Set<number>();
   /** Open connections, closed by close(). */
   readonly #sockets: Set<Socket>;
 
@@ -257,7 +288,11 @@ export class OtelReceiver {
    * `take`, resolves with what each sent back within `timeoutMs`; for `start`, once each has
    * been told.
    */
-  async coverage(command: 'start' | 'take', timeoutMs = 2000): Promise<RawServerCoverage[]> {
+  async coverage(
+    command: 'start' | 'take',
+    timeoutMs = 2000,
+    options: { readonly profile?: boolean } = {},
+  ): Promise<RawServerCoverage[]> {
     const pollers = [...this.#pollers];
     this.#pollers.clear();
     if (pollers.length === 0) return [];
@@ -281,7 +316,9 @@ export class OtelReceiver {
     for (const poller of pollers) {
       try {
         poller.response.writeHead(200, { 'content-type': 'application/json' });
-        poller.response.end(JSON.stringify({ command }));
+        poller.response.end(
+          JSON.stringify(options.profile === true ? { command, profile: true } : { command }),
+        );
       } catch {
         // That process has gone.
       }
@@ -293,6 +330,48 @@ export class OtelReceiver {
     }
     this.#coverageWaiters = [];
     return results;
+  }
+
+  /**
+   * Asks every preloaded process on the control channel and resolves with each one's answer
+   * within `timeoutMs` (§13 D4.3, F4). Waits up to a second first for as many processes as
+   * answered last time to be listening again. Never rejects.
+   */
+  async ask(question: ControlQuestion, timeoutMs = 2000): Promise<ControlAnswer[]> {
+    await this.#waitForPollers(this.#known.size, 1000);
+    const pollers = [...this.#pollers];
+    this.#pollers.clear();
+    if (pollers.length === 0) {
+      this.#known.clear();
+      return [];
+    }
+    const answers: ControlAnswer[] = [];
+    const done = new Promise<void>((resolve) => {
+      let left = pollers.length;
+      const timer = setTimeout(resolve, timeoutMs);
+      timer.unref();
+      this.#answerWaiters.push((answer) => {
+        if (answer.reply !== question) return;
+        answers.push(answer);
+        if (--left === 0) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    for (const poller of pollers) {
+      try {
+        poller.response.writeHead(200, { 'content-type': 'application/json' });
+        poller.response.end(JSON.stringify({ command: question }));
+      } catch {
+        // That process has gone.
+      }
+    }
+    await done;
+    this.#answerWaiters = [];
+    this.#known.clear();
+    for (const answer of answers) this.#known.add(answer.pid);
+    return answers;
   }
 
   async close(): Promise<void> {
@@ -347,6 +426,7 @@ export class OtelReceiver {
       const pid = Number(request.headers['x-pairrun-pid'] ?? 0);
       const poller: Poller = { response, pid };
       this.#pollers.add(poller);
+      this.#known.add(pid);
       request.on('close', () => this.#pollers.delete(poller));
       return;
     }
@@ -372,8 +452,12 @@ export class OtelReceiver {
         }
         if (path === COVERAGE_PATH) {
           try {
-            const coverage = JSON.parse(body.toString('utf8')) as RawServerCoverage;
-            for (const waiter of this.#coverageWaiters) waiter(coverage);
+            const sent = JSON.parse(body.toString('utf8')) as unknown;
+            if (typeof (sent as Partial<ControlAnswer>).reply === 'string') {
+              for (const waiter of this.#answerWaiters) waiter(sent as ControlAnswer);
+            } else {
+              for (const waiter of this.#coverageWaiters) waiter(sent as RawServerCoverage);
+            }
           } catch {
             // A broken report is no report.
           }
@@ -519,5 +603,7 @@ export function otelEnvironment(host: string, port: number): Record<string, stri
     OTEL_LOGS_EXPORTER: 'none',
     OTEL_SDK_DISABLED: 'false',
     [OTEL_URL_ENV]: base,
+    // The preload's control channel (B6h, D4.3, F3, F4): coverage, profiles, the heap.
+    PAIRRUN_CONTROL: '1',
   };
 }

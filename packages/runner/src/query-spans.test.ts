@@ -114,6 +114,21 @@ const until = Date.now() + Number(process.env.BUSY_MS || 1500);
 const timer = setInterval(() => { work(1000); if (Date.now() > until) clearInterval(timer); }, 10);
 `,
   );
+  // Keeps 1,000 arrays of 1,000 numbers per tick while LEAK is set: memory that stays.
+  write(
+    join(app, 'leaky.js'),
+    `'use strict';
+const kept = [];
+function keep() { kept.push(new Array(1000).fill(kept.length)); }
+function spin(ms) { const end = Date.now() + ms; let x = 0; while (Date.now() < end) x += Math.sqrt(x + 1); return x; }
+const until = Date.now() + Number(process.env.BUSY_MS || 1500);
+const timer = setInterval(() => {
+  if (process.env.LEAK === '1') for (let i = 0; i < 20; i++) keep();
+  spin(5);
+  if (Date.now() > until) clearInterval(timer);
+}, 10);
+`,
+  );
 });
 
 afterAll(() => {
@@ -211,7 +226,7 @@ describe('server coverage channel (B6h)', () => {
     const r = await receiver();
     const child = run(process.execPath, ['busy.js'], {
       cwd: app,
-      env: env(r, { PAIRRUN_COVERAGE: '1', BUSY_MS: '3000' }),
+      env: env(r, { PAIRRUN_CONTROL: '1', BUSY_MS: '3000' }),
     });
     const until = Date.now() + 2000;
     while (r.coverageClients === 0 && Date.now() < until)
@@ -229,4 +244,49 @@ describe('server coverage channel (B6h)', () => {
     expect(busy?.ran.some(([from]) => from === 0 || from === text.indexOf('(n)') - 4)).toBe(true);
     await child;
   }, 15_000);
+
+  it('profiles the CPU with the coverage, reads the heap and samples what stays (F3, D4.3, F4)', async () => {
+    const r = await receiver();
+    const child = run(process.execPath, ['leaky.js'], {
+      cwd: app,
+      env: env(r, { PAIRRUN_CONTROL: '1', BUSY_MS: '4000', LEAK: '1' }),
+    });
+    const until = Date.now() + 2000;
+    while (r.coverageClients === 0 && Date.now() < until)
+      await new Promise((s) => setTimeout(s, 10));
+    const leaky = pathToFileURL(join(app, 'leaky.js')).href;
+
+    await r.coverage('start', 2000, { profile: true });
+    await new Promise((s) => setTimeout(s, 300));
+    const [report] = await r.coverage('take');
+    const nodes = report?.profile?.nodes ?? [];
+    const spin = nodes.filter(
+      (n) => n.callFrame.functionName === 'spin' && n.callFrame.url === leaky,
+    );
+    expect(spin.reduce((sum, n) => sum + (n.hitCount ?? 0), 0)).toBeGreaterThan(50);
+
+    const before = await r.ask('heap');
+    expect(before).toEqual([
+      { pid: expect.any(Number) as number, reply: 'heap', bytes: expect.any(Number) as number },
+    ]);
+    expect(await r.ask('heap-sampling-start')).toHaveLength(1);
+    await new Promise((s) => setTimeout(s, 400));
+    const after = await r.ask('heap');
+    expect((after[0]?.bytes ?? 0) - (before[0]?.bytes ?? 0)).toBeGreaterThan(1_000_000);
+    const [taken] = await r.ask('heap-sampling-take', 5000);
+    // keep() allocated what stays; the app's own script comes with its function ranges.
+    const sites: string[] = [];
+    const walk = (node: {
+      callFrame: { functionName?: string };
+      selfSize: number;
+      children?: readonly unknown[];
+    }): void => {
+      if (node.selfSize > 0) sites.push(node.callFrame.functionName ?? '');
+      for (const c of node.children ?? []) walk(c as typeof node);
+    };
+    if (taken?.profile !== undefined) walk(taken.profile.head);
+    expect(sites).toContain('keep');
+    expect(taken?.scripts?.find((s) => s.url === leaky)?.ranges.length).toBeGreaterThan(2);
+    await child;
+  }, 20_000);
 });

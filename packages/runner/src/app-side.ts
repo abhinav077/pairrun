@@ -983,7 +983,7 @@ export class AppSide {
     const receiver = this.#otel;
     if (receiver === undefined) return {};
     // Plain commands run from the checkout, so their server coverage can be mapped (B6h).
-    return { ...otelEnvironment(this.#otelHost, receiver.port), PAIRRUN_COVERAGE: '1' };
+    return otelEnvironment(this.#otelHost, receiver.port);
   }
 
   /**

@@ -14,6 +14,14 @@ export interface Problem {
   readonly text: string;
   /** The changed line it most likely came from (F2, F6), when known. */
   readonly cause?: Cause;
+  /**
+   * What it is, the same from one push to the next (spec §13 G7a): `timing|<flow>|<metric>`,
+   * `finding|<type>|<flow>|<step>|<errorKind>|<system>|<subject>`, `failed|<flow>`,
+   * `memory|<flow>`, or `app` for the PR's app failing (never dismissed).
+   */
+  readonly key: string;
+  /** The word a dismissal can name: `lcp`, `n-plus-one`, `flow-failed`, `memory`… (G7a). */
+  readonly kind: string;
 }
 
 /**
@@ -25,6 +33,8 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
     return [
       {
         verdict: 'regression',
+        key: 'app',
+        kind: 'app',
         text: `The PR's app failed (${analysis.appFailure.stage}): ${analysis.appFailure.message}`,
       },
     ];
@@ -38,8 +48,11 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
       if (r.kind !== 'timing' || r.verdict !== verdict || r.blocking !== blocking) return [];
       const name = blocking ? `${r.metric} regression` : `${r.metric} got slower`;
       const cause = r.cause === undefined ? {} : { cause: r.cause };
+      const id = { key: `timing|${r.flow}|${r.metric}`, kind: r.metric.toLowerCase() };
       if (r.scale === 'diff') {
-        return [{ verdict, text: `${name} in "${r.flow}": +${r.shift.toFixed(3)}`, ...cause }];
+        return [
+          { verdict, text: `${name} in "${r.flow}": +${r.shift.toFixed(3)}`, ...id, ...cause },
+        ];
       }
       const ms = Math.round(r.base * (Math.exp(r.shift) - 1));
       const pct = Math.round(logShiftToPercent(r.shift)).toLocaleString('en-US');
@@ -47,6 +60,7 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
         {
           verdict,
           text: `${name} in "${r.flow}": +${ms.toLocaleString('en-US')} ms (+${pct}%)`,
+          ...id,
           ...cause,
         },
       ];
@@ -57,6 +71,8 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
       .map((f) => ({
         verdict,
         text: findingText(f),
+        key: findingKey(f),
+        kind: f.type,
         ...(f.cause === undefined ? {} : { cause: f.cause }),
       }));
   const failedInPr: Problem[] = analysis.flowIssues.flatMap((issue) =>
@@ -64,6 +80,8 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
       ? [
           {
             verdict: 'warning' as const,
+            key: `failed|${issue.flow}`,
+            kind: 'flow-failed',
             text: `"${issue.flow}" failed in the PR${issue.failure === undefined ? '' : `: ${shorten(issue.failure.message, 200)}`}`,
           },
         ]
@@ -74,6 +92,8 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
       ? [
           {
             verdict: 'warning',
+            key: `memory|${analysis.memory.flow}`,
+            kind: 'memory',
             text: `Memory growth in "${analysis.memory.flow}": ${signedMb(analysis.memory.pr)} per loop (base ${signedMb(analysis.memory.base)})`,
             ...(analysis.memory.cause === undefined ? {} : { cause: analysis.memory.cause }),
           },
@@ -87,6 +107,19 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
     ...failedInPr,
     ...memory,
   ];
+}
+
+/** A finding's key (G7a): what it is, without its numbers, which change from run to run. */
+export function findingKey(f: Finding): string {
+  return [
+    'finding',
+    f.type,
+    f.flow,
+    f.step,
+    f.errorKind ?? '',
+    f.system ?? '',
+    f.subject,
+  ].join('|');
 }
 
 /** The icon the comment and the terminal show for a verdict. */

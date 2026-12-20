@@ -47,6 +47,10 @@ jobs:
           npm install --prefix "$prefix" --no-save --no-package-lock --no-audit --no-fund --ignore-scripts "$PWD/.npm-package/$tarball"
           home="$prefix/node_modules/pairrun"
           node "$home/dist/bin.js" --help > /dev/null
+          # §13 J2: the packed CLI serves MCP: it answers initialize and lists its tools.
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | node "$home/dist/bin.js" mcp 2> /dev/null > mcp.jsonl
+          jq --exit-status --slurp '.[0].result.serverInfo.name == "pairrun" and (.[1].result.tools | map(.name) | sort) == ["pairrun_compare", "pairrun_doctor", "pairrun_last_result", "pairrun_quick"]' mcp.jsonl
           test "$(node "$home/dist/action/app-mode.js" examples/shop/pairrun.yml)" = commands
           test -x "$prefix/node_modules/.bin/playwright"
       # 1.2.1: each Action script starts when node runs it, packed and built from
@@ -63,6 +67,7 @@ jobs:
             if [ "$dir" = "$src" ]; then report="$dir/report-run.js" calibrate="$dir/calibrate-run.js" mode="$dir/app-mode-run.js"; fi
             WANT='GITHUB_EVENT_PATH and GITHUB_TOKEN are needed' says "$report"
             WANT="Can't post the first PR's comment" says "$report" first-pr
+            WANT='A variable is missing (GITHUB_TOKEN, PAIRRUN_TREND_BASE' says "$report" trend
             WANT='PAIRRUN_PR_FILE are needed' says "$calibrate"
             WANT=compose says "$mode" examples/shop/pairrun.compose.yml
           done
@@ -845,6 +850,86 @@ jobs:
           set -o pipefail
           docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
           { pgrep --list-full --full '[n]ext start|[n]ext-server|[s]qlite-notes' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # §13 J2: an AI agent's MCP client (the official SDK, installed only here, not
+  # in pairrun's package) starts `pairrun mcp`, lists its tools and runs
+  # pairrun_quick on a planted N+1 in the notes app: the result names both
+  # problems with their ids and lines, and progress arrives while it runs.
+  agents:
+    name: MCP server (a real client runs pairrun_quick)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Plant an N+1 query and an N+1 call in the notes app
+        run: |
+          here=$(git rev-parse HEAD)
+          git switch --create notes-n-plus-one
+          sed -i 's/const tags = tagsFor(notes);/const tags = Object.fromEntries(notes.map((note) => [note.id, tagsOf(note.id)]));/' \
+            examples/sqlite-notes/server.js
+          sed -i 's/const stars = await ratingsFor(notes);/const stars = Object.fromEntries(await Promise.all(notes.map(async (note) => [note.id, await ratingOf(note.id)])));/' \
+            examples/sqlite-notes/server.js
+          [ "$(git diff --numstat | cut -f1)" = "2" ] || { echo "both lines should change"; git diff; exit 1; }
+          git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'Plant the N+1s'
+          git switch --quiet --detach "$here"
+      - name: An MCP client runs pairrun_quick and gets both problems with their lines
+        run: |
+          set -euo pipefail
+          client="$RUNNER_TEMP/mcp-client"
+          mkdir -p "$client"
+          (cd "$client" && npm init -y > /dev/null && npm install --no-audit --no-fund @modelcontextprotocol/sdk@1.32.3 > /dev/null)
+          cat > "$client/client.mjs" <<'EOF'
+          import { writeFileSync } from 'node:fs';
+          import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+          import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+          const [bin, cwd, out, args] = process.argv.slice(2);
+          const transport = new StdioClientTransport({ command: process.execPath, args: [bin, 'mcp'], cwd, stderr: 'inherit' });
+          const client = new Client({ name: 'pairrun-ci', version: '1.0.0' });
+          await client.connect(transport);
+          const { tools } = await client.listTools();
+          const progress = [];
+          const result = await client.callTool({ name: 'pairrun_quick', arguments: JSON.parse(args) }, undefined, {
+            onprogress: (p) => progress.push(p.message),
+            timeout: 15 * 60_000,
+            resetTimeoutOnProgress: true,
+          });
+          await client.close();
+          writeFileSync(out, JSON.stringify({ server: client.getServerVersion(), tools: tools.map((t) => t.name).sort(), progress, result }, null, 2));
+          EOF
+          node "$client/client.mjs" "$PWD/packages/cli/dist/bin.js" "$PWD" mcp.json \
+            '{"base":"HEAD","pr":"notes-n-plus-one","config":"examples/sqlite-notes/pairrun.yml","pairs":2}'
+          jq '{server, tools, progress: (.progress | length), structured: .result.structuredContent}' mcp.json
+          jq -r '.result.content[0].text' mcp.json
+          jq --exit-status '
+            .server.name == "pairrun"
+            and .tools == ["pairrun_compare", "pairrun_doctor", "pairrun_last_result", "pairrun_quick"]
+            and (.progress | length) > 0
+            and (.result.isError | not)
+            and .result.structuredContent.exitCode == 1
+            and .result.structuredContent.outcome == "regression"
+            and any(.result.structuredContent.problems[]; .kind == "query-n-plus-one"
+              and (.id | test("^query-n-plus-one-[0-9a-f]{6}$")) and .cause == "examples/sqlite-notes/server.js:97")
+            and any(.result.structuredContent.problems[]; .kind == "server-n-plus-one"
+              and .cause == "examples/sqlite-notes/server.js:98")
+            and (.result.content[0].text | contains("N+1 queries (SQLite)"))' mcp.json
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          { pgrep --list-full --full '[s]qlite-notes' || [ $? -eq 1 ]; } | tee leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
 

@@ -10,6 +10,7 @@
 
 import { appendFileSync, readFileSync } from 'node:fs';
 
+import { runCommands, type IssueCommentEvent } from './command-workflow.js';
 import {
   reportFirstPr,
   runReport,
@@ -127,9 +128,16 @@ export async function reportMain(
     log('::error title=pairrun report::GITHUB_EVENT_PATH and GITHUB_TOKEN are needed.');
     return 1;
   }
-  const event = JSON.parse(readFileSync(eventPath, 'utf8')) as Partial<WorkflowRunEvent>;
+  const event = JSON.parse(readFileSync(eventPath, 'utf8')) as Partial<
+    WorkflowRunEvent & IssueCommentEvent
+  >;
+  if (event.comment !== undefined && event.issue !== undefined && event.repository !== undefined) {
+    return commandMain(event as IssueCommentEvent, env, token, log);
+  }
   if (event.workflow_run === undefined || event.repository === undefined) {
-    log('::error title=pairrun report::This step runs on the workflow_run event only.');
+    log(
+      '::error title=pairrun report::This step runs on the workflow_run and issue_comment events only.',
+    );
     return 1;
   }
   const repo = event.repository.full_name;
@@ -221,6 +229,32 @@ export async function firstPrMain(
     );
   }
   return 0;
+}
+
+/** The command workflow's step (§13 G8c): the `/pairrun` commands in a new PR comment. */
+async function commandMain(
+  event: IssueCommentEvent,
+  env: NodeJS.ProcessEnv,
+  token: string,
+  log: (line: string) => void,
+): Promise<number> {
+  const repo = event.repository.full_name;
+  const api = restApi({ apiUrl: env['GITHUB_API_URL'] ?? 'https://api.github.com', token, repo });
+  try {
+    const outcome = await runCommands(api, {
+      event,
+      configPath: nonEmpty(env['PAIRRUN_CONFIG']) ?? 'pairrun.yml',
+      serverUrl: env['GITHUB_SERVER_URL'] ?? 'https://github.com',
+    });
+    for (const line of outcome.log) log(line);
+    log(
+      `pairrun commands: ${outcome.kind}${outcome.reactions.length > 0 ? `, reacted ${outcome.reactions.join(' ')}` : ''}${outcome.reply === undefined ? '' : ', replied'}`,
+    );
+    return 0;
+  } catch (error) {
+    log(`::error title=pairrun commands::${oneLine(String(error))}`);
+    return 1;
+  }
 }
 
 function nonEmpty(text: string | undefined): string | undefined {

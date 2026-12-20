@@ -110,6 +110,8 @@ export interface ReportOutcome {
   readonly comment?: 'created' | 'updated' | 'none' | undefined;
   /** How many problems were dismissed (§13 G7b). */
   readonly dismissed?: number;
+  /** The result's problems that can be dismissed, before any was (§13 G8c checks targets). */
+  readonly problems?: readonly { readonly key: string; readonly kind: string }[];
   /** Plain lines for the log. */
   readonly log: readonly string[];
 }
@@ -155,7 +157,7 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
     });
     return status;
   };
-  const config = await readConfig(api, settings, log);
+  const config = await readConfig(api, settings.configPath, event.repository.default_branch, log);
   const comments = new Comments(api, repo, pr.number, settings.botLogin ?? ACTIONS_BOT);
   const done = (
     kind: ReportOutcome['kind'],
@@ -258,7 +260,13 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
       }
     }
   }
-  return { ...done('reported', status, comment), dismissed: dismissed.length };
+  return {
+    ...done('reported', status, comment),
+    dismissed: dismissed.length,
+    problems: problems(loaded.analysis)
+      .filter((p) => p.key !== 'app')
+      .map((p) => ({ key: p.key, kind: p.kind })),
+  };
 }
 
 // --- comment commands (§13 G7b, G8b) ------------------------------------------------
@@ -507,7 +515,8 @@ export interface ReportConfig {
  */
 export async function readConfig(
   api: GithubApi,
-  settings: ReportSettings,
+  configPath: string,
+  defaultBranch: string,
   log: string[],
 ): Promise<ReportConfig> {
   const defaults: ReportConfig = {
@@ -516,8 +525,7 @@ export async function readConfig(
     commands: 'write',
     reviewComments: true,
   };
-  const { configPath } = settings;
-  const text = await api.file(configPath, settings.event.repository.default_branch);
+  const text = await api.file(configPath, defaultBranch);
   if (text === undefined) {
     log.push(`No ${configPath} on the default branch: warn-only, comment on changes.`);
     return defaults;

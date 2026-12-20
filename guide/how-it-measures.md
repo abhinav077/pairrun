@@ -97,6 +97,13 @@ For each problem pairrun looks for the changed line behind it: the stack of a ne
 
 When a PR changes a lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`), pairrun reads it on both sides and lists the packages whose version changed. A bumped package on a problem's stack, or one whose code loaded in that step, is named as the cause: "→ `package.json:14` _(likely)_: **chart.js 4.4.1 → 4.5.0**". On a PR that changes nothing but `package.json` files and lockfiles (Dependabot, Renovate), every problem still without a cause points at the bump list.
 
+## Slow creep: history and the release check
+
+One PR is judged against its own merge base, so a change too small to call (an LCP 1.5% slower, inside the interval) passes, and so does the next one. Two things look across PRs, and neither changes a verdict or the status:
+
+- **History.** Each comment's hidden data line keeps every timing result: the change (the Hodges-Lehmann shift, in log terms for times) and its 95% interval. The report reads those lines from the last `history` merged PRs (default 20) and, for each flow and metric this PR measured, adds the changes up. Each interval gives that PR's standard error (`(high − low) / 3.92`); the errors add as independent ones, so the sum's interval is `sum ± 1.96 × √(Σ se²)`. pairrun says "slow creep" when that interval is above zero and the sum is at least the metric's threshold (the floor the PR's own result used). Each PR was measured on its own machine against its own base, so this is an estimate of how far `main` moved, not a measurement of it; a PR that skipped a flow (flow selection) counts as no change. At least 3 merged PRs need a result for a flow and metric before it's added up.
+- **The release check.** The weekly trend workflow measures it directly: your last release against the default branch's tip, paired on one machine like a PR, every flow, with `main`'s `pairrun.yml` (`--config-from pr`), so flows added after the release still run on both. Its result is the tracking issue; the PR comment links it.
+
 ## Flows that fail
 
 | Base                           | PR     | Result                                                      |

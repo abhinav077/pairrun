@@ -70,6 +70,7 @@ describe('pairrun init', () => {
     const readme = read(ROOT, 'README.md');
     expect(readme).toContain(`\`\`\`yaml\n${measureStub()}\`\`\``);
     expect(readme).toContain(`\`\`\`yaml\n${reportStub()}\`\`\``);
+    expect(readme).toContain(`\`\`\`yaml\n${commandStub()}\`\`\``);
     expect(readme).toContain(
       `\`\`\`yaml\n${calibrateStub('pairrun.yml', [{ file: 'perf/home.spec.ts' }])}\`\`\``,
     );

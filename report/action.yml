@@ -3,7 +3,9 @@
 # branch, with a write token. It never checks out or runs the PR's code: it
 # installs the matching pairrun release from npm (or builds this repository), reads the measure run's small
 # pairrun-report artifact through GitHub's API, checks it, and writes the PR's
-# comment and the `pairrun` commit status.
+# comment and the `pairrun` commit status. On an `issue_comment` event (the
+# command workflow, spec §13 G8c) it answers the `/pairrun` commands instead;
+# that needs issues: write and actions: write as well.
 #
 #   on:
 #     workflow_run:

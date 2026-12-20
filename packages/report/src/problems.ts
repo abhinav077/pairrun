@@ -111,15 +111,9 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
 
 /** A finding's key (G7a): what it is, without its numbers, which change from run to run. */
 export function findingKey(f: Finding): string {
-  return [
-    'finding',
-    f.type,
-    f.flow,
-    f.step,
-    f.errorKind ?? '',
-    f.system ?? '',
-    f.subject,
-  ].join('|');
+  return ['finding', f.type, f.flow, f.step, f.errorKind ?? '', f.system ?? '', f.subject].join(
+    '|',
+  );
 }
 
 /** The icon the comment and the terminal show for a verdict. */

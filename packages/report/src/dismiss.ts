@@ -95,7 +95,7 @@ export function commandHelp(permission: string): string {
   return [
     "pairrun's commands (one per line, for people with " + permission + ' access or more):',
     '',
-    '- `/pairrun dismiss <id> <why>`: dismiss one problem; the id is in the last column of pairrun\'s table. A kind dismisses all of that kind (`/pairrun dismiss lcp`), and `all` all of them.',
+    "- `/pairrun dismiss <id> <why>`: dismiss one problem; the id is in the last column of pairrun's table. A kind dismisses all of that kind (`/pairrun dismiss lcp`), and `all` all of them.",
     '- `/pairrun undismiss <id>`: undo a dismissal.',
     '- `/pairrun run full`: measure again, every flow, in full mode (it adds the label `pairrun: full`, which later pushes keep until it is removed).',
     '- `/pairrun help`: this list.',

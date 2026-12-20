@@ -295,6 +295,14 @@
       "description": "Whether a blocking regression fails the pairrun status. Read from the default branch. Default off.",
       "enum": ["on", "off", true, false, "true", "false"]
     },
+    "commands": {
+      "description": "Who may use /pairrun commands in PR comments (dismiss, run full): people with this access to the repository or more, or off. Read from the default branch. Default write.",
+      "enum": ["write", "maintain", "admin", "off", false]
+    },
+    "review_comments": {
+      "description": "Put a review comment on each changed line a regression or warning names. Default on.",
+      "enum": ["on", "off", true, false, "true", "false"]
+    },
     "ignore": {
       "description": "File patterns whose changes never need a run. Default: Markdown files, docs/ and test files.",
       "type": "array",

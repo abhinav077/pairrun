@@ -252,7 +252,7 @@ describe('applyDismissals (G7b)', () => {
         shift: 1.9,
         interval: { low: 1.5, high: 2.3 },
         delta: 0.5,
-      } as ComparisonAnalysis['memory'],
+      } as NonNullable<ComparisonAnalysis['memory']>,
     });
     const after = applyDismissals(more, [by('dismiss', 'flow-failed'), by('dismiss', 'memory')]);
     expect(after.analysis.flowIssues).toEqual([]);

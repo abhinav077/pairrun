@@ -135,6 +135,7 @@ export {
   functionKey,
   MAX_ALLOCATION_SITES,
   MAX_CPU_FUNCTIONS,
+  mergeHeapSamplings,
   summarizeCpuProfiles,
   summarizeHeapSampling,
   type AllocationSite,

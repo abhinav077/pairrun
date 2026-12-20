@@ -880,6 +880,7 @@ describe('runComparison', () => {
     const { browser } = fakeBrowser();
     const calls: string[] = [];
     const coverage = { ran: { 'src/a.ts': [[1, 3]] as [number, number][] }, loaded: ['src/a.ts'] };
+    const profile = { durationMs: 10, samples: 40, busyMs: 9, functions: [], packages: {} };
     const result = await runComparison({
       settle: FAST_SETTLE,
       browser,
@@ -902,7 +903,7 @@ describe('runComparison', () => {
             },
             take: () => {
               calls.push('take');
-              return Promise.resolve(coverage);
+              return Promise.resolve({ coverage, profile });
             },
           },
         },
@@ -921,6 +922,9 @@ describe('runComparison', () => {
       expect(run.failure).toBeUndefined();
       expect(run.serverCoverage).toEqual(
         run.kind === 'diagnostic' && run.side === 'base' ? coverage : undefined,
+      );
+      expect(run.serverProfile).toEqual(
+        run.kind === 'diagnostic' && run.side === 'base' ? profile : undefined,
       );
     }
     // Warm-up and 2 timing runs: no coverage; the diagnostic run: start after beforeRun, take before afterRun.

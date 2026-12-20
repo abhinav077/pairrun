@@ -587,11 +587,13 @@ export class AppSide {
     return {
       serverCoverage: {
         start: async () => {
-          await receiver.coverage('start');
+          await receiver.coverage('start', 2000, { profile: true });
         },
         take: async () => {
           const raw = await receiver.coverage('take');
-          return raw.length === 0 ? undefined : mapper.map(raw);
+          if (raw.length === 0) return undefined;
+          const profile = await mapper.profile(raw);
+          return { coverage: await mapper.map(raw), ...(profile === undefined ? {} : { profile }) };
         },
       },
     };

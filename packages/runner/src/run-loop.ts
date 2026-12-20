@@ -26,6 +26,7 @@ import { join } from 'node:path';
 
 import {
   EvidenceRecorder,
+  type CpuProfileSummary,
   harDocument,
   mergeRunQueries,
   scrubTraceFile,
@@ -105,9 +106,10 @@ export interface SideTarget {
    * receiver).
    */
   readonly serverCoverage?: {
+    /** Starts the coverage, and the server's CPU profile with it (F3). */
     readonly start: () => Promise<void>;
     /** undefined when no process answered. */
-    readonly take: () => Promise<ServerCoverage | undefined>;
+    readonly take: () => Promise<ServerTake | undefined>;
   };
 }
 
@@ -149,6 +151,14 @@ export interface RunRecord {
   readonly evidence?: RunEvidence;
   /** Which server functions a diagnostic run ran (B6h), as source paths and lines. */
   readonly serverCoverage?: ServerCoverage;
+  /** The server's CPU profile in a diagnostic run, summarised (F3). */
+  readonly serverProfile?: CpuProfileSummary;
+}
+
+/** What a diagnostic run's server coverage brought back. */
+export interface ServerTake {
+  readonly coverage: ServerCoverage;
+  readonly profile?: CpuProfileSummary;
 }
 
 /**
@@ -898,7 +908,10 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     await collector.attach(context);
     const { network } = collector;
     // Like the database probe, evidence never fails a run: without it, there's simply none.
-    let evidence = args.maps === undefined ? undefined : new EvidenceRecorder(origin, args.maps);
+    let evidence =
+      args.maps === undefined
+        ? undefined
+        : new EvidenceRecorder(origin, args.maps, { profile: kind === 'diagnostic' });
     const starting = evidence;
     if (starting !== undefined && !(await succeeds(() => starting.attachContext(context)))) {
       evidence = undefined;
@@ -1011,9 +1024,13 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     if (spanRun !== undefined) queries = mergeRunQueries(queries, spanRun.queries);
     // Taken even after a failure, so the app's processes stop counting.
     let serverCoverage: ServerCoverage | undefined;
+    let serverProfile: CpuProfileSummary | undefined;
     if (coverageStarted && signal?.aborted !== true) {
       const taken = await coverage.take().catch(() => undefined);
-      if (failure === undefined) serverCoverage = taken;
+      if (failure === undefined) {
+        serverCoverage = taken?.coverage;
+        serverProfile = taken?.profile;
+      }
     }
 
     // Mapped while the app still runs: its scripts and maps are fetched from it. Never fails a run.
@@ -1069,6 +1086,7 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       ...(har === undefined ? {} : { har }),
       ...(runEvidence === undefined ? {} : { evidence: runEvidence }),
       ...(serverCoverage === undefined ? {} : { serverCoverage }),
+      ...(serverProfile === undefined ? {} : { serverProfile }),
     };
   } finally {
     // Stop listening before the context closes: closing it rejects any call the flow

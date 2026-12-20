@@ -76,13 +76,16 @@ describe('FunctionLocator', () => {
     expect(await locator.locate(frame('score'))).toMatchObject({ line: 3, lines: [3, 5] });
   });
 
-  it("leaves out scripts that aren't the app's and frames with no position", async () => {
+  it("leaves out scripts that aren't the app's, names a dependency's package", async () => {
     const locator = serverLocator();
     expect(
       await locator.locate({ url: 'node:internal/x', lineNumber: 0, columnNumber: 0 }),
     ).toBeUndefined();
     expect(await locator.locate({ url: SERVER_URL, lineNumber: -1 })).toBeUndefined();
-    expect(await locator.locate({ url: DEP_URL, lineNumber: 0, columnNumber: 0 })).toBeUndefined();
+    expect(await locator.locate({ url: DEP_URL, lineNumber: 0, columnNumber: 0 })).toEqual({
+      kind: 'package',
+      pkg: 'lodash',
+    });
   });
 
   it('maps a built script through its source map, and names a dependency by its package', async () => {
@@ -139,8 +142,8 @@ describe('summarizeCpuProfiles (F3)', () => {
     // The dependency's samples are list's total time, not its self time.
     expect(byName.get('list')).toMatchObject({ selfMs: 1, totalMs: 7 });
     expect(byName.get('sortAll')).toMatchObject({ selfMs: 1, totalMs: 8 });
-    // A dependency's own app-less samples are its package's.
-    expect(summary.packages).toEqual({});
+    // The dependency's own samples are its package's too (F10).
+    expect(summary.packages).toEqual({ lodash: 2 });
     expect(summary.functions[0]?.fn).toBe('score');
   });
 

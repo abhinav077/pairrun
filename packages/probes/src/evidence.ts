@@ -8,6 +8,8 @@
  * paths by their endings.
  */
 
+import type { CpuProfileSummary } from './profiles.js';
+
 import type { ErrorKind } from './network-recorder.js';
 
 /** One frame of a stack, in the original file. */
@@ -79,4 +81,6 @@ export interface RunEvidence {
   readonly lcp?: LcpElement;
   /** Every one of the app's own source files a script loaded during the run. */
   readonly loaded: readonly string[];
+  /** The run's CPU profile, summarised (F3): diagnostic runs only. */
+  readonly cpu?: CpuProfileSummary;
 }

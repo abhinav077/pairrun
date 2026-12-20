@@ -17,15 +17,21 @@ import { join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
+  FunctionLocator,
   functionLines,
   hasMap,
+  mergeHeapSamplings,
+  summarizeCpuProfiles,
+  summarizeHeapSampling,
+  type CpuProfileSummary,
+  type HeapSamplingSummary,
   isDependency,
   sourcePath,
   SourceMaps,
   type LoadedScript,
 } from '@pairrun/probes';
 
-import type { RawServerCoverage } from './otel-receiver.js';
+import type { ControlAnswer, RawServerCoverage } from './otel-receiver.js';
 
 /** First and last line, 1-based, both included. */
 export type LineRange = readonly [number, number];
@@ -89,6 +95,42 @@ export class ServerCoverageMapper {
       ),
       loaded: [...loaded].sort(),
     };
+  }
+
+  /** The processes' CPU profiles (F3), summarised by the app's functions; undefined without any. */
+  async profile(raws: readonly RawServerCoverage[]): Promise<CpuProfileSummary | undefined> {
+    const profiles = raws.flatMap((raw) => (raw.profile === undefined ? [] : [raw.profile]));
+    if (profiles.length === 0) return undefined;
+    const locator = this.locator();
+    for (const raw of raws) {
+      for (const script of raw.scripts) locator.addRanges(script.url, script.ran);
+    }
+    return summarizeCpuProfiles(profiles, locator).catch(() => undefined);
+  }
+
+  /** The processes' sampling heap profiles (F4), summarised by allocation site. */
+  async heapSampling(answers: readonly ControlAnswer[]): Promise<HeapSamplingSummary | undefined> {
+    const taken = answers.flatMap((a) => (a.profile === undefined ? [] : [a]));
+    if (taken.length === 0) return undefined;
+    const locator = this.locator();
+    for (const answer of taken) {
+      for (const script of answer.scripts ?? []) locator.addRanges(script.url, script.ranges);
+    }
+    const summaries: HeapSamplingSummary[] = [];
+    for (const answer of taken) {
+      if (answer.profile === undefined) continue;
+      const summary = await summarizeHeapSampling(answer.profile, locator).catch(() => undefined);
+      if (summary !== undefined) summaries.push(summary);
+    }
+    return mergeHeapSamplings(summaries);
+  }
+
+  /** A function locator over this checkout's scripts. */
+  locator(): FunctionLocator {
+    return new FunctionLocator(this.#maps, {
+      isOwnScript: (url) => url.startsWith(this.#rootUrl),
+      ownPath: (url) => this.#ownPath(url),
+    });
   }
 
   /** The app's own files a script holds: its map's sources, or the script itself without one. */

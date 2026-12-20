@@ -23,6 +23,7 @@ import type {
 } from './evidence.js';
 import type { ErrorKind } from './network-recorder.js';
 import { normalizeMessage } from './normalize-message.js';
+import { FunctionLocator, summarizeCpuProfiles, type V8CpuProfile } from './profiles.js';
 import { requestKey } from './normalize-url.js';
 import { ranLines, toRanges, type CoverageRange, type SourceMaps } from './source-maps.js';
 
@@ -63,6 +64,8 @@ interface CoverageSnapshot {
 const MAX_FRAMES = 30;
 /** Stacks kept per request key and step. */
 const MAX_STACKS_PER_KEY = 3;
+/** The CPU profile's sampling interval (F3), µs. */
+export const PROFILE_INTERVAL_US = 250;
 
 /** Name of the function the page calls with its LCP element (LCP_SCRIPT). */
 export const LCP_BINDING = '__pairrunLcp';
@@ -108,12 +111,25 @@ export class EvidenceRecorder {
   readonly #screenshots = new Map<string, string>();
   readonly #steps: string[] = [''];
   readonly #lcp = new Map<number, LcpElement>();
+  readonly #profile: boolean;
+  readonly #profiles: V8CpuProfile[] = [];
+  /** Each script's function ranges, from the coverage: where each function starts and ends. */
+  readonly #functions = new Map<string, Set<string>>();
   #step = '';
 
-  constructor(appOrigin: string, maps: SourceMaps, options: { readonly coverage?: boolean } = {}) {
+  constructor(
+    appOrigin: string,
+    maps: SourceMaps,
+    options: {
+      readonly coverage?: boolean;
+      /** Record a CPU profile alongside the coverage (F3; diagnostic runs). */
+      readonly profile?: boolean;
+    } = {},
+  ) {
     this.#appOrigin = appOrigin;
     this.#maps = maps;
     this.#coverage = options.coverage !== false;
+    this.#profile = this.#coverage && options.profile === true;
   }
 
   /** Call on a fresh context, before any page opens: watches each page's LCP element. */
@@ -161,6 +177,10 @@ export class EvidenceRecorder {
       await session.send('Profiler.enable');
       await session.send('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
     }
+    if (this.#profile) {
+      await session.send('Profiler.setSamplingInterval', { interval: PROFILE_INTERVAL_US });
+      await session.send('Profiler.start');
+    }
   }
 
   startStep(name: string): void {
@@ -188,6 +208,23 @@ export class EvidenceRecorder {
             ranges: (script.functions ?? []).flatMap((fn) => fn.ranges ?? []),
           }));
         this.#snapshots.push({ step, scripts });
+        if (this.#profile) {
+          for (const script of taken.result ?? []) {
+            if (!this.#isOwnScript(script.url ?? '')) continue;
+            let known = this.#functions.get(script.url ?? '');
+            if (known === undefined) this.#functions.set(script.url ?? '', (known = new Set()));
+            for (const fn of script.functions ?? []) {
+              const range = fn.ranges?.[0];
+              if (range !== undefined) {
+                known.add(`${String(range.startOffset)}:${String(range.endOffset)}`);
+              }
+            }
+          }
+          // The profile so far, then a new one: a page closed later keeps what it had.
+          const stopped = (await session.send('Profiler.stop')) as { profile?: V8CpuProfile };
+          if (stopped.profile !== undefined) this.#profiles.push(stopped.profile);
+          await session.send('Profiler.start');
+        }
       } catch {
         // A closed page has nothing more to say.
       }
@@ -251,7 +288,30 @@ export class EvidenceRecorder {
     }
     const first = Math.min(...this.#lcp.keys());
     const lcp = this.#lcp.get(first);
-    return { steps, ...(lcp === undefined ? {} : { lcp }), loaded: [...loaded].sort() };
+    const cpu = this.#profiles.length === 0 ? undefined : await this.#cpu();
+    return {
+      steps,
+      ...(lcp === undefined ? {} : { lcp }),
+      loaded: [...loaded].sort(),
+      ...(cpu === undefined ? {} : { cpu }),
+    };
+  }
+
+  /** The CPU profiles of all pages and steps, summarised by the app's functions (F3). */
+  async #cpu(): Promise<RunEvidence['cpu']> {
+    const locator = new FunctionLocator(this.#maps, {
+      isOwnScript: (url) => this.#isOwnScript(url),
+    });
+    for (const [url, ranges] of this.#functions) {
+      locator.addRanges(
+        url,
+        [...ranges].map((range) => {
+          const [start, end] = range.split(':').map(Number);
+          return [start ?? 0, end ?? 0] as const;
+        }),
+      );
+    }
+    return summarizeCpuProfiles(this.#profiles, locator).catch(() => undefined);
   }
 
   async #mapRequests(raw: readonly RawRequest[]): Promise<RequestEvidence[]> {

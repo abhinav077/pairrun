@@ -15,7 +15,14 @@
  * it is. Nothing raw is kept: the summaries hold function names, files and numbers.
  */
 
-import { functionLines, hasMap, type LoadedScript, type SourceMaps } from './source-maps.js';
+import {
+  functionLines,
+  hasMap,
+  packageOf,
+  sourcePath,
+  type LoadedScript,
+  type SourceMaps,
+} from './source-maps.js';
 
 /** A function of the app's own code. */
 export interface FunctionRef {
@@ -114,7 +121,10 @@ export class FunctionLocator {
       file = frame.file;
       line = frame.line;
     } else {
-      if (own === undefined) return undefined;
+      if (own === undefined) {
+        const pkg = packageOf(sourcePath(url));
+        return pkg === undefined ? undefined : { kind: 'package', pkg };
+      }
       file = own;
       line = line0 + 1;
     }
@@ -394,6 +404,37 @@ export async function summarizeHeapSampling(
   return {
     bytes,
     sites: list,
+    packages: Object.fromEntries([...packages].sort(([a], [b]) => a.localeCompare(b))),
+    otherBytes,
+  };
+}
+
+/** Several processes' heap summaries as one (sites with the same function added up). */
+export function mergeHeapSamplings(
+  list: readonly HeapSamplingSummary[],
+): HeapSamplingSummary | undefined {
+  if (list.length <= 1) return list[0];
+  const sites = new Map<string, AllocationSite>();
+  const packages = new Map<string, number>();
+  let bytes = 0;
+  let otherBytes = 0;
+  for (const summary of list) {
+    bytes += summary.bytes;
+    otherBytes += summary.otherBytes;
+    for (const [pkg, n] of Object.entries(summary.packages)) {
+      packages.set(pkg, (packages.get(pkg) ?? 0) + n);
+    }
+    for (const site of summary.sites) {
+      const key = functionKey(site);
+      const known = sites.get(key);
+      sites.set(key, known === undefined ? site : { ...known, bytes: known.bytes + site.bytes });
+    }
+  }
+  return {
+    bytes,
+    sites: [...sites.values()]
+      .sort((a, b) => b.bytes - a.bytes || functionKey(a).localeCompare(functionKey(b)))
+      .slice(0, MAX_ALLOCATION_SITES),
     packages: Object.fromEntries([...packages].sort(([a], [b]) => a.localeCompare(b))),
     otherBytes,
   };

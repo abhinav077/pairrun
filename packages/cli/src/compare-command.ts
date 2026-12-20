@@ -23,6 +23,7 @@ import {
   CHECKPOINTS,
   DEFAULT_PAIRS,
   dependencyBumps,
+  leakSuspected,
   noiseTooHighNote,
   median,
   notRunAnalysis,
@@ -37,7 +38,7 @@ import {
   type TimingMetricName,
 } from '@pairrun/analysis';
 import type { NoiseLevels, NoiseMetric, ThresholdFloors } from '@pairrun/config';
-import type { RunQueries, RunServerCalls } from '@pairrun/probes';
+import type { CpuProfileSummary, RunQueries, RunServerCalls } from '@pairrun/probes';
 import {
   formatComment,
   htmlReport,
@@ -435,6 +436,7 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     onRun: progress(io, () => plan),
     memory: args.memory,
     onMemoryRun: memoryProgress(io),
+    memoryEvidence: leakSuspected,
     ...(signal === undefined ? {} : { signal }),
   });
   const analyzed = analyzeRuns(result, seed, runMode, undefined, undefined, stoppedEarly(result));
@@ -526,6 +528,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     onRun: progress(io, () => plan),
     memory: args.memory,
     onMemoryRun: memoryProgress(io),
+    memoryEvidence: leakSuspected,
     ...(signal === undefined ? {} : { signal }),
   });
   const durationMs = Date.now() - started;
@@ -939,6 +942,7 @@ export function analysisJson(analysis: ComparisonAnalysis): Record<string, unkno
     links: analysis.links,
     flowIssues: analysis.flowIssues,
     ...(analysis.memory === undefined ? {} : { memory: analysis.memory }),
+    ...(analysis.serverMemory === undefined ? {} : { serverMemory: analysis.serverMemory }),
     skipped: analysis.skipped,
     notes: analysis.notes,
     ...(analysis.diagnostics === undefined ? {} : { diagnostics: analysis.diagnostics }),
@@ -954,27 +958,43 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
     readonly pr: NonNullable<RunRecord['evidence']>[];
     readonly queries: { readonly base: RunQueries[]; readonly pr: RunQueries[] };
     readonly calls: { readonly base: RunQueries[]; readonly pr: RunQueries[] };
+    readonly serverCpu: { readonly base: CpuProfileSummary[]; readonly pr: CpuProfileSummary[] };
   }
   const flows = new Map<string, Entry>();
   for (const run of runs) {
     const queries = run.failure === undefined ? run.metrics?.queries : undefined;
     const calls = run.failure === undefined ? run.metrics?.serverCalls : undefined;
-    if (run.evidence === undefined && queries === undefined && calls === undefined) continue;
+    const serverProfile = run.failure === undefined ? run.serverProfile : undefined;
+    if (
+      run.evidence === undefined &&
+      queries === undefined &&
+      calls === undefined &&
+      serverProfile === undefined
+    )
+      continue;
     let entry = flows.get(run.flow);
     if (entry === undefined) {
-      entry = { base: [], pr: [], queries: { base: [], pr: [] }, calls: { base: [], pr: [] } };
+      entry = {
+        base: [],
+        pr: [],
+        queries: { base: [], pr: [] },
+        calls: { base: [], pr: [] },
+        serverCpu: { base: [], pr: [] },
+      };
       flows.set(run.flow, entry);
     }
     if (run.evidence !== undefined) entry[run.side].push(run.evidence);
+    if (serverProfile !== undefined) entry.serverCpu[run.side].push(serverProfile);
     if (queries !== undefined) entry.queries[run.side].push(queries);
     if (calls !== undefined) entry.calls[run.side].push(callsAsQueries(calls));
   }
-  return [...flows].map(([flow, { base, pr, queries, calls }]) => ({
+  return [...flows].map(([flow, { base, pr, queries, calls, serverCpu }]) => ({
     flow,
     base,
     pr,
     ...(queries.pr.length === 0 ? {} : { queries }),
     ...(calls.pr.length === 0 ? {} : { calls }),
+    ...(serverCpu.pr.length === 0 || serverCpu.base.length === 0 ? {} : { serverCpu }),
   }));
 }
 
@@ -1152,11 +1172,23 @@ function memoryProgress(io: CompareIo): (run: MemoryRunRecord) => void {
         ? `stopped: ${shorten(run.notLooped, 120)}`
         : run.failure !== undefined
           ? `failed: ${shorten(hideCredentials(run.failure.message), 100)}`
-          : `heap ${heap} MB`;
+          : `heap ${heap} MB${serverHeapWords(run.serverHeapMb)}`;
+    const which =
+      run.evidence === true
+        ? 'memory evidence'
+        : `memory ${String(run.pair + 1)}/${String(MEMORY_RUNS)}`;
     io.stderr(
-      `  [${String(run.sequence + 1).padStart(3)}] ${run.flow} · memory ${String(run.pair + 1)}/${String(MEMORY_RUNS)} · ${run.side.padEnd(4)} ${outcome}\n`,
+      `  [${String(run.sequence + 1).padStart(3)}] ${run.flow} · ${which} · ${run.side.padEnd(4)} ${outcome}\n`,
     );
   };
+}
+
+/** `, server 41.2 … 44.0 MB` for a memory run that read the server's heap (§13 D4.2). */
+function serverHeapWords(readings: readonly number[] | undefined): string {
+  if (readings === undefined || readings.length === 0) return '';
+  const first = readings[0] ?? 0;
+  const last = readings.at(-1) ?? first;
+  return `, server ${first.toFixed(1)} … ${last.toFixed(1)} MB`;
 }
 
 /** `, 12 queries` for the progress line, when the run recorded its database queries (D3). */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { SECRETS_VARIABLE, takeSecrets, withSecrets } from './secrets.js';
+import { prefixedSecrets, SECRETS_VARIABLE, takeSecrets, withSecrets } from './secrets.js';
 
 describe('app secrets (I5)', () => {
   it('takes the JSON out of the environment and keeps only string values', () => {
@@ -24,5 +24,15 @@ describe('app secrets (I5)', () => {
     );
     expect(env).toEqual({ PATH: '/bin', LOCAL: 'x', STRIPE_KEY: 'sk' });
     expect(missing).toEqual(['GONE']);
+  });
+
+  it('without a pairrun.yml, keeps only the secrets marked for pairrun, without the prefix (I5b)', () => {
+    expect(
+      prefixedSecrets({
+        DATABASE_URL: 'postgres://production',
+        PAIRRUN_ENV_APP_SECRET: 'test',
+        PAIRRUN_ENV_: 'no name',
+      }),
+    ).toEqual({ APP_SECRET: 'test' });
   });
 });

@@ -3,7 +3,6 @@ export const PACKAGE_NAME = '@pairrun/report';
 export {
   COMMENT_MARKER,
   DATA_MARKER,
-  escape,
   formatChange,
   formatComment,
   formatDelta,
@@ -19,6 +18,14 @@ export {
   type RunStop,
   stopWords,
 } from './comment.js';
+export { escape } from './escape.js';
+export {
+  ENV_PREFIX,
+  missingLines,
+  setupHelpLines,
+  type GuessContext,
+  type SetupHelp,
+} from './setup.js';
 export { findingKey, problemIcon, problems, summaryLine, type Problem } from './problems.js';
 export {
   applyDismissals,

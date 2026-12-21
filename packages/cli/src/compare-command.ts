@@ -50,12 +50,14 @@ import {
   summaryLine,
   type CommentContext,
   type CommentSelection,
+  type GuessContext,
   type HtmlRun,
   type OtelContext,
   type SideOtel,
   type HtmlScreenshot,
 } from '@pairrun/report';
 import {
+  AppStageError,
   compareRefs,
   compareUrls,
   flagOffSpeed,
@@ -70,6 +72,7 @@ import {
   type CheckpointChoice,
   type CheckpointEvent,
   type ComparisonResult,
+  type GuessedSetup,
   type BurstResult,
   type MemoryRunRecord,
   type RunMode,
@@ -78,6 +81,10 @@ import {
   type StudySettings,
 } from '@pairrun/runner';
 import { percentToLogShift } from '@pairrun/stats';
+
+import { ConfigError } from './config-error.js';
+import { guessSetup } from './init/guess.js';
+import { rememberSetup } from './setup-help.js';
 
 /** Exit codes (spec J7), plus the usual 130 for a run stopped with Ctrl-C. */
 export const EXIT = {
@@ -93,9 +100,7 @@ export const RESULT_SCHEMA = 1;
 /** From the noise study (M5); see @pairrun/analysis's defaults. */
 export { DEFAULT_PAIRS };
 
-export class ConfigError extends Error {
-  override name = 'ConfigError';
-}
+export { ConfigError };
 
 interface CommonArgs {
   /** `--pairs`, when given. Default: DEFAULT_PAIRS, or QUICK_RUNS in quick mode. */
@@ -162,7 +167,9 @@ Two commits (builds, starts and seeds both, as pairrun.yml says):
   --base <ref>       the branch to compare against, e.g. main; base is where
                      the PR split off it (their merge base)
   --pr <ref>         the commit to check (default HEAD; commit your changes first)
-  --config <file>    pairrun.yml's path (default pairrun.yml)
+  --config <file>    pairrun.yml's path (default pairrun.yml). With no such file in
+                     either commit, pairrun works a setup out from the app's
+                     files and opens up to 5 of its pages, in quick mode
   --keep             keep the two checkouts in pairrun's cache folder afterwards
   --build-cache <dir>
                      save base's build in this folder, and reuse it next time
@@ -526,6 +533,8 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   const secrets = takeSecrets(process.env);
   // Used only when the run turns out to be full (pairrun.yml may say quick).
   const checkpoints = checkpointPlan(args, started);
+  let guess: GuessedSetup | undefined;
+  let guessing = false;
   const result = await compareRefs({
     cwd: process.cwd(),
     secrets,
@@ -564,6 +573,14 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...(args.coverageCache === undefined ? {} : { coverageCache: args.coverageCache }),
     allFlows: args.allFlows,
     configFrom: args.configFrom,
+    // A7: no pairrun.yml in either commit.
+    guess: (input) => {
+      guessing = true;
+      return guessSetup(input);
+    },
+    onGuess: (guessed) => {
+      guess = guessed;
+    },
     log: (line) => {
       io.stderr(`${line}\n`);
     },
@@ -573,6 +590,21 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     onLoadBurst: loadProgress(io),
     memoryEvidence: leakSuspected,
     ...(signal === undefined ? {} : { signal }),
+  }).catch((error: unknown) => {
+    // Both sides failed, or nothing could be guessed: what would fix it goes in the comment.
+    const missing = error instanceof AppStageError ? error.missing : [];
+    if (missing.length === 0 && !guessing) throw error;
+    rememberSetup(error, {
+      missing,
+      guessed: guessing,
+      ...(guess === undefined
+        ? {}
+        : {
+            guess: guessContext(guess, args.configFile),
+            ...(error instanceof AppStageError ? { example: guess.envExample } : {}),
+          }),
+    });
+    throw error;
   });
   const durationMs = Date.now() - started;
   const compared = {
@@ -589,6 +621,9 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     base: result.base,
     pr: result.pr,
     config: { path: result.configPath, from: result.configFrom },
+    ...(result.guessed === undefined
+      ? {}
+      : { guessed: guessContext(result.guessed, result.configPath) }),
     startMode: result.config.app.mode,
     machine: result.machine,
     buildMs: result.buildMs,
@@ -598,6 +633,8 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...(result.selection === undefined ? {} : { selection: result.selection }),
   };
   const selection = commentSelection(result.selection);
+  const guessed =
+    result.guessed === undefined ? {} : { guess: guessContext(result.guessed, result.configPath) };
 
   if (result.kind === 'not-run') {
     const analysis = notRunAnalysis({
@@ -619,7 +656,11 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   }
 
   if (result.kind === 'pr-failed') {
-    const analysis = appFailureAnalysis({ stage: result.stage, message: result.message });
+    const analysis = appFailureAnalysis({
+      stage: result.stage,
+      message: result.message,
+      ...(result.missing === undefined ? {} : { missing: result.missing }),
+    });
     const json = { ...setup, pairs: result.pairs, durationMs, ...analysisJson(analysis) };
     const rawPath = shownPath(args, saveResult(dir, json));
     const context: CommentContext = {
@@ -628,6 +669,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
       durationMs,
       rawPath,
       compared,
+      ...guessed,
       ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
     };
     return print(args, io, analysis, context, json, dir, result.configFrom);
@@ -691,6 +733,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   ).length;
   const context: CommentContext = {
     ...(otel === undefined ? {} : { otel }),
+    ...guessed,
     ...(plannedShapes === 0 ? {} : { queryPlans: { shapes: plannedShapes } }),
     pairs: comparison.pairs,
     ...(comparison.stop === undefined ? {} : { stop: comparison.stop }),
@@ -705,6 +748,18 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
   };
   return print(args, io, analysis, context, json, dir, result.configFrom);
+}
+
+/** A guessed setup (§13 A7), as the comment shows it. */
+function guessContext(guess: GuessedSetup, path: string): GuessContext {
+  return {
+    path,
+    text: guess.text,
+    ...(guess.framework === undefined ? {} : { framework: guess.framework }),
+    pages: guess.pages,
+    newPages: guess.newPages,
+    ...(guess.files[0] === undefined ? {} : { file: guess.files[0].path }),
+  };
 }
 
 /**

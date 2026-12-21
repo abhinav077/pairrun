@@ -176,6 +176,20 @@ export async function readFileAtCommit(
   return runGit(['cat-file', 'blob', file], root);
 }
 
+/** Every file of a commit under `dir` (`.` for all), as paths from `dir`, sorted by git. */
+export async function filesAtCommit(root: string, sha: string, dir: string): Promise<string[]> {
+  const commit = await resolveCommit(root, sha);
+  const prefix = dir === '.' ? '' : `${dir}/`;
+  const out = await runGit(
+    ['ls-tree', '-r', '-z', '--name-only', commit, ...(prefix === '' ? [] : ['--', prefix])],
+    root,
+  );
+  return out
+    .split('\0')
+    .filter((path) => path !== '' && path.startsWith(prefix))
+    .map((path) => path.slice(prefix.length));
+}
+
 /**
  * Checks out `sha` into `dir` as a worktree with no branch (a "detached HEAD"), replacing whatever
  * is there, such as a leftover from a crashed run (folder and git's record of it). The

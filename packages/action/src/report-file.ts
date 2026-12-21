@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { ComparisonAnalysis } from '@pairrun/analysis';
-import type { CommentContext } from '@pairrun/report';
+import type { CommentContext, SetupHelp } from '@pairrun/report';
 
 /**
  * The format's version. A change that an older report workflow can't read
@@ -42,6 +42,8 @@ export interface ErrorReport {
   readonly kind: 'error';
   readonly message: string;
   readonly exitCode: number;
+  /** What would fix the setup (§13 A7b), when pairrun knows. */
+  readonly setup?: SetupHelp;
 }
 
 /** The folder report.json goes in: the runner's temporary folder, outside the results. */

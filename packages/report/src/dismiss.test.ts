@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   applyDismissals,
+  commandHelp,
   DATA_MARKER,
   formatComment,
   parseCommands,
@@ -137,6 +138,10 @@ describe('problem ids (G7a)', () => {
 });
 
 describe('parseCommands (G8)', () => {
+  it("finds no command in pairrun's own help, so a custom token's reply doesn't answer itself", () => {
+    expect(parseCommands(commandHelp('write'))).toEqual([]);
+  });
+
   it('reads each /pairrun line, with a reason', () => {
     expect(
       parseCommands(

@@ -66,6 +66,7 @@ import {
   waitForReady,
   type AppProcess,
 } from './processes.js';
+import { missingVariables } from './missing-variables.js';
 import type { Side, SideTarget } from './run-loop.js';
 import {
   needsImageCommand,
@@ -100,6 +101,11 @@ export class AppStageError extends Error {
   ) {
     super(message);
   }
+
+  /** The variables the app says are missing (§13 A7b): names only, safe to show. */
+  get missing(): readonly string[] {
+    return missingVariables([this.message, ...this.tail]);
+  }
 }
 
 export interface AppSideOptions {
@@ -128,6 +134,7 @@ export interface AppSideOptions {
   /**
    * G15, the PR that adds pairrun: the PR's app folder, where `app.services` is read from when
    * this side's commit doesn't have it yet (init writes a database file along with pairrun.yml).
+   * Also pairrun's own folder with the database file a guessed setup needs (§13 A7).
    * Backing services only, never the app's own Compose file.
    */
   readonly servicesFallbackDir?: string;

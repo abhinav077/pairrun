@@ -250,6 +250,25 @@ const load = z.object({
   dismissed: optional(list(z.enum(['load-latency', 'load-errors']), 2)),
 });
 
+/** An environment variable's name (§13 A7b). */
+const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,99}$/);
+
+const guess = z.object({
+  path: text(),
+  text: text(LONG_TEXT),
+  framework: optional(text(100)),
+  pages: list(text(), 20),
+  newPages: list(text(), 20),
+  file: optional(text()),
+});
+
+const setupHelp = z.object({
+  missing: list(variable, 20),
+  guessed: z.boolean(),
+  example: optional(list(variable, 200)),
+  guess: optional(guess),
+});
+
 const lcpElement = z.object({ selector: text(), url: optional(text()) });
 const diagnostics = z.object({
   flow: text(),
@@ -273,6 +292,7 @@ export const analysisSchema = z.object({
     z.object({
       stage: z.enum(['build', 'start', 'seed', 'login', 'run']),
       message: text(LONG_TEXT),
+      missing: optional(list(variable, 20)),
     }),
   ),
   diagnostics: optional(list(diagnostics)),
@@ -351,6 +371,7 @@ const contextSchema = z.object({
     }),
   ),
   queryPlans: optional(z.object({ shapes: count() })),
+  guess: optional(guess),
   selection: optional(
     z.object({
       reason: z.enum(['off', 'no-coverage', 'all-unknown', 'selected', 'not-covered', 'ignored']),
@@ -390,6 +411,7 @@ const reportSchema = z.discriminatedUnion('kind', [
     kind: z.literal('error'),
     message: text(LONG_TEXT),
     exitCode: z.number().int(),
+    setup: optional(setupHelp),
   }),
 ]);
 

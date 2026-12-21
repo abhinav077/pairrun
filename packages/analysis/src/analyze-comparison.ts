@@ -253,6 +253,8 @@ export const LINK_SHARE = 0.5;
 export interface AppFailure {
   readonly stage: 'build' | 'start' | 'seed' | 'login' | 'run';
   readonly message: string;
+  /** Environment variables its log says are missing (spec §13 A7b). Names only. */
+  readonly missing?: readonly string[];
 }
 
 export interface AnalyzeComparisonOptions {

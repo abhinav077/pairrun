@@ -1006,6 +1006,7 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
     readonly calls: { readonly base: RunQueries[]; readonly pr: RunQueries[] };
     readonly serverCpu: { readonly base: CpuProfileSummary[]; readonly pr: CpuProfileSummary[] };
     readonly serverRan: NonNullable<RunRecord['serverCoverage']>['ran'][];
+    readonly serverLoaded: Set<string>;
   }
   const flows = new Map<string, Entry>();
   for (const run of runs) {
@@ -1031,24 +1032,31 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
         calls: { base: [], pr: [] },
         serverCpu: { base: [], pr: [] },
         serverRan: [],
+        serverLoaded: new Set(),
       };
       flows.set(run.flow, entry);
     }
     if (run.evidence !== undefined) entry[run.side].push(run.evidence);
     if (serverProfile !== undefined) entry.serverCpu[run.side].push(serverProfile);
     if (serverRan !== undefined) entry.serverRan.push(serverRan);
+    if (serverRan !== undefined) {
+      for (const source of run.serverCoverage?.loaded ?? []) entry.serverLoaded.add(source);
+    }
     if (queries !== undefined) entry.queries[run.side].push(queries);
     if (calls !== undefined) entry.calls[run.side].push(callsAsQueries(calls));
   }
-  return [...flows].map(([flow, { base, pr, queries, calls, serverCpu, serverRan }]) => ({
-    flow,
-    base,
-    pr,
-    ...(queries.pr.length === 0 ? {} : { queries }),
-    ...(calls.pr.length === 0 ? {} : { calls }),
-    ...(serverCpu.pr.length === 0 || serverCpu.base.length === 0 ? {} : { serverCpu }),
-    ...(serverRan.length === 0 ? {} : { serverRan }),
-  }));
+  return [...flows].map(
+    ([flow, { base, pr, queries, calls, serverCpu, serverRan, serverLoaded }]) => ({
+      flow,
+      base,
+      pr,
+      ...(queries.pr.length === 0 ? {} : { queries }),
+      ...(calls.pr.length === 0 ? {} : { calls }),
+      ...(serverCpu.pr.length === 0 || serverCpu.base.length === 0 ? {} : { serverCpu }),
+      ...(serverRan.length === 0 ? {} : { serverRan }),
+      ...(serverLoaded.size === 0 ? {} : { serverLoaded: [...serverLoaded].sort() }),
+    }),
+  );
 }
 
 /** A run's server calls in the shape of queries, with their stacks (for the cause finder). */

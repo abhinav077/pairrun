@@ -33,6 +33,39 @@ export interface ApiCall {
   readonly contentType?: string;
   /** The flow whose page made it. */
   readonly flow?: string;
+  /**
+   * The page's own request headers, without cookies (the saved login's go instead) and
+   * hop-by-hop ones. Kept in memory only.
+   */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** The origin of the side whose page made it: `Origin` and `Referer` are pointed elsewhere from it. */
+  readonly origin?: string;
+}
+
+/** Request headers never sent again: cookies come from the saved login, the rest are per connection. */
+const NOT_SENT = new Set([
+  'cookie',
+  'host',
+  'content-length',
+  'connection',
+  'keep-alive',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+/** The headers of a page's request worth sending again (§13 D5). */
+export function loadHeaders(headers: Readonly<Record<string, string>>): Record<string, string> {
+  const kept: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const lower = name.toLowerCase();
+    if (NOT_SENT.has(lower) || lower.startsWith(':')) continue;
+    kept[lower] = value;
+  }
+  return kept;
 }
 
 /** An endpoint to load: the first real request seen for its key. */
@@ -264,6 +297,7 @@ function send(
         agent,
         headers: {
           accept: 'application/json, */*',
+          ...sameHeaders(endpoint, origin.origin),
           ...(cookie === undefined ? {} : { cookie }),
           ...(body === undefined
             ? {}
@@ -298,6 +332,24 @@ function send(
     });
     outgoing.end(body);
   });
+}
+
+/**
+ * The page's headers for a request to `target` (an origin): `Origin` and `Referer` that named
+ * the recording side's origin name the target's, since base and PR run on different ports.
+ */
+function sameHeaders(endpoint: LoadEndpoint, target: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(endpoint.headers ?? {})) {
+    const moved =
+      endpoint.origin !== undefined &&
+      (name === 'origin' || name === 'referer') &&
+      value.startsWith(endpoint.origin)
+        ? `${target}${value.slice(endpoint.origin.length)}`
+        : value;
+    headers[name] = moved;
+  }
+  return headers;
 }
 
 /** The `Cookie` header the side's saved login gives a request to `url`, or undefined for none. */

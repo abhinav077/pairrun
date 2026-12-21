@@ -100,6 +100,7 @@ export {
   ApiCalls,
   cookieHeader,
   LOAD_REQUEST_TIMEOUT_MS,
+  loadHeaders,
   MAX_LOAD_ENDPOINTS,
   percentile,
   runBurst,

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   ApiCalls,
   cookieHeader,
+  loadHeaders,
   MAX_LOAD_ENDPOINTS,
   percentile,
   runBurst,
@@ -144,9 +145,11 @@ describe('cookieHeader', () => {
 describe('runBurst', () => {
   let server: Server | undefined;
   afterEach(async () => {
-    server?.closeAllConnections();
-    await new Promise((resolve) => server?.close(resolve));
+    const open = server;
     server = undefined;
+    if (!open) return;
+    open.closeAllConnections();
+    await new Promise((resolve) => open.close(resolve));
   });
 
   /** A local app; `handle` answers each request. Its URL. */
@@ -255,6 +258,56 @@ describe('runBurst', () => {
     );
     expect(refused.failed).toBe(refused.requests);
     expect(refused.requests).toBeGreaterThan(0);
+  });
+
+  it("sends the page's headers, pointing Origin and Referer at the side loaded", async () => {
+    const seen: Record<string, string | string[] | undefined>[] = [];
+    const url = await app((req, res) => {
+      seen.push(req.headers);
+      res.end();
+    });
+    await runBurst(
+      {
+        url,
+        endpoints: [
+          endpoint('/page?_rsc=1', {
+            origin: 'http://localhost:4002',
+            headers: {
+              rsc: '1',
+              authorization: 'Bearer t',
+              origin: 'http://localhost:4002',
+              referer: 'http://localhost:4002/cart',
+            },
+          }),
+        ],
+        connections: 1,
+        seconds: 0.05,
+        cookie: 'session=1',
+      },
+      'base',
+      0,
+    );
+    expect(seen[0]).toMatchObject({
+      rsc: '1',
+      authorization: 'Bearer t',
+      origin: url,
+      referer: `${url}/cart`,
+      cookie: 'session=1',
+    });
+  });
+
+  it('keeps no cookie or per-connection header from the page', () => {
+    expect(
+      loadHeaders({
+        Cookie: 'x=1',
+        host: 'a',
+        'Content-Length': '3',
+        connection: 'keep-alive',
+        ':authority': 'a',
+        RSC: '1',
+        'x-csrf-token': 't',
+      }),
+    ).toEqual({ rsc: '1', 'x-csrf-token': 't' });
   });
 
   it('sends a write’s body, and never a body with a GET', async () => {

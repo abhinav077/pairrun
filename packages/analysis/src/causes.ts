@@ -95,6 +95,8 @@ export interface FlowEvidence {
   readonly calls?: { readonly base: readonly RunQueries[]; readonly pr: readonly RunQueries[] };
   /** The server's coverage in the PR's diagnostic runs (B6h): source → lines that ran (§13 D5). */
   readonly serverRan?: readonly Readonly<Record<string, LineRanges>>[];
+  /** The server files those runs loaded, ran or not (B6h), for §13 D5's last resort. */
+  readonly serverLoaded?: readonly string[];
   /** The server's CPU profile in each diagnostic run (§13 F3); the browser's is in each run's evidence. */
   readonly serverCpu?: {
     readonly base: readonly CpuProfileSummary[];
@@ -195,11 +197,13 @@ export function attachCauses(given: ComparisonAnalysis, input: CauseInput): Comp
   let load = analysis.load;
   if (load !== undefined && (load.verdict === 'warning' || load.failures === 'warning')) {
     const flows = new Set(load.flows ?? []);
+    const loaded = input.evidence.filter((e) => flows.has(e.flow));
+    // A setting read once at start (a pool size, a cache limit) never runs during a run, so a
+    // changed line in a server file the flows loaded comes last.
     const cause =
       finder.fromLiteral(load.slower.flatMap((e) => urlLiterals(e.endpoint))) ??
-      finder.fromRanMaps(
-        input.evidence.filter((e) => flows.has(e.flow)).flatMap((e) => e.serverRan ?? []),
-      );
+      finder.fromRanMaps(loaded.flatMap((e) => e.serverRan ?? [])) ??
+      finder.fromLoaded(loaded.flatMap((e) => e.serverLoaded ?? []));
     if (cause !== undefined) load = { ...load, cause };
   }
   let serverMemory: MemoryResult | undefined = analysis.serverMemory;
@@ -808,6 +812,22 @@ class CauseFinder {
   /** Likely: a changed line that ran in the step (every step when `step` is undefined). */
   fromRan(runs: readonly RunEvidence[], step: string | undefined): Cause | undefined {
     return this.fromRanMaps(stepsOf(runs, step).map((evidence) => evidence.ran));
+  }
+
+  /** Likely: the first added line of a changed file among `sources` (server files that loaded). */
+  fromLoaded(sources: readonly string[]): Cause | undefined {
+    const changed = new Set(
+      sources.flatMap((source) => {
+        const file = resolveFile(this.#diff, source, this.#appDir);
+        return file === undefined ? [] : [file.path];
+      }),
+    );
+    for (const file of this.#files) {
+      if (!changed.has(file.path)) continue;
+      const line = file.added[0]?.line ?? file.deletedAt[0];
+      if (line !== undefined) return { file: file.path, line, label: 'likely', how: 'ran' };
+    }
+    return undefined;
   }
 
   /** Likely: a changed line that ran, from coverage maps (source → line ranges). */

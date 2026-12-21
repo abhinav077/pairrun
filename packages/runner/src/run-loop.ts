@@ -66,7 +66,14 @@ import {
   type MemoryRunRecord,
 } from './memory-loop.js';
 import type { ReplayServer, ReplaySummary } from './replay.js';
-import { ApiCalls, cookieHeader, runLoad, type ApiCall, type BurstResult } from './load.js';
+import {
+  ApiCalls,
+  cookieHeader,
+  loadHeaders,
+  runLoad,
+  type ApiCall,
+  type BurstResult,
+} from './load.js';
 import type { LoadConfig } from '@pairrun/config';
 import type { SpanRecorder } from './otel-receiver.js';
 import type { ServerCoverage } from './server-coverage.js';
@@ -755,13 +762,16 @@ function watchApiCalls(
     if (url.origin !== origin) return;
     const method = request.method().toUpperCase();
     const body = request.postData() ?? undefined;
-    const contentType = request.headers()['content-type'];
+    const headers = loadHeaders(request.headers());
+    const contentType = headers['content-type'];
     onApiCall({
       key: requestKey(method, url.href, origin),
       method,
       path: `${url.pathname}${url.search}`,
       ...(body === undefined ? {} : { body }),
       ...(contentType === undefined ? {} : { contentType }),
+      headers,
+      origin,
     });
   });
 }

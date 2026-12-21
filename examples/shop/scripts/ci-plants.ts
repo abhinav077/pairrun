@@ -5,6 +5,8 @@
 //   node scripts/ci-plants.ts big-stylesheet       # a 150 KB stylesheet in the layout
 //   node scripts/ci-plants.ts drop-index           # a migration that drops orders_user_id_idx (M21)
 //   node scripts/ci-plants.ts slow-sort            # a slow sort on every product page (M24)
+//   node scripts/ci-plants.ts pool-one             # one database connection for the whole app (M25)
+//   node scripts/ci-plants.ts cdn-script           # a real CDN's script on every page (M25)
 //
 // shop-widget is a tiny npm package made here and packed into <dir> (outside the
 // repository), so a bump changes nothing but package.json and package-lock.json, like a
@@ -38,9 +40,11 @@ if (what === 'widget') widget(rest[0], rest[1]);
 else if (what === 'big-stylesheet') bigStylesheet();
 else if (what === 'drop-index') dropIndex();
 else if (what === 'slow-sort') slowSort();
+else if (what === 'pool-one') poolOne();
+else if (what === 'cdn-script') cdnScript();
 else {
   console.error(
-    'Usage: node scripts/ci-plants.ts widget <dir> <1.0.0|1.1.0> | big-stylesheet | drop-index | slow-sort',
+    'Usage: node scripts/ci-plants.ts widget <dir> <1.0.0|1.1.0> | big-stylesheet | drop-index | slow-sort | pool-one | cdn-script',
   );
   process.exit(4);
 }
@@ -245,4 +249,36 @@ function sortByRecency(ids: number[]): number[] {
 `;
   writeFileSync(path, after);
   console.log('Planted sortByRecency in ViewTracker.tsx.');
+}
+
+/** Replaces `find`, which must occur exactly once in the shop's `file`. */
+function editOnce(file: string, find: string, replace: string): void {
+  const path = join(shop, file);
+  const before = readFileSync(path, 'utf8');
+  if (before.split(find).length !== 2) throw new Error(`couldn't find ${find} once in ${file}`);
+  writeFileSync(path, before.replace(find, replace));
+}
+
+/**
+ * M25 (spec §13 D5): the database pool keeps one connection instead of 10. One user never
+ * notices; with 8 at once, every query waits for the one before it. pairrun's load run should
+ * warn, naming a slower cart call.
+ */
+function poolOne(): void {
+  editOnce('src/db/index.ts', '    max: 10,\n', '    max: 1,\n');
+  console.log('Planted a pool of one database connection in src/db/index.ts.');
+}
+
+/**
+ * M25 (spec §13 C7): every page loads a real CDN's script (three.js, about 650 KB, a pinned
+ * version, so the bytes never change). With `--third-party replay` it's recorded once in the
+ * warm-ups and replayed to both sides; blocked, it never arrives.
+ */
+function cdnScript(): void {
+  editOnce(
+    'src/app/layout.tsx',
+    '      <body>\n',
+    '      <body>\n        <script async src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js" />\n',
+  );
+  console.log('Planted a CDN script in src/app/layout.tsx.');
 }

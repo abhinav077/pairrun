@@ -106,6 +106,8 @@ interface CommonArgs {
   readonly timeBudgetMinutes?: number;
   /** `--private`: the repository is private, so its checkpoints are 16 and 24 (E7e). */
   readonly privateRepo: boolean;
+  /** `--third-party`: block or replay other sites (spec §13 C7). Default: pairrun.yml's, or block. */
+  readonly thirdParty?: 'block' | 'replay';
 }
 
 /** Two running copies of the app (J4). */
@@ -193,6 +195,11 @@ Options:
   --no-memory        skip the memory check: after a full run, pairrun loops one
                      flow ${String(MEMORY_LOOPS)} times in one page, ${String(MEMORY_RUNS)} runs per side, to catch
                      memory that keeps growing (warns only)
+  --third-party <block|replay>
+                     other sites: blocked (the default), or recorded once in
+                     the warm-up runs and replayed to both sides, so a new
+                     third-party script shows its cost (pairrun.yml's
+                     network.third_party)
   --out <dir>        where results are saved (default .pairrun)
   --json             print the result as JSON instead of the comment
   --github           on GitHub Actions: write the comment to the run's summary
@@ -202,6 +209,12 @@ Options:
 
 Exit codes: 0 pass (or warnings only), 1 blocking regression, 2 inconclusive,
 3 pairrun error, 4 bad options, 130 stopped with Ctrl-C.`;
+
+function thirdPartyArg(value: string | undefined): { thirdParty?: 'block' | 'replay' } {
+  if (value === undefined) return {};
+  if (value === 'block' || value === 'replay') return { thirdParty: value };
+  throw new ConfigError(`--third-party must be block or replay, got "${value}"`);
+}
 
 function configFrom(value: string | undefined): 'base' | 'pr' {
   if (value === undefined || value === 'base' || value === 'pr') return value ?? 'base';
@@ -236,6 +249,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         github: { type: 'boolean' },
         'time-budget': { type: 'string' },
         private: { type: 'boolean' },
+        'third-party': { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
       strict: true,
@@ -286,6 +300,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
     outDir: v.out ?? '.pairrun',
     memory: v['no-memory'] !== true,
     github: v.github === true,
+    ...thirdPartyArg(v['third-party']),
   };
 
   const urlFlags = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] !== undefined);
@@ -420,6 +435,7 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     pairs,
     mode: runMode,
     allow: args.allow,
+    ...(args.thirdParty === undefined ? {} : { thirdParty: args.thirdParty }),
     outDir: dir,
     ...(checkpoints === undefined
       ? {}
@@ -470,6 +486,7 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     rawPath,
     compared: { kind: 'urls', baseUrl, prUrl },
     blockedHosts: blockedHosts(result.runs),
+    ...(result.replay === undefined ? {} : { replay: { hosts: result.replay.hosts } }),
   };
   return print(args, io, analysis, context, json, dir);
 }
@@ -518,6 +535,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     outDir: dir,
     keepWorktrees: args.keep,
     study: args.study,
+    ...(args.thirdParty === undefined ? {} : { thirdParty: args.thirdParty }),
     ...(args.buildCache === undefined ? {} : { buildCache: args.buildCache }),
     ...(args.coverageCache === undefined ? {} : { coverageCache: args.coverageCache }),
     allFlows: args.allFlows,
@@ -657,6 +675,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     rawPath,
     compared: { ...compared, ...(medianResetMs === undefined ? {} : { medianResetMs }) },
     blockedHosts: blockedHosts(comparison.runs),
+    ...(comparison.replay === undefined ? {} : { replay: { hosts: comparison.replay.hosts } }),
     ...(selection === undefined ? {} : { selection }),
     ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
   };
@@ -1049,6 +1068,8 @@ function comparisonJson(
     ...(result.memory === undefined ? {} : { memoryRuns: result.memory }),
     // D3.4: tables, indexes and scan kinds only; never a query's text or values.
     ...(result.queryPlans === undefined ? {} : { queryPlans: result.queryPlans }),
+    // §13 C7: counts per host; no bodies.
+    ...(result.replay === undefined ? {} : { replay: result.replay }),
   };
 }
 

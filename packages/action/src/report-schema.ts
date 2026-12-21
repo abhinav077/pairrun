@@ -287,6 +287,19 @@ const contextSchema = z.object({
     }),
   ]),
   blockedHosts: optional(list(text())),
+  replay: optional(
+    z.object({
+      hosts: list(
+        z.object({
+          host: text(),
+          recorded: count(),
+          replayed: count(),
+          missed: count(),
+        }),
+        500,
+      ),
+    }),
+  ),
   calibration: optional(
     z.object({
       date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),

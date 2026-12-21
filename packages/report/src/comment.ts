@@ -56,6 +56,18 @@ export interface CommentContext {
   /** Other sites the pages asked for, answered with an empty 204 on both sides (C12). */
   readonly blockedHosts?: readonly string[];
   /**
+   * §13 C7: other sites recorded in the warm-ups and replayed to both sides, per host. Missing
+   * when they were blocked.
+   */
+  readonly replay?: {
+    readonly hosts: readonly {
+      readonly host: string;
+      readonly recorded: number;
+      readonly replayed: number;
+      readonly missed: number;
+    }[];
+  };
+  /**
    * G6c: the repo's calibration (`calibration:` next to `noise:`): its date, age in days, and
    * whether the flows or the app setup changed after it. Missing without one.
    */
@@ -1075,6 +1087,8 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
   const ran = analysis.appFailure === undefined && analysis.notRun === undefined;
   const spans = ran ? otelLine(context.otel) : undefined;
   if (spans !== undefined) lines.push(spans);
+  const replayed = ran ? replayLine(context.replay) : undefined;
+  if (replayed !== undefined) lines.push(replayed);
   if (blocked.length > 0 && ran) {
     const shown = blocked.slice(0, 5).map((host) => `\`${escapeCode(host)}\``);
     const more = blocked.length > 5 ? `, and ${String(blocked.length - 5)} more` : '';
@@ -1299,6 +1313,27 @@ function signed(value: number, digits = 0): string {
   });
   if (rounded === 0) return `±${text}`;
   return `${rounded > 0 ? '+' : '−'}${text}`;
+}
+
+/**
+ * §13 C7: "Other sites replayed: 2 hosts, 41 requests (recorded once in the warm-up runs; the
+ * same answers to both sides). Not recorded, so they failed: `ads.example` (3 requests)."
+ */
+export function replayLine(replay: CommentContext['replay']): string | undefined {
+  if (replay === undefined) return undefined;
+  const answered = replay.hosts.filter((h) => h.replayed > 0);
+  const requests = answered.reduce((sum, h) => sum + h.replayed, 0);
+  const head =
+    answered.length === 0
+      ? 'Other sites were to be replayed, but no page asked for one that had been recorded.'
+      : `Other sites replayed: ${plural(answered.length, 'host')}, ${plural(requests, 'request')} (recorded once in the warm-up runs; the same answers to both sides).`;
+  const missed = replay.hosts.filter((h) => h.missed > 0);
+  if (missed.length === 0) return head;
+  const shown = missed
+    .slice(0, 5)
+    .map((h) => `\`${escapeCode(h.host)}\` (${plural(h.missed, 'request')})`);
+  const more = missed.length > 5 ? `, and ${String(missed.length - 5)} more` : '';
+  return `${head} Not recorded, so they failed on both sides: ${shown.join(', ')}${more}.`;
 }
 
 function plural(n: number, word: string, many = `${word}s`): string {

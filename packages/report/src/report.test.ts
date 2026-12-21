@@ -369,6 +369,24 @@ describe('formatComment', () => {
     );
   });
 
+  it('says which other sites were replayed and which were not recorded (§13 C7)', () => {
+    const analysis = analysisWith({ results: [lcp({ verdict: 'pass' })] });
+    const replay = {
+      hosts: [
+        { host: 'cdn.example', recorded: 2, replayed: 40, missed: 0 },
+        { host: 'ads.example', recorded: 0, replayed: 0, missed: 3 },
+        { host: 'stats.example', recorded: 1, replayed: 1, missed: 1 },
+      ],
+    };
+    expect(formatComment(analysis, { ...commits, replay })).toContain(
+      'Other sites replayed: 2 hosts, 41 requests (recorded once in the warm-up runs; the same answers to both sides). Not recorded, so they failed on both sides: `ads.example` (3 requests), `stats.example` (1 request).',
+    );
+    expect(formatComment(analysis, { ...commits, replay: { hosts: [] } })).toContain(
+      'Other sites were to be replayed, but no page asked for one that had been recorded.',
+    );
+    expect(formatComment(analysis, commits)).not.toContain('replayed');
+  });
+
   it('explains a PR app that failed, without its logs', () => {
     const analysis = analysisWith({
       outcome: 'regression',

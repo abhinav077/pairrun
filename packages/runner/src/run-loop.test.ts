@@ -167,6 +167,30 @@ describe('runComparison', () => {
     expect(contexts[2]?.options).toMatchObject({ storageState: loggedOut });
   });
 
+  it('records other sites during the warm-ups only, and puts the summary in the result (§13 C7)', async () => {
+    const { browser } = fakeBrowser();
+    const events: string[] = [];
+    const summary = {
+      hosts: [{ host: 'cdn.example', recorded: 1, replayed: 3, missed: 0 }],
+      notes: [],
+    };
+    const result = await runComparison({
+      settle: FAST_SETTLE,
+      browser,
+      flows: [flow('home', pass)],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:1' } },
+      pairs: 2,
+      onRun: (run) => events.push(`${run.kind} ${run.side}`),
+      replay: {
+        setRecording: (on) => events.push(on ? 'record' : 'replay only'),
+        summary: () => summary,
+      },
+    });
+    expect(events.slice(0, 4)).toEqual(['record', 'warm-up base', 'warm-up pr', 'replay only']);
+    expect(events.filter((e) => e === 'record' || e === 'replay only')).toHaveLength(2);
+    expect(result.replay).toEqual(summary);
+  });
+
   it("sets each flow's status from its warm-ups, retrying a failed warm-up once (spec B)", async () => {
     const { browser } = fakeBrowser();
     let hiccups = 0;

@@ -64,6 +64,7 @@ import {
   type MemoryReport,
   type MemoryRunRecord,
 } from './memory-loop.js';
+import type { ReplayServer, ReplaySummary } from './replay.js';
 import type { SpanRecorder } from './otel-receiver.js';
 import type { ServerCoverage } from './server-coverage.js';
 import type { QueryRecorder } from './query-log.js';
@@ -233,6 +234,12 @@ export interface ComparisonOptions {
    * browser.
    */
   readonly block?: BlockMode;
+  /**
+   * Other sites recorded and replayed (spec §13 C7): the server records during the warm-ups
+   * only, and its summary goes in the result. The browser must have been launched with
+   * replayChromeArgs(). Left out, other sites are blocked as `block` says.
+   */
+  readonly replay?: Pick<ReplayServer, 'setRecording' | 'summary'>;
   /** Where screenshots and traces are saved. Nothing is saved when it's missing. */
   readonly outDir?: string;
   /**
@@ -346,6 +353,8 @@ export interface ComparisonResult {
    * the last run. Missing when none qualified, plans are off, or the log wasn't read.
    */
   readonly queryPlans?: QueryPlans;
+  /** What the replay server recorded, replayed and missed (spec §13 C7), when it was on. */
+  readonly replay?: ReplaySummary;
 }
 
 /** A flow whose failures pass this share of a side's timing runs is "flaky" (spec B). */
@@ -490,6 +499,8 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
 
   // Warm-ups (C4). A failed warm-up gets one more try, to tell a one-off hiccup
   // from a flow that can't run on that side; then the flow's status is set.
+  // With replay (§13 C7), other sites are recorded now, and only replayed after.
+  options.replay?.setRecording(true);
   for (const flow of options.flows) {
     const warmUp = async (side: Side): Promise<boolean> => {
       if ((await run(flow, side, 'warm-up', -1)).failure === undefined) return true;
@@ -499,6 +510,7 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
     const pr = await warmUp('pr');
     stateOf(flow).status = flowStatus(base, pr);
   }
+  options.replay?.setRecording(false);
 
   const flowReports = (): FlowReport[] =>
     options.flows.map((flow) => {
@@ -627,6 +639,7 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
     speedChecks,
     ...(memory === undefined ? {} : { memory }),
     startTime,
+    ...(options.replay === undefined ? {} : { replay: options.replay.summary() }),
   };
 }
 

@@ -11,6 +11,7 @@
 import { launchBrowser } from './browser.js';
 import { loadFlows } from './load-flows.js';
 import type { MemoryEvidenceWanted, MemoryReport, MemoryRunRecord } from './memory-loop.js';
+import { replayChromeArgs, startReplayServer } from './replay.js';
 import { hostResolverRules } from './study.js';
 import {
   runComparison,
@@ -32,6 +33,8 @@ export interface CompareOptions {
   readonly mode?: RunMode;
   /** Hosts never blocked (C12). */
   readonly allow?: readonly string[];
+  /** Other sites blocked (C12, the default) or recorded and replayed (spec §13 C7). */
+  readonly thirdParty?: 'block' | 'replay';
   /** Where failure screenshots and traces are saved. */
   readonly outDir?: string;
   /** Called after every run, warm-ups and diagnostic runs included. */
@@ -60,10 +63,17 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
   // both modes, instead of letting Playwright end the whole process.
   // Other sites are blocked by name (C12): everything but the two apps' hosts and --allow.
   const appHosts = [options.baseUrl, options.prUrl].map((url) => new URL(url).hostname);
-  const { browser, description } = await launchBrowser({
+  const keep = [...new Set([...appHosts, ...(options.allow ?? [])])];
+  // With replay (§13 C7), other sites' ports 443 and 80 go to the replay server instead.
+  const replay = options.thirdParty === 'replay' ? await startReplayServer() : undefined;
+  const launched = await launchBrowser({
     handleSignals: signal === undefined,
-    args: [hostResolverRules([...new Set([...appHosts, ...(options.allow ?? [])])])],
+    args: replay === undefined ? [hostResolverRules(keep)] : replayChromeArgs(replay, keep),
+  }).catch(async (error: unknown) => {
+    await replay?.close();
+    throw error;
   });
+  const { browser, description } = launched;
   const closeBrowser = (): void => {
     void browser.close();
   };
@@ -76,6 +86,7 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
       sides: { base: { url: options.baseUrl }, pr: { url: options.prUrl } },
       pairs: options.pairs,
       block: 'dns',
+      ...(replay === undefined ? {} : { replay }),
       ...(options.mode === undefined ? {} : { mode: options.mode }),
       ...(options.allow === undefined ? {} : { allow: options.allow }),
       ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
@@ -102,5 +113,6 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
   } finally {
     signal?.removeEventListener('abort', closeBrowser);
     await browser.close();
+    await replay?.close();
   }
 }

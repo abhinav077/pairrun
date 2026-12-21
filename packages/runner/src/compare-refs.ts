@@ -71,6 +71,7 @@ import {
   type CpuSplit,
   type StudySettings,
 } from './study.js';
+import { replayChromeArgs, startReplayServer } from './replay.js';
 import {
   catchStrayErrors,
   errorMessage,
@@ -157,6 +158,8 @@ export interface CompareRefsOptions {
   readonly secrets?: Readonly<Record<string, string>>;
   /** The noise study's switches (study.ts). Default: DEFAULT_STUDY, what every comparison does. */
   readonly study?: StudySettings;
+  /** Overrides `network.third_party` (spec §13 C7): `--third-party`. */
+  readonly thirdParty?: 'block' | 'replay';
   /**
    * A folder kept between runs (the Action's cache) where base's build is saved and reused
    * while the merge base and the app settings stay the same (C1). Plain commands only:
@@ -610,10 +613,29 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     if (split !== undefined && !pinThisProcess(split.browser)) {
       log("pairrun: note: taskset couldn't move pairrun and Chrome to their own CPUs");
     }
+    // Other sites (C12): blocked by name, or with replay (§13 C7) their ports 443 and 80 sent to
+    // the replay server, which records during the login and the warm-ups.
+    const thirdParty = options.thirdParty ?? config.network.thirdParty;
+    if (thirdParty === 'replay' && settings.block !== 'dns') {
+      log(
+        `pairrun: note: other sites are blocked, not replayed, with --study block=${settings.block}`,
+      );
+    }
+    const replay =
+      thirdParty === 'replay' && settings.block === 'dns' ? await startReplayServer() : undefined;
+    if (replay !== undefined) {
+      cleanup.add('stop the replay server', () => replay.close());
+      replay.setRecording(true);
+      log('pairrun: other sites: recorded in the warm-ups, then replayed to both sides');
+    }
     const { browser, description } = await launchBrowser({
       handleSignals: false,
       ...(config.testIdAttribute === undefined ? {} : { testIdAttribute: config.testIdAttribute }),
-      ...(settings.block === 'dns' ? { args: [hostResolverRules(config.network.allow)] } : {}),
+      ...(replay !== undefined
+        ? { args: replayChromeArgs(replay, config.network.allow) }
+        : settings.block === 'dns'
+          ? { args: [hostResolverRules(config.network.allow)] }
+          : {}),
     });
     cleanup.add('close the browser', () => browser.close());
 
@@ -670,6 +692,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         mode,
         allow: config.network.allow,
         block: settings.block,
+        ...(replay === undefined ? {} : { replay }),
         outDir: options.outDir,
         ...(options.onRun === undefined ? {} : { onRun: options.onRun }),
         ...(checkpoints === undefined

@@ -21,7 +21,12 @@ import { homedir } from 'node:os';
 import { basename, join, posix, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { calibrationFingerprint, parseConfig, type PairrunConfig } from '@pairrun/config';
+import {
+  calibrationFingerprint,
+  DEFAULT_LOAD,
+  parseConfig,
+  type PairrunConfig,
+} from '@pairrun/config';
 import { planCandidates, type RunQueries } from '@pairrun/probes';
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 
@@ -71,6 +76,7 @@ import {
   type CpuSplit,
   type StudySettings,
 } from './study.js';
+import type { BurstResult } from './load.js';
 import { replayChromeArgs, startReplayServer } from './replay.js';
 import {
   catchStrayErrors,
@@ -131,6 +137,8 @@ export interface CompareRefsOptions {
   readonly onRun?: (run: RunRecord) => void;
   /** Called after every memory run (D4.1). */
   readonly onMemoryRun?: (run: MemoryRunRecord) => void;
+  /** Called after every load burst (§13 D5). */
+  readonly onLoadBurst?: (burst: BurstResult) => void;
   /**
    * The memory check (D4.1) on the flow pairrun.yml marks `memory: true`, or the first flow
    * file's first flow. Full mode only. Default true; `--no-memory` turns it off.
@@ -158,6 +166,8 @@ export interface CompareRefsOptions {
   readonly secrets?: Readonly<Record<string, string>>;
   /** The noise study's switches (study.ts). Default: DEFAULT_STUDY, what every comparison does. */
   readonly study?: StudySettings;
+  /** Overrides `load` (spec §13 D5): `--load` (on, with pairrun.yml's settings or the defaults) or `--no-load`. */
+  readonly load?: boolean;
   /** Overrides `network.third_party` (spec §13 C7): `--third-party`. */
   readonly thirdParty?: 'block' | 'replay';
   /**
@@ -616,6 +626,11 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     // Other sites (C12): blocked by name, or with replay (§13 C7) their ports 443 and 80 sent to
     // the replay server, which records during the login and the warm-ups.
     const thirdParty = options.thirdParty ?? config.network.thirdParty;
+    // The load run (§13 D5): pairrun.yml's, or --load / --no-load. Full mode only.
+    const load =
+      mode === 'quick' || options.load === false
+        ? undefined
+        : (config.load ?? (options.load === true ? DEFAULT_LOAD : undefined));
     if (thirdParty === 'replay' && settings.block !== 'dns') {
       log(
         `pairrun: note: other sites are blocked, not replayed, with --study block=${settings.block}`,
@@ -693,6 +708,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         allow: config.network.allow,
         block: settings.block,
         ...(replay === undefined ? {} : { replay }),
+        ...(load === undefined ? {} : { load }),
         outDir: options.outDir,
         ...(options.onRun === undefined ? {} : { onRun: options.onRun }),
         ...(checkpoints === undefined
@@ -718,6 +734,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
               },
             }),
         ...(options.onMemoryRun === undefined ? {} : { onMemoryRun: options.onMemoryRun }),
+        ...(options.onLoadBurst === undefined ? {} : { onLoadBurst: options.onLoadBurst }),
         ...(signal === undefined ? {} : { signal }),
       });
     } catch (error) {

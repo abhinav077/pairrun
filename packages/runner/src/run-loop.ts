@@ -31,6 +31,7 @@ import {
   harDocument,
   mergeRunQueries,
   scrubTraceFile,
+  requestKey,
   RunCollector,
   SourceMaps,
   type RunEvidence,
@@ -65,6 +66,8 @@ import {
   type MemoryRunRecord,
 } from './memory-loop.js';
 import type { ReplayServer, ReplaySummary } from './replay.js';
+import { ApiCalls, cookieHeader, runLoad, type ApiCall, type BurstResult } from './load.js';
+import type { LoadConfig } from '@pairrun/config';
 import type { SpanRecorder } from './otel-receiver.js';
 import type { ServerCoverage } from './server-coverage.js';
 import type { QueryRecorder } from './query-log.js';
@@ -265,6 +268,13 @@ export interface ComparisonOptions {
   };
   /** Called after every memory run. */
   readonly onMemoryRun?: (run: MemoryRunRecord) => void;
+  /**
+   * The load run (spec §13 D5), after the memory runs: its settings. Full mode only; left out,
+   * there's none.
+   */
+  readonly load?: LoadConfig;
+  /** Called after every load burst. */
+  readonly onLoadBurst?: (burst: BurstResult) => void;
   /** How long one run may take, in ms. Default RUN_TIMEOUT_MS. */
   readonly runTimeoutMs?: number;
   /**
@@ -355,6 +365,24 @@ export interface ComparisonResult {
   readonly queryPlans?: QueryPlans;
   /** What the replay server recorded, replayed and missed (spec §13 C7), when it was on. */
   readonly replay?: ReplaySummary;
+  /** The load run (spec §13 D5), when it was asked for. */
+  readonly load?: LoadReport;
+}
+
+/** The load run's bursts and what was loaded (spec §13 D5). */
+export interface LoadReport {
+  readonly connections: number;
+  readonly seconds: number;
+  /** The endpoints' keys, in the order they were chosen. */
+  readonly endpoints: readonly string[];
+  /** The flows whose calls were loaded. */
+  readonly flows: readonly string[];
+  /** Warm-ups first, then the pairs in order. Empty when it didn't run (`stopped`). */
+  readonly bursts: readonly BurstResult[];
+  /** Why there were no bursts. */
+  readonly stopped?: string;
+  /** API calls only one side made, so not loaded. */
+  readonly oneSided?: readonly string[];
 }
 
 /** A flow whose failures pass this share of a side's timing runs is "flaky" (spec B). */
@@ -427,6 +455,9 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
   const runs: RunRecord[] = [];
   const speedChecks: SpeedCheckRecord[] = [];
   const speedCheck = createSpeedCheck();
+  // The API calls of the diagnostic runs, for the load run (§13 D5).
+  const apiCalls =
+    options.load !== undefined && options.mode !== 'quick' ? new ApiCalls() : undefined;
   // Each side's scripts and source maps, fetched once for all its runs (F2).
   const maps: Record<Side, SourceMaps> = {
     base: new SourceMaps(appFetcher(options.sides.base.url)),
@@ -478,6 +509,13 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
       saveScreenshot,
       saveHar: kind === 'diagnostic' || (kind === 'timing' && options.mode === 'quick'),
       ...(evidence ? { maps: maps[side] } : {}),
+      ...(kind === 'diagnostic' && apiCalls !== undefined
+        ? {
+            onApiCall: (call: ApiCall) => {
+              apiCalls.add(side, { ...call, flow: flow.name });
+            },
+          }
+        : {}),
       // One set of step screenshots per side and flow is enough to compare (F9).
       stepScreenshots: evidence && kind === 'diagnostic' && pair === 0,
       settle: options.settle ?? {},
@@ -631,6 +669,11 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
         });
   strays.throwIfFatal();
 
+  const load =
+    options.load === undefined || apiCalls === undefined
+      ? undefined
+      : await loadCheck(options, options.load, apiCalls);
+
   return {
     flows: flowReports(),
     pairs: pair,
@@ -640,7 +683,84 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
     ...(memory === undefined ? {} : { memory }),
     startTime,
     ...(options.replay === undefined ? {} : { replay: options.replay.summary() }),
+    ...(load === undefined ? {} : { load }),
   };
+}
+
+/**
+ * The load run (§13 D5): the endpoints both sides' diagnostic runs called, loaded in ABBA
+ * bursts with each side's saved login, the idle side paused as in the runs.
+ */
+async function loadCheck(
+  options: ComparisonOptions,
+  settings: LoadConfig,
+  calls: ApiCalls,
+): Promise<LoadReport> {
+  const { endpoints, oneSided } = calls.endpoints(settings.writes);
+  const base = {
+    connections: settings.connections,
+    seconds: settings.seconds,
+    endpoints: endpoints.map((e) => e.key),
+    flows: [...new Set(endpoints.flatMap((e) => e.flows ?? []))].sort(),
+    ...(oneSided.length === 0 ? {} : { oneSided }),
+  };
+  if (endpoints.length === 0) {
+    const what = settings.writes ? 'API calls' : 'GET or HEAD API calls';
+    return {
+      ...base,
+      bursts: [],
+      stopped: `the flows' pages made no ${what} (fetch or XHR to the app) on both sides`,
+    };
+  }
+  const side = (name: Side) => {
+    const target = options.sides[name];
+    const cookie = cookieHeader(target.storageState, target.url);
+    return {
+      url: target.url,
+      ...(cookie === undefined ? {} : { cookie }),
+      ...(target.beforeRun === undefined ? {} : { beforeRun: target.beforeRun }),
+      ...(target.afterRun === undefined ? {} : { afterRun: target.afterRun }),
+    };
+  };
+  const bursts = await runLoad({
+    endpoints,
+    connections: settings.connections,
+    seconds: settings.seconds,
+    pairs: settings.pairs,
+    sides: { base: side('base'), pr: side('pr') },
+    ...(options.onLoadBurst === undefined ? {} : { onBurst: options.onLoadBurst }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  return { ...base, bursts };
+}
+
+/** Reports the pages' fetch and XHR requests to the app's own origin (§13 D5). */
+function watchApiCalls(
+  context: BrowserContext,
+  origin: string,
+  onApiCall: (call: ApiCall) => void,
+): void {
+  context.on('request', (request) => {
+    const type = request.resourceType();
+    if (type !== 'fetch' && type !== 'xhr') return;
+    let url: URL;
+    try {
+      url = new URL(request.url());
+    } catch {
+      return;
+    }
+    if (url.origin !== origin) return;
+    const method = request.method().toUpperCase();
+    const body = request.postData() ?? undefined;
+    const contentType = request.headers()['content-type'];
+    onApiCall({
+      key: requestKey(method, url.href, origin),
+      method,
+      path: `${url.pathname}${url.search}`,
+      ...(body === undefined ? {} : { body }),
+      ...(contentType === undefined ? {} : { contentType }),
+    });
+  });
 }
 
 /** Diagnostic runs trace everything (C11): this much slower than a timing run, roughly. */
@@ -786,6 +906,8 @@ export interface RunOnceArgs {
   readonly timeoutMs: number;
   readonly strays: StrayErrors;
   readonly signal?: AbortSignal;
+  /** Called for each request the pages make to the app with fetch or XHR (§13 D5). */
+  readonly onApiCall?: (call: ApiCall) => void;
 }
 
 /** Throws once the comparison has been stopped (Ctrl-C). */
@@ -963,6 +1085,7 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     const savingHar = args.saveHar && outDir !== undefined;
     const collector = new RunCollector(origin, { har: savingHar });
     await collector.attach(context);
+    if (args.onApiCall !== undefined) watchApiCalls(context, origin, args.onApiCall);
     const { network } = collector;
     // Like the database probe, evidence never fails a run: without it, there's simply none.
     let evidence =

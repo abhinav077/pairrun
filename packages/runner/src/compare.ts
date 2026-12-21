@@ -11,6 +11,9 @@
 import { launchBrowser } from './browser.js';
 import { loadFlows } from './load-flows.js';
 import type { MemoryEvidenceWanted, MemoryReport, MemoryRunRecord } from './memory-loop.js';
+import type { LoadConfig } from '@pairrun/config';
+
+import type { BurstResult } from './load.js';
 import { replayChromeArgs, startReplayServer } from './replay.js';
 import { hostResolverRules } from './study.js';
 import {
@@ -33,6 +36,8 @@ export interface CompareOptions {
   readonly mode?: RunMode;
   /** Hosts never blocked (C12). */
   readonly allow?: readonly string[];
+  /** The load run's settings (spec §13 D5), when there's one. */
+  readonly load?: LoadConfig;
   /** Other sites blocked (C12, the default) or recorded and replayed (spec §13 C7). */
   readonly thirdParty?: 'block' | 'replay';
   /** Where failure screenshots and traces are saved. */
@@ -43,6 +48,8 @@ export interface CompareOptions {
   readonly memory?: boolean;
   /** Called after every memory run. */
   readonly onMemoryRun?: (run: MemoryRunRecord) => void;
+  /** Called after every load burst (§13 D5). */
+  readonly onLoadBurst?: (burst: BurstResult) => void;
   /** Where growth is suspected after the memory runs, an evidence run records what stays (§13 F4). */
   readonly memoryEvidence?: (report: MemoryReport) => MemoryEvidenceWanted;
   /** Stops the comparison early (Ctrl-C). */
@@ -87,6 +94,7 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
       pairs: options.pairs,
       block: 'dns',
       ...(replay === undefined ? {} : { replay }),
+      ...(options.load === undefined ? {} : { load: options.load }),
       ...(options.mode === undefined ? {} : { mode: options.mode }),
       ...(options.allow === undefined ? {} : { allow: options.allow }),
       ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
@@ -105,6 +113,7 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
             },
           }),
       ...(options.onMemoryRun === undefined ? {} : { onMemoryRun: options.onMemoryRun }),
+      ...(options.onLoadBurst === undefined ? {} : { onLoadBurst: options.onLoadBurst }),
       ...(signal === undefined ? {} : { signal }),
     });
     // A run cut short by Ctrl-C is not a result.

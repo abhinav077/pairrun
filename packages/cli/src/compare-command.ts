@@ -37,7 +37,12 @@ import {
   type SampleRun,
   type TimingMetricName,
 } from '@pairrun/analysis';
-import type { NoiseLevels, NoiseMetric, ThresholdFloors } from '@pairrun/config';
+import {
+  DEFAULT_LOAD,
+  type NoiseLevels,
+  type NoiseMetric,
+  type ThresholdFloors,
+} from '@pairrun/config';
 import type { CpuProfileSummary, RunQueries, RunServerCalls } from '@pairrun/probes';
 import {
   formatComment,
@@ -65,6 +70,7 @@ import {
   type CheckpointChoice,
   type CheckpointEvent,
   type ComparisonResult,
+  type BurstResult,
   type MemoryRunRecord,
   type RunMode,
   type RunRecord,
@@ -106,6 +112,11 @@ interface CommonArgs {
   readonly timeBudgetMinutes?: number;
   /** `--private`: the repository is private, so its checkpoints are 16 and 24 (E7e). */
   readonly privateRepo: boolean;
+  /**
+   * `--load` (true) or `--no-load` (false): the load run (spec §13 D5). Left out: pairrun.yml's
+   * `load` with two commits, none with two URLs.
+   */
+  readonly load?: boolean;
   /** `--third-party`: block or replay other sites (spec §13 C7). Default: pairrun.yml's, or block. */
   readonly thirdParty?: 'block' | 'replay';
 }
@@ -195,6 +206,10 @@ Options:
   --no-memory        skip the memory check: after a full run, pairrun loops one
                      flow ${String(MEMORY_LOOPS)} times in one page, ${String(MEMORY_RUNS)} runs per side, to catch
                      memory that keeps growing (warns only)
+  --load, --no-load  after a full run, load the API calls both sides' pages
+                     made (fetch and XHR to the app) from 8 connections at
+                     once, in paired 5-second bursts, and warn when the PR is
+                     slower under load (pairrun.yml's load; warns only)
   --third-party <block|replay>
                      other sites: blocked (the default), or recorded once in
                      the warm-up runs and replayed to both sides, so a new
@@ -250,6 +265,8 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         'time-budget': { type: 'string' },
         private: { type: 'boolean' },
         'third-party': { type: 'string' },
+        load: { type: 'boolean' },
+        'no-load': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
       strict: true,
@@ -301,7 +318,11 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
     memory: v['no-memory'] !== true,
     github: v.github === true,
     ...thirdPartyArg(v['third-party']),
+    ...(v.load === true ? { load: true } : v['no-load'] === true ? { load: false } : {}),
   };
+  if (v.load === true && v['no-load'] === true) {
+    throw new ConfigError('Use either --load or --no-load, not both');
+  }
 
   const urlFlags = (['base-url', 'pr-url', 'flow'] as const).filter((k) => v[k] !== undefined);
   const refFlags = (
@@ -436,6 +457,7 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     mode: runMode,
     allow: args.allow,
     ...(args.thirdParty === undefined ? {} : { thirdParty: args.thirdParty }),
+    ...(args.load === true && runMode !== 'quick' ? { load: DEFAULT_LOAD } : {}),
     outDir: dir,
     ...(checkpoints === undefined
       ? {}
@@ -452,6 +474,7 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
     onRun: progress(io, () => plan),
     memory: args.memory,
     onMemoryRun: memoryProgress(io),
+    onLoadBurst: loadProgress(io),
     memoryEvidence: leakSuspected,
     ...(signal === undefined ? {} : { signal }),
   });
@@ -536,6 +559,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     keepWorktrees: args.keep,
     study: args.study,
     ...(args.thirdParty === undefined ? {} : { thirdParty: args.thirdParty }),
+    ...(args.load === undefined ? {} : { load: args.load }),
     ...(args.buildCache === undefined ? {} : { buildCache: args.buildCache }),
     ...(args.coverageCache === undefined ? {} : { coverageCache: args.coverageCache }),
     allFlows: args.allFlows,
@@ -546,6 +570,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     onRun: progress(io, () => plan),
     memory: args.memory,
     onMemoryRun: memoryProgress(io),
+    onLoadBurst: loadProgress(io),
     memoryEvidence: leakSuspected,
     ...(signal === undefined ? {} : { signal }),
   });
@@ -801,6 +826,7 @@ export function analyzeRuns(
     dropPairs,
     mode: runMode,
     ...(result.memory === undefined ? {} : { memory: result.memory }),
+    ...(result.load === undefined ? {} : { load: result.load }),
     ...(floors === undefined ? {} : { floors }),
     ...(noise === undefined ? {} : { noise }),
     ...(interim ? { interim } : {}),
@@ -962,6 +988,7 @@ export function analysisJson(analysis: ComparisonAnalysis): Record<string, unkno
     flowIssues: analysis.flowIssues,
     ...(analysis.memory === undefined ? {} : { memory: analysis.memory }),
     ...(analysis.serverMemory === undefined ? {} : { serverMemory: analysis.serverMemory }),
+    ...(analysis.load === undefined ? {} : { load: analysis.load }),
     skipped: analysis.skipped,
     notes: analysis.notes,
     ...(analysis.diagnostics === undefined ? {} : { diagnostics: analysis.diagnostics }),
@@ -978,13 +1005,17 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
     readonly queries: { readonly base: RunQueries[]; readonly pr: RunQueries[] };
     readonly calls: { readonly base: RunQueries[]; readonly pr: RunQueries[] };
     readonly serverCpu: { readonly base: CpuProfileSummary[]; readonly pr: CpuProfileSummary[] };
+    readonly serverRan: NonNullable<RunRecord['serverCoverage']>['ran'][];
   }
   const flows = new Map<string, Entry>();
   for (const run of runs) {
     const queries = run.failure === undefined ? run.metrics?.queries : undefined;
     const calls = run.failure === undefined ? run.metrics?.serverCalls : undefined;
     const serverProfile = run.failure === undefined ? run.serverProfile : undefined;
+    const serverRan =
+      run.failure === undefined && run.side === 'pr' ? run.serverCoverage?.ran : undefined;
     if (
+      serverRan === undefined &&
       run.evidence === undefined &&
       queries === undefined &&
       calls === undefined &&
@@ -999,21 +1030,24 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
         queries: { base: [], pr: [] },
         calls: { base: [], pr: [] },
         serverCpu: { base: [], pr: [] },
+        serverRan: [],
       };
       flows.set(run.flow, entry);
     }
     if (run.evidence !== undefined) entry[run.side].push(run.evidence);
     if (serverProfile !== undefined) entry.serverCpu[run.side].push(serverProfile);
+    if (serverRan !== undefined) entry.serverRan.push(serverRan);
     if (queries !== undefined) entry.queries[run.side].push(queries);
     if (calls !== undefined) entry.calls[run.side].push(callsAsQueries(calls));
   }
-  return [...flows].map(([flow, { base, pr, queries, calls, serverCpu }]) => ({
+  return [...flows].map(([flow, { base, pr, queries, calls, serverCpu, serverRan }]) => ({
     flow,
     base,
     pr,
     ...(queries.pr.length === 0 ? {} : { queries }),
     ...(calls.pr.length === 0 ? {} : { calls }),
     ...(serverCpu.pr.length === 0 || serverCpu.base.length === 0 ? {} : { serverCpu }),
+    ...(serverRan.length === 0 ? {} : { serverRan }),
   }));
 }
 
@@ -1068,6 +1102,8 @@ function comparisonJson(
     ...(result.memory === undefined ? {} : { memoryRuns: result.memory }),
     // D3.4: tables, indexes and scan kinds only; never a query's text or values.
     ...(result.queryPlans === undefined ? {} : { queryPlans: result.queryPlans }),
+    // §13 D5: every burst's numbers; endpoints by key only (IDs and secrets replaced).
+    ...(result.load === undefined ? {} : { loadRuns: result.load }),
     // §13 C7: counts per host; no bodies.
     ...(result.replay === undefined ? {} : { replay: result.replay }),
   };
@@ -1203,6 +1239,18 @@ function memoryProgress(io: CompareIo): (run: MemoryRunRecord) => void {
     io.stderr(
       `  [${String(run.sequence + 1).padStart(3)}] ${run.flow} · ${which} · ${run.side.padEnd(4)} ${outcome}\n`,
     );
+  };
+}
+
+/** `  load · pr   3/8 · 1,204 requests, p50 4.1 ms, p95 9.8 ms, 0 failed` (§13 D5). */
+function loadProgress(io: CompareIo): (burst: BurstResult) => void {
+  return (burst) => {
+    const which = burst.pair < 0 ? 'warm-up' : String(burst.pair + 1);
+    const outcome =
+      burst.failure !== undefined
+        ? `couldn't run: ${shorten(hideCredentials(burst.failure), 100)}`
+        : `${burst.requests.toLocaleString('en-US')} requests, p50 ${String(burst.p50)} ms, p95 ${String(burst.p95)} ms, ${String(burst.failed)} failed`;
+    io.stderr(`  load · ${burst.side.padEnd(4)} ${which} · ${outcome}\n`);
   };
 }
 

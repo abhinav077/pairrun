@@ -71,7 +71,7 @@ on:
         default: ''
     secrets:
       report-token:
-        description: A token to comment with instead of GitHub's own (GITHUB_TOKEN), so the comment comes from your bot. Set bot-login to its user name. A stub with secrets: inherit can name the secret PAIRRUN_REPORT_TOKEN instead.
+        description: "A token to comment with instead of GitHub's own (GITHUB_TOKEN), so the comment comes from your bot. Set bot-login to its user name. A stub with secrets: inherit can name the secret PAIRRUN_REPORT_TOKEN instead."
         required: false
 
 jobs:

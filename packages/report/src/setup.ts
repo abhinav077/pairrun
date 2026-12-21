@@ -46,7 +46,7 @@ export function guessLines(guess: GuessContext): string[] {
       ? ''
       : ` Only the PR has ${names(guess.newPages)}, so there was nothing to compare ${guess.newPages.length === 1 ? 'it' : 'them'} with.`;
   return [
-    `🔎 **No ${code(guess.path)} yet, so pairrun worked out a setup${what}** and opened ${names(guess.pages)} on both sides.${added} Until the file exists, runs count requests, errors and queries only, and never block.`,
+    `🔎 **No ${code(guess.path)} yet, so pairrun worked out a setup${what}** with ${guess.pages.length === 1 ? 'the page' : 'the pages'} ${names(guess.pages)}.${added} Until the file exists, runs count requests, errors and queries only, and never block.`,
   ];
 }
 

@@ -41,7 +41,7 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
     flows: pages.map((url) => ({ url })),
     schedule: 'every-push',
     configPath,
-    comments: ['', 'Worked out by pairrun, since the repository has no pairrun.yml.', ''],
+    comments: ['Worked out by pairrun, since the repository has no pairrun.yml.'],
   });
   const needsDatabaseFile =
     app.mode === 'commands' &&

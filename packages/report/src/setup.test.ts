@@ -13,7 +13,7 @@ const guess = {
 describe('a guessed setup in the comment (§13 A7)', () => {
   it('says there was no file, what was opened, and shows the file to commit', () => {
     expect(guessLines(guess).join('\n')).toBe(
-      '🔎 **No `pairrun.yml` yet, so pairrun worked out a setup for this Next.js app** and opened `/`, `/about` on both sides. Only the PR has `/new`, so there was nothing to compare it with. Until the file exists, runs count requests, errors and queries only, and never block.',
+      '🔎 **No `pairrun.yml` yet, so pairrun worked out a setup for this Next.js app** with the pages `/`, `/about`. Only the PR has `/new`, so there was nothing to compare it with. Until the file exists, runs count requests, errors and queries only, and never block.',
     );
     const details = guessDetails({ ...guess, file: 'docker-compose.pairrun-db.yml' }).join('\n');
     expect(details).toContain('```yaml\nversion: 1\napp:\n  start: npm start\n```');

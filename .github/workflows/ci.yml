@@ -1614,3 +1614,111 @@ jobs:
           { pgrep --list-full --full '[n]ext start|[n]ext-server' || [ $? -eq 1 ]; } | tee --append leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # M26: setup without a config file (§13 A7, A7b, I5b). On a branch without the shop's
+  # pairrun.yml, a PR that plants an N+1 query must be measured with a setup pairrun works
+  # out itself (quick mode, whatever is asked), with the file it used in the comment. A small
+  # app that needs APP_SECRET must fail naming it, pass with PAIRRUN_ENV_APP_SECRET, and
+  # never get an APP_SECRET that isn't marked for pairrun.
+  zero-config:
+    name: setup without a config file (shop, an app that needs a secret)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Remove the shop's pairrun.yml, and add an app that needs a secret
+        run: |
+          commit() { git add --all "$1"; git -c user.name=ci -c user.email=ci@example.invalid commit --quiet --message "$2"; }
+          here=$(git rev-parse HEAD)
+          git switch --quiet --create no-config
+          git rm --quiet examples/shop/pairrun.yml examples/shop/pairrun.compose.yml examples/shop/pairrun.scaled.yml
+          mkdir -p examples/needs-secret
+          cat > examples/needs-secret/package.json <<'EOF'
+          { "name": "needs-secret", "version": "1.0.0", "private": true, "scripts": { "start": "node server.js" } }
+          EOF
+          cat > examples/needs-secret/package-lock.json <<'EOF'
+          { "name": "needs-secret", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": { "": { "name": "needs-secret", "version": "1.0.0" } } }
+          EOF
+          cat > examples/needs-secret/server.js <<'EOF'
+          const secret = process.env.APP_SECRET;
+          if (!secret) throw new Error('APP_SECRET is not set');
+          if (secret !== 'a-test-value') throw new Error('got a secret that was not meant for pairrun');
+          require('node:http')
+            .createServer((request, response) => {
+              response.setHeader('content-type', 'text/html');
+              response.end('<!doctype html><title>Ready</title><h1>Hello</h1>');
+            })
+            .listen(Number(process.env.PORT));
+          EOF
+          commit examples 'No pairrun.yml'
+          git switch --quiet --create no-config-pr
+          (cd examples/shop && node scripts/plant.ts n-plus-one)
+          if git diff --quiet; then echo "nothing was planted"; exit 1; fi
+          echo '// changed' >> examples/needs-secret/server.js
+          commit examples 'Plant an N+1 query'
+          git switch --quiet --detach "$here"
+      - name: 'The shop without pairrun.yml: measured with a setup pairrun worked out'
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base no-config --pr no-config-pr --config examples/shop/pairrun.yml \
+            --full --out "$RUNNER_TEMP/shop" --json > shop.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          cp "$(find "$RUNNER_TEMP/shop" -name comment.md | head -n 1)" shop.md
+          cat shop.md
+          jq '{runMode, guessed, appFailure, findings: [.findings[] | {type, flow, verdict, subject, base, pr, cause}]}' shop.json
+          [ "$code" -eq 1 ]
+          jq --exit-status '
+            .runMode == "quick" and .appFailure == null
+            and .guessed.path == "examples/shop/pairrun.yml" and .guessed.framework == "Next.js"
+            and (.guessed.pages[0] == "/") and (.guessed.pages | length) == 5
+            and any(.findings[]; .type == "query-n-plus-one" and .verdict == "regression")
+          ' shop.json
+          grep -F '**No `examples/shop/pairrun.yml` yet, so pairrun worked out a setup for this Next.js app**' shop.md
+          grep -F 'The setup pairrun used, to keep as' shop.md
+      - name: 'An app that needs APP_SECRET: the error names it, and an unmarked secret is not passed'
+        env:
+          PAIRRUN_SECRETS_JSON: '{"APP_SECRET":"production"}'
+        run: |
+          code=0
+          GITHUB_STEP_SUMMARY="$RUNNER_TEMP/secret.md" GITHUB_OUTPUT="$RUNNER_TEMP/secret.out" \
+            pnpm --silent pairrun compare --base no-config --pr no-config-pr --config examples/needs-secret/pairrun.yml \
+            --github --out "$RUNNER_TEMP/secret" > secret.log 2>&1 || code=$?
+          cat secret.log "$RUNNER_TEMP/secret.md"
+          [ "$code" -eq 3 ]
+          grep -F "pairrun: the app says these variables aren't set: APP_SECRET" secret.log
+          grep -F 'PAIRRUN_ENV_APP_SECRET' "$RUNNER_TEMP/secret.md"
+          jq --exit-status '.kind == "error" and .setup.guessed and .setup.missing == ["APP_SECRET"]' \
+            "$RUNNER_TEMP/pairrun-report/report.json"
+      - name: 'The same app with PAIRRUN_ENV_APP_SECRET'
+        env:
+          PAIRRUN_SECRETS_JSON: '{"APP_SECRET":"production","PAIRRUN_ENV_APP_SECRET":"a-test-value"}'
+        run: |
+          pnpm --silent pairrun compare --base no-config --pr no-config-pr --config examples/needs-secret/pairrun.yml \
+            --json > ready.json
+          jq --exit-status '.runMode == "quick" and .appFailure == null and .guessed.pages == ["/"]' ready.json
+          if grep -rF 'a-test-value' ready.json; then echo "the secret is in the result"; exit 1; fi
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          docker volume ls --quiet --filter name=pairrun- | tee --append leftovers
+          { pgrep --list-full --full '[n]ext start|[n]ext-server|[n]eeds-secret' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

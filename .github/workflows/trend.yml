@@ -71,7 +71,7 @@ on:
         default: ''
     secrets:
       report-token:
-        description: A token to comment with instead of GitHub's own (GITHUB_TOKEN), so the comment comes from your bot. Set bot-login to its user name.
+        description: A token to comment with instead of GitHub's own (GITHUB_TOKEN), so the comment comes from your bot. Set bot-login to its user name. A stub with secrets: inherit can name the secret PAIRRUN_REPORT_TOKEN instead.
         required: false
 
 jobs:
@@ -173,7 +173,7 @@ jobs:
       - uses: abhinav077/pairrun/report@v1
         with:
           step: trend
-          github-token: ${{ secrets.report-token || github.token }}
+          github-token: ${{ secrets.report-token || secrets.PAIRRUN_REPORT_TOKEN || github.token }}
           bot-login: ${{ inputs.bot-login }}
           report-file: ${{ runner.temp }}/pairrun-trend/report.json
           base: ${{ needs.find.outputs.base }}

@@ -3,7 +3,7 @@ import { createServer, request as httpRequest, type Server } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { createSecureContext } from 'node:tls';
-import type { Browser } from '@playwright/test';
+import type { Browser, Page } from '@playwright/test';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { launchBrowser } from './browser.js';
@@ -357,9 +357,23 @@ describe('replay in a real browser', () => {
   it("records in one context, replays in the next; other sites' other ports still fail", async () => {
     if (browser === undefined || server === undefined) throw new Error('the browser did not start');
     server.setRecording(true);
+    // Chrome drops requests in flight when the machine's network changes, as it does
+    // when other tests start Docker networks; the replay server never sees them, so
+    // the page is loaded again then. The failed requests are kept to say why.
+    const failed: string[] = [];
+    const open = async (page: Page) => {
+      page.on('requestfailed', (request) => {
+        failed.push(`${request.url()} ${request.failure()?.errorText ?? ''}`);
+      });
+      for (let attempt = 0; attempt < 3; attempt++) {
+        failed.length = 0;
+        await page.goto(`${origin}/`);
+        if (!failed.some((line) => line.includes('ERR_NETWORK_CHANGED'))) return;
+      }
+    };
     const warmUp = await browser.newContext();
     const first = await warmUp.newPage();
-    await first.goto(`${origin}/`);
+    await open(first);
     expect(await first.evaluate('window.widget')).toBe(1);
     expect(await first.evaluate('window.pixel')).toBe('ok');
     await warmUp.close();
@@ -379,11 +393,7 @@ describe('replay in a real browser', () => {
     server.setRecording(false);
     const timed = await browser.newContext();
     const page = await timed.newPage();
-    const failed: string[] = [];
-    page.on('requestfailed', (request) => {
-      failed.push(`${request.url()} ${request.failure()?.errorText ?? ''}`);
-    });
-    await page.goto(`${origin}/`);
+    await open(page);
     const why = () =>
       `failed: ${failed.join(', ')}; summary: ${JSON.stringify(server?.summary())}; upstream: ${asked().join(', ')}`;
     expect(await page.evaluate('window.widget'), why()).toBe(1);

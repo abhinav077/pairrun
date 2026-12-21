@@ -343,11 +343,16 @@ describe('replay in a real browser', () => {
     await warmUp.close();
     // Both sites were fetched; Chrome may ask for one twice while recording
     // (GitHub's Chrome did), and the first answer is the one kept.
+    // Only the page's own sites: Chrome itself may call one of Google's at any
+    // moment (GitHub's Chrome reached www.gstatic.com), and that goes to the
+    // replay server too.
+    const PAGE_HOSTS = new Set(['cdn.third.example', 'pixel.third.example']);
+    const pageCalls = () => fake.calls.filter((call) => PAGE_HOSTS.has(call.host));
     const asked = () => fake.calls.map((call) => `${call.method} ${call.host}${call.path}`);
-    expect(new Set(fake.calls.map((call) => call.host)), asked().join(', ')).toEqual(
+    expect(new Set(pageCalls().map((call) => call.host)), asked().join(', ')).toEqual(
       new Set(['cdn.third.example', 'pixel.third.example']),
     );
-    const recorded = fake.calls.length;
+    const recorded = pageCalls().length;
 
     server.setRecording(false);
     const timed = await browser.newContext();
@@ -361,8 +366,8 @@ describe('replay in a real browser', () => {
     expect(otherPort).toBe('failed');
     await timed.close();
     // Nothing reached the real sites once recording stopped.
-    expect(fake.calls, asked().join(', ')).toHaveLength(recorded);
-    const hosts = server.summary().hosts;
+    expect(pageCalls(), asked().join(', ')).toHaveLength(recorded);
+    const hosts = server.summary().hosts.filter((h) => PAGE_HOSTS.has(h.host));
     expect(hosts.map((h) => h.host)).toEqual(['cdn.third.example', 'pixel.third.example']);
     for (const h of hosts) {
       expect(h.recorded, asked().join(', ')).toBeGreaterThan(0);

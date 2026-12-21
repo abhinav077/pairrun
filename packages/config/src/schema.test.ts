@@ -17,6 +17,7 @@ interface SchemaNode {
   readonly properties?: Record<string, SchemaNode>;
   readonly items?: { readonly anyOf: readonly SchemaNode[] };
   readonly additionalProperties?: SchemaNode | boolean;
+  readonly anyOf?: readonly SchemaNode[];
 }
 type Section =
   | 'app'
@@ -27,7 +28,8 @@ type Section =
   | 'noise'
   | 'calibration'
   | 'run'
-  | 'artifacts';
+  | 'artifacts'
+  | 'load';
 const schema = JSON.parse(readFileSync(join(ROOT, 'schema/pairrun.schema.json'), 'utf8')) as {
   readonly properties: Record<Section, SchemaNode>;
 };
@@ -70,6 +72,8 @@ describe('pairrun.schema.json', () => {
     expect(keys(p.calibration)).toEqual(CONFIG_KEYS.calibration.toSorted());
     expect(keys(p.run)).toEqual(CONFIG_KEYS.run.toSorted());
     expect(keys(p.artifacts)).toEqual(CONFIG_KEYS.artifacts.toSorted());
+    const loadObject = (p.load.anyOf ?? []).find((item) => item.properties !== undefined);
+    expect(keys(loadObject)).toEqual(CONFIG_KEYS.load.toSorted());
   });
 
   it.each(['examples/shop/pairrun.yml', 'examples/shop/pairrun.compose.yml'])(
@@ -99,7 +103,8 @@ flows:
   - file: perf/home.spec.ts
     memory: true
 auth: { setup: perf/login.setup.ts }
-network: { allow: [fonts.googleapis.com, "*.example.com"] }
+network: { allow: [fonts.googleapis.com, "*.example.com"], third_party: replay }
+load: { connections: 8, seconds: 5, pairs: 8, writes: false }
 run: { mode: quick, drafts: false, profile: none }
 thresholds:
   lcp: { floor: "5%" }
@@ -144,6 +149,9 @@ test_id_attribute: data-test
       'a reset without services',
       MINIMAL.replace('npm start', 'npm start\n  reset: { redis: redis-cli FLUSHALL }'),
     ],
+    ['load: lots', `${MINIMAL}load: lots\n`],
+    ['load with 65 connections', `${MINIMAL}load: { connections: 65 }\n`],
+    ['third_party: record', `${MINIMAL}network: { third_party: record }\n`],
     ['a test id attribute with a space', `${MINIMAL}test_id_attribute: "data test"\n`],
   ];
 

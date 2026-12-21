@@ -129,7 +129,7 @@ describe('parseConfig: valid files', () => {
         { kind: 'file', file: 'perf/checkout.spec.ts', memory: false },
         { kind: 'file', file: 'perf/login.spec.ts', memory: false },
       ],
-      network: { allow: [] },
+      network: { allow: [], thirdParty: 'block' },
       thresholds: {},
       noise: {},
       run: { mode: 'full', drafts: false, profile: 'none' },
@@ -197,7 +197,7 @@ describe('parseConfig: valid files', () => {
         { kind: 'url', url: '/', memory: false },
       ],
       auth: { setup: 'perf/login.setup.ts' },
-      network: { allow: ['fonts.googleapis.com', '*.example.com'] },
+      network: { allow: ['fonts.googleapis.com', '*.example.com'], thirdParty: 'block' },
       thresholds: { lcp: 5, cls: 0.05 },
       noise: {},
       run: { mode: 'full', drafts: false, profile: 'none' },
@@ -232,7 +232,7 @@ describe('parseConfig: valid files', () => {
         { kind: 'file', file: 'perf/home.spec.ts', memory: true },
       ],
       auth: { setup: 'perf/login.setup.ts' },
-      network: { allow: ['fonts.googleapis.com'] },
+      network: { allow: ['fonts.googleapis.com'], thirdParty: 'block' },
       thresholds: { lcp: 5 },
       noise: {},
       run: { mode: 'full', drafts: false, profile: 'none' },
@@ -252,7 +252,7 @@ describe('parseConfig: valid files', () => {
       version: 1,
       app: { mode: 'commands', start: 'npm start', ready: '/', secrets: [] },
       flows: [{ kind: 'file', file: 'perf/home.spec.ts', memory: false }],
-      network: { allow: [] },
+      network: { allow: [], thirdParty: 'block' },
       thresholds: {},
       noise: {},
       run: { mode: 'full', drafts: false, profile: 'none' },
@@ -652,9 +652,46 @@ describe('parseConfig: unknown and missing keys', () => {
     expect(problems(file(...MINIMAL, 'history: lots'))).toHaveLength(1);
   });
 
+  it('reads load: off by default, on with defaults, or its settings (§13 D5)', () => {
+    const read = (...lines: string[]) =>
+      parseConfig(file(...MINIMAL, ...lines), 'pairrun.yml').load;
+    expect(read()).toBeUndefined();
+    expect(read('load: off')).toBeUndefined();
+    expect(read('load: false')).toBeUndefined();
+    const defaults = { connections: 8, seconds: 5, pairs: 8, writes: false };
+    expect(read('load: on')).toEqual(defaults);
+    expect(read('load: true')).toEqual(defaults);
+    expect(read('load: { connections: 16, writes: true }')).toEqual({
+      ...defaults,
+      connections: 16,
+      writes: true,
+    });
+    expect(read('load: { seconds: 2, pairs: 20 }')).toEqual({ ...defaults, seconds: 2, pairs: 20 });
+    expect(problems(file(...MINIMAL, 'load: lots'))).toEqual([
+      'pairrun.yml:6:7: load must be on, off, or settings like connections: 8, not "lots"',
+    ]);
+    expect(problems(file(...MINIMAL, 'load: { connections: 65 }'))).toHaveLength(1);
+    expect(problems(file(...MINIMAL, 'load: { seconds: 1 }'))).toHaveLength(1);
+    expect(problems(file(...MINIMAL, 'load: { pairs: 3 }'))).toHaveLength(1);
+    expect(problems(file(...MINIMAL, 'load: { writes: on }'))).toHaveLength(1);
+    expect(problems(file(...MINIMAL, 'load: { users: 8 }'))).toHaveLength(1);
+  });
+
+  it('reads network.third_party: block by default, or replay (§13 C7)', () => {
+    const read = (...lines: string[]) =>
+      parseConfig(file(...MINIMAL, ...lines), 'pairrun.yml').network;
+    expect(read()).toEqual({ allow: [], thirdParty: 'block' });
+    expect(read('network: { third_party: replay }')).toEqual({ allow: [], thirdParty: 'replay' });
+    expect(read('network: { third_party: block, allow: [a.com] }')).toEqual({
+      allow: ['a.com'],
+      thirdParty: 'block',
+    });
+    expect(problems(file(...MINIMAL, 'network: { third_party: record }'))).toHaveLength(1);
+  });
+
   it('lists the known keys when nothing is close', () => {
     expect(problems(file(...MINIMAL, 'colour: blue'))).toEqual([
-      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, noise, calibration, run, comment, blocking, ignore, artifacts, test_id_attribute, commands, review_comments, history)',
+      'pairrun.yml:6:1: colour is an unknown key (known keys: version, app, flows, auth, network, thresholds, noise, calibration, run, comment, blocking, ignore, artifacts, test_id_attribute, commands, review_comments, history, load)',
     ]);
   });
 

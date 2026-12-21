@@ -29,8 +29,10 @@ import {
 import { logShiftToPercent } from '@pairrun/stats';
 
 import { problemId, type Dismissal } from './dismiss.js';
+import { escape, escapeCode } from './escape.js';
 import { historyLines, timingEntries, type HistorySignal } from './history.js';
 import { findingKey, metricKind, problems } from './problems.js';
+import { guessDetails, guessLines, missingLines, type GuessContext } from './setup.js';
 
 export const COMMENT_MARKER = '<!-- pairrun -->';
 /** At most this many rows in the visible table (G3). */
@@ -83,6 +85,8 @@ export interface CommentContext {
   readonly otel?: OtelContext;
   /** How many query shapes got a plan from both sides (spec §13 D3.4). */
   readonly queryPlans?: { readonly shapes: number };
+  /** The setup pairrun worked out, when the repository has no pairrun.yml (spec §13 A7). */
+  readonly guess?: GuessContext;
   /** Added by the report workflow (G1, G6, I3): how the result is used on the PR. */
   readonly github?: GithubContext;
   /** Problems dismissed with `/pairrun dismiss` (spec §13 G7b), already out of the analysis. */
@@ -164,6 +168,8 @@ export interface GithubContext {
   readonly costUsd?: number;
   /** The PR that adds pairrun (G15): measured with its own pairrun.yml, in quick mode. */
   readonly firstPr?: boolean;
+  /** The PR that adds pairrun.yml, with pairrun's workflows already there (spec §13 G15b). */
+  readonly addsConfig?: boolean;
   /**
    * Comment commands (spec §13 G8): the access they need, or `off`. When set (and not `off`),
    * problems get an id column and the comment says how to dismiss one.
@@ -253,10 +259,19 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   const lines: string[] = [COMMENT_MARKER, `## ${headline(analysis, dismissed.length)}`, ''];
   if (context.github?.firstPr === true) {
     lines.push(
-      "**This PR sets pairrun up.** pairrun's workflows aren't on the default branch yet, so this run used the PR's own `pairrun.yml`, in quick mode, and posted this comment itself. From the next PR on, pairrun measures as usual.",
+      context.guess === undefined
+        ? "**This PR sets pairrun up.** pairrun's workflows aren't on the default branch yet, so this run used the PR's own `pairrun.yml`, in quick mode, and posted this comment itself. From the next PR on, pairrun measures as usual."
+        : "**This PR sets pairrun up.** pairrun's workflows aren't on the default branch yet, so this run posted this comment itself.",
       '',
     );
   }
+  if (context.github?.addsConfig === true) {
+    lines.push(
+      "**This PR adds `pairrun.yml`.** This run used the PR's own copy and never blocks. Once it's merged, PRs are measured the way it says.",
+      '',
+    );
+  }
+  if (context.guess !== undefined) lines.push(...guessLines(context.guess), '');
   if (analysis.mode === 'quick' && analysis.appFailure === undefined) {
     const counted = hasQueries(analysis)
       ? 'Requests, errors and database queries'
@@ -268,6 +283,15 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   }
   if (analysis.appFailure !== undefined) {
     lines.push(...appFailureLines(analysis.appFailure, context), '');
+  }
+  if (analysis.appFailure?.missing !== undefined) {
+    lines.push(
+      ...missingLines({
+        missing: analysis.appFailure.missing,
+        guessed: context.guess !== undefined,
+      }),
+      '',
+    );
   }
   if (analysis.notRun !== undefined) lines.push(notRunLine(analysis.notRun), '');
   if (visible.length > 0) {
@@ -348,6 +372,8 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
       '',
     );
   }
+
+  if (context.guess !== undefined) lines.push(...guessDetails(context.guess), '');
 
   lines.push(
     '<details><summary>How this was measured</summary>',
@@ -1462,66 +1488,6 @@ function formatDuration(ms: number): string {
   const seconds = Math.round(ms / 1000);
   if (seconds < 60) return `${String(seconds)} s`;
   return `${String(Math.floor(seconds / 60))} min ${String(seconds % 60)} s`;
-}
-
-/**
- * For text inside a code span (backticks): only what can break the span or the
- * table row is replaced. `<`, `>` and `&` stay as they are: a code span can't
- * hold HTML, and GitHub shows `&lt;` inside one as typed, which would garble a
- * query like `total >= ?`.
- */
-function escapeCode(text: string): string {
-  return withoutInvisibles(text)
-    .replaceAll('|', '\\|')
-    .replaceAll('`', "'")
-    .replace(LINE_BREAKS, ' ');
-}
-
-/** Line breaks, including the Unicode line and paragraph separators. */
-const LINE_BREAKS = /[\r\n\u2028\u2029]+/g;
-/**
- * Control characters (but tab and the line breaks above), and the bidirectional
- * controls that can make text read differently than it is (`Trojan Source`).
- */
-const INVISIBLES =
-  // eslint-disable-next-line no-control-regex -- matching control characters is the point
-  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-/** A zero-width space: breaks a mention, an issue link or an autolink without showing. */
-const ZWSP = '\u200b';
-
-function withoutInvisibles(text: string): string {
-  return text.replace(INVISIBLES, '');
-}
-
-/**
- * Keep table cells and HTML intact: escape Markdown table pipes and HTML, and
- * the characters that would turn a name into emphasis, a link or a strike
- * (`*`, `_`, `[`, `]`, `~`), and what would ping someone or link somewhere. For text
- * outside backticks; inside them, use escapeCode. Control and bidirectional
- * characters are removed from both.
- */
-export function escape(text: string): string {
-  return (
-    withoutInvisibles(text)
-      // First, so the backslashes added below stay as they are.
-      .replaceAll('\\', '\\\\')
-      .replace(/[*_[\]~]/g, '\\$&')
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('|', '\\|')
-      .replaceAll('`', "'")
-      // A lone carriage return ends a line on GitHub too.
-      .replace(LINE_BREAKS, ' ')
-      // Nobody gets pinged (`@name`, `@org/team`), no issue gets a link back (`#12`,
-      // `GH-12`), and no address becomes a link (`https://…`). Inside backticks
-      // GitHub does none of this, so escapeCode leaves them.
-      .replace(/@(?=[\w-])/g, `@${ZWSP}`)
-      .replace(/#(?=\d)/g, `#${ZWSP}`)
-      .replace(/\b(GH)-(?=\d)/gi, `$1-${ZWSP}`)
-      .replace(/:\/\//g, `:${ZWSP}//`)
-      .replace(/\bwww\./gi, (m) => `${m.slice(0, 3)}${ZWSP}.`)
-  );
 }
 
 /**

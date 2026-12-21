@@ -26,8 +26,10 @@ import {
   formatComment,
   parseCommands,
   problems,
+  setupHelpLines,
   type CommentContext,
   type DismissCommand,
+  type SetupHelp,
 } from '@pairrun/report';
 
 import { readHistory } from './history.js';
@@ -44,6 +46,21 @@ const MAX_STATUS_CHARS = 140;
 export const USD_PER_MINUTE = 0.006;
 /** The user GitHub's own token comments as. */
 export const ACTIONS_BOT = 'github-actions[bot]';
+
+/**
+ * The `bot-login` input (§13 I1b): the user a custom token comments as. Undefined when it's
+ * empty, for GitHub's own token.
+ */
+export function botLogin(text: string | undefined): string | undefined {
+  const login = text?.trim() ?? '';
+  if (login === '') return undefined;
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$/.test(login)) {
+    throw new Error(
+      `bot-login must be a GitHub user name, like my-bot or my-app[bot]; got "${login.slice(0, 60)}"`,
+    );
+  }
+  return login;
+}
 /** At most this many pages of a PR's files (100 each): GitHub lists at most 3,000. */
 const MAX_FILE_PAGES = 30;
 
@@ -182,7 +199,11 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
   // G14: a PR that changes pairrun's workflow or settings measured itself with them.
   const files = await listFiles(api, repo, pr.number);
   const touched = pairrunFilesChanged(files, run.path, settings.configPath);
-  if (touched.length > 0) {
+  // §13 G15b: with no pairrun.yml on the default branch, a PR that adds just that file sets
+  // pairrun up. There's no check to weaken: without the file nothing blocks.
+  const addsConfig = !config.found && touched.length === 1 && touched[0] === settings.configPath;
+  if (addsConfig) log.push(`The PR adds ${settings.configPath}: reported as a setup PR.`);
+  if (touched.length > 0 && !addsConfig) {
     log.push(`Not trusted: the PR changes ${touched.join(', ')}.`);
     const comment =
       config.comment === 'never'
@@ -197,9 +218,11 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
 
   const loaded = await loadReport(api, repo, run.id, log);
   if (!loaded.ok) {
+    // §13 A7b: an error whoever set pairrun up can fix is worth a comment of its own.
     const comment =
-      config.comment === 'always' || (config.comment === 'changes' && (await comments.exists()))
-        ? await comments.write(errorComment(loaded.reason, runUrl), sha)
+      config.comment === 'always' ||
+      (config.comment === 'changes' && (loaded.setup !== undefined || (await comments.exists())))
+        ? await comments.write(errorComment(loaded.reason, runUrl, loaded.setup), sha)
         : 'none';
     const status = await setStatus({
       state: 'success',
@@ -239,6 +262,7 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
       blocking: config.blocking,
       runUrl,
       ...runnerMinutes(event),
+      ...(addsConfig ? { addsConfig } : {}),
       commands: config.commands,
     },
     ...(dismissed.length > 0 ? { dismissed } : {}),
@@ -421,7 +445,8 @@ export async function reportFirstPr(
       ? parsed.reason
       : `the comparison failed: ${parsed.report.kind === 'error' ? parsed.report.message : ''}`;
     if (!parsed.ok) log.push(`Refused report.json: ${parsed.detail}`);
-    comment = await comments.write(errorComment(reason, runUrl), sha);
+    const setup = parsed.ok && parsed.report.kind === 'error' ? parsed.report.setup : undefined;
+    comment = await comments.write(errorComment(reason, runUrl, setup), sha);
     status = { state: 'success', description: `pairrun error: ${reason}` };
   } else {
     const { analysis, context } = parsed.report;
@@ -526,6 +551,8 @@ export interface ReportConfig {
   readonly reviewComments: boolean;
   /** Merged PRs the comment's history reads (spec §13 H2); 0 = off. */
   readonly history: number;
+  /** The default branch has the file. */
+  readonly found: boolean;
 }
 
 /**
@@ -544,6 +571,7 @@ export async function readConfig(
     commands: 'write',
     reviewComments: true,
     history: DEFAULT_HISTORY,
+    found: false,
   };
   const text = await api.file(configPath, defaultBranch);
   if (text === undefined) {
@@ -558,12 +586,13 @@ export async function readConfig(
       commands: config.commands,
       reviewComments: config.reviewComments,
       history: config.history,
+      found: true,
     };
   } catch (error) {
     log.push(
       `${configPath} on the default branch doesn't parse (${String(error)}): warn-only, comment on changes.`,
     );
-    return defaults;
+    return { ...defaults, found: true };
   }
 }
 
@@ -571,7 +600,12 @@ export async function readConfig(
 
 type LoadedReport =
   | { readonly ok: true; readonly analysis: ComparisonAnalysis; readonly context: CommentContext }
-  | { readonly ok: false; readonly kind: 'refused' | 'error'; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly kind: 'refused' | 'error';
+      readonly reason: string;
+      readonly setup?: SetupHelp;
+    };
 
 async function loadReport(
   api: GithubApi,
@@ -624,6 +658,7 @@ async function loadReport(
       ok: false,
       kind: 'error',
       reason: `the comparison failed: ${parsed.report.message}`,
+      ...(parsed.report.setup === undefined ? {} : { setup: parsed.report.setup }),
     };
   }
   return { ok: true, analysis: parsed.report.analysis, context: parsed.report.context };
@@ -712,14 +747,17 @@ function notTrustedComment(files: readonly string[], runUrl: string): string {
   ].join('\n');
 }
 
-function errorComment(reason: string, runUrl: string): string {
+function errorComment(reason: string, runUrl: string, setup?: SetupHelp): string {
   return [
     COMMENT_MARKER,
     '## pairrun · pairrun error',
     '',
     `pairrun has no result for this commit: ${escape(cut(reason, 500))}.`,
     '',
-    `This is pairrun's problem, not the PR's, and it never blocks a merge. [The run](${runUrl}) has the details.`,
+    ...(setup === undefined ? [] : setupHelpLines(setup)),
+    setup === undefined
+      ? `This is pairrun's problem, not the PR's, and it never blocks a merge. [The run](${runUrl}) has the details.`
+      : `This is about pairrun's setup, not this PR's change, and it never blocks a merge. [The run](${runUrl}) has the app's log.`,
     '',
   ].join('\n');
 }

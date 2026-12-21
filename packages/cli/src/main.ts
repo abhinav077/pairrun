@@ -17,6 +17,7 @@ import { DISMISSALS_USAGE, parseDismissalsArgs, runDismissals } from './dismissa
 import { DOCTOR_USAGE, parseDoctorArgs, runDoctor } from './doctor-command.js';
 import { parseUninstallArgs, runUninstall, UNINSTALL_USAGE } from './uninstall-command.js';
 import { INIT_USAGE, parseInitArgs, runInit, type InitIo } from './init-command.js';
+import { setupHelpOf } from './setup-help.js';
 import { MCP_USAGE, parseMcpArgs, runMcp } from './mcp-command.js';
 import { pairrunVersion } from './version.js';
 import { parseWarmArgs, runWarm, WARM_USAGE } from './warm-command.js';
@@ -158,11 +159,16 @@ export async function main(
     } else {
       io.stderr(`pairrun error: ${message}\n`);
     }
+    const setup = setupHelpOf(error);
+    if (setup !== undefined && setup.missing.length > 0) {
+      io.stderr(`pairrun: the app says these variables aren't set: ${setup.missing.join(', ')}\n`);
+    }
     // On GitHub, the summary page says pairrun failed, so a run with no result isn't blank.
     if (github) {
       reportErrorToGithub(code === EXIT.interrupted ? 'stopped' : message, code, {
         env: io.env ?? process.env,
         log: io.stderr,
+        ...(setup === undefined ? {} : { setup }),
       });
     }
     return code;

@@ -18,7 +18,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, posix, resolve } from 'node:path';
+import { basename, dirname, join, posix, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import {
@@ -47,6 +47,7 @@ import { withStepRecorder, type Flow, type StorageState } from './flow-api.js';
 import {
   addWorktree,
   changedLockfiles,
+  filesAtCommit,
   findRepo,
   mergeBase,
   prDiff,
@@ -96,7 +97,7 @@ import {
   type Side,
   type StrayErrors,
 } from './run-loop.js';
-import { withSecrets } from './secrets.js';
+import { prefixedSecrets, withSecrets } from './secrets.js';
 
 /**
  * Something about how pairrun was asked to run is wrong: an unknown ref, no
@@ -105,6 +106,32 @@ import { withSecrets } from './secrets.js';
  */
 export class UsageError extends Error {
   override name = 'UsageError';
+}
+
+/** What a guess is made from (spec §13 A7): base's files on disk, and both commits' file names. */
+export interface GuessInput {
+  /** The folder pairrun.yml would be in, in a checkout of the merge base. */
+  readonly dir: string;
+  /** pairrun.yml's path, from the repository's top folder. */
+  readonly configPath: string;
+  /** Paths from that folder. */
+  readonly baseFiles: readonly string[];
+  readonly prFiles: readonly string[];
+}
+
+/** A setup worked out at run time, because neither commit has a pairrun.yml (spec §13 A7). */
+export interface GuessedSetup {
+  readonly config: PairrunConfig;
+  /** The pairrun.yml it was parsed from. */
+  readonly text: string;
+  readonly framework?: string;
+  readonly pages: readonly string[];
+  /** Pages only the PR has. */
+  readonly newPages: readonly string[];
+  /** Variable names in the app's example environment. */
+  readonly envExample: readonly string[];
+  /** Files the setup needs that aren't in the repository, from the config's folder. */
+  readonly files: readonly { readonly path: string; readonly text: string }[];
 }
 
 export interface CompareRefsOptions {
@@ -183,6 +210,13 @@ export interface CompareRefsOptions {
   readonly coverageCache?: string;
   /** Run every flow, whatever the PR changed (`--all-flows`, B6g). Coverage is still written. */
   readonly allFlows?: boolean;
+  /**
+   * Works a setup out when neither commit has pairrun.yml (spec §13 A7); the run is then quick,
+   * whatever `mode` says. Without it, a missing file is a UsageError.
+   */
+  readonly guess?: (input: GuessInput) => Promise<GuessedSetup>;
+  /** Called with the guess before anything is built, so a failure later can show it. */
+  readonly onGuess?: (guess: GuessedSetup) => void;
 }
 
 /** Which flows ran and why (B6f), for the comment and the result. */
@@ -227,6 +261,8 @@ export interface CompareRefsSetup {
   readonly configPath: string;
   readonly configFrom: 'base' | 'pr';
   readonly config: PairrunConfig;
+  /** The setup pairrun worked out, when neither commit has pairrun.yml (§13 A7). */
+  readonly guessed?: GuessedSetup;
   /** Full or quick (J6), and the pairs (quick: runs per side) that were planned. */
   readonly mode: RunMode;
   readonly pairs: number;
@@ -295,6 +331,8 @@ export type CompareRefsResult =
       readonly kind: 'pr-failed';
       readonly stage: Stage;
       readonly message: string;
+      /** Variables the PR's app says are missing (§13 A7b). */
+      readonly missing?: readonly string[];
     });
 
 export interface RefCheckpoints {
@@ -343,18 +381,27 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     });
     const configPath = posix.normalize(posix.join(repo.prefix, toPosix(options.configFile)));
     const configChoice = options.configFrom ?? 'base';
-    const { config: mergeBaseConfig, from: configFrom } = await readConfig(
-      repo.root,
-      configPath,
-      baseSha,
-      prSha,
-      configChoice,
-    );
+    const found = await findConfig(repo.root, configPath, baseSha, prSha, configChoice);
+    // A7: no file anywhere. The guess comes from the merge base (G14).
+    let guessed: GuessedSetup | undefined;
+    let configured = found;
+    if (configured === undefined) {
+      guessed = await guessConfig(options, {
+        root: repo.root,
+        configPath,
+        baseSha,
+        prSha,
+        tip,
+        env,
+      });
+      configured = { config: guessed.config, from: 'base' };
+    }
+    const { config: mergeBaseConfig, from: configFrom } = configured;
     // G15: base has no pairrun.yml yet, so this is the PR that sets pairrun up.
     const firstPr = configFrom === 'pr' && configChoice === 'base';
     // G6b: a calibration made after the PR branched still counts.
     const { config, note: noiseNote } =
-      configFrom === 'base' && configChoice === 'base' && tip !== baseSha
+      guessed === undefined && configFrom === 'base' && configChoice === 'base' && tip !== baseSha
         ? noiseFromTip(
             mergeBaseConfig,
             await readFileAtCommit(repo.root, tip, configPath),
@@ -366,24 +413,52 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     log(
       `pairrun: base ${options.base} → merge base ${shortSha(baseSha)}, PR ${options.pr} ${shortSha(prSha)}`,
     );
+    if (guessed !== undefined) {
+      log(
+        `pairrun: no ${configPath} in either commit, so pairrun worked out a setup from base's files:`,
+      );
+      for (const line of guessed.text.trimEnd().split('\n')) log(`  │ ${line}`);
+      for (const page of guessed.newPages) {
+        log(`pairrun: note: only the PR has the page ${page}, so it isn't compared`);
+      }
+    }
     log(
-      `pairrun: ${configPath} from the ${configFrom === 'base' ? (configChoice === 'pr' ? 'base commit (the PR has none)' : 'base commit') : configChoice === 'pr' ? 'PR commit (--config-from pr)' : 'PR (base has none yet)'}; ` +
-        `the app starts with ${config.app.mode === 'compose' ? 'Docker Compose' : 'plain commands'}`,
+      guessed !== undefined
+        ? `pairrun: the app starts with ${config.app.mode === 'compose' ? 'Docker Compose' : 'plain commands'}`
+        : `pairrun: ${configPath} from the ${configFrom === 'base' ? (configChoice === 'pr' ? 'base commit (the PR has none)' : 'base commit') : configChoice === 'pr' ? 'PR commit (--config-from pr)' : 'PR (base has none yet)'}; ` +
+            `the app starts with ${config.app.mode === 'compose' ? 'Docker Compose' : 'plain commands'}`,
     );
     if (noiseNote !== undefined) log(`pairrun: ${noiseNote}`);
     for (const note of config.notes) log(`pairrun: note: ${note}`);
-    const secrets = withSecrets(env, config.app.secrets, options.secrets ?? {});
+    // I5b: with no file to name them, only secrets marked for the app are passed on.
+    const marked = guessed === undefined ? undefined : prefixedSecrets(options.secrets ?? {});
+    const secrets = withSecrets(
+      env,
+      marked === undefined ? config.app.secrets : Object.keys(marked),
+      marked ?? options.secrets ?? {},
+    );
+    if (marked !== undefined && Object.keys(marked).length > 0) {
+      log(`pairrun: the app gets ${Object.keys(marked).join(', ')} from PAIRRUN_ENV_ secrets`);
+    }
     for (const name of secrets.missing) {
       log(
         `pairrun: note: app.secrets names ${name}, but it isn't set; the app runs without it (fork PRs get no secrets)`,
       );
     }
-    const mode: RunMode = options.mode ?? config.run.mode;
+    // A7: a guessed setup only counts, whatever was asked for.
+    const mode: RunMode = guessed === undefined ? (options.mode ?? config.run.mode) : 'quick';
+    if (guessed !== undefined && options.mode === 'full') {
+      log(`pairrun: note: quick mode, not full: timing needs a ${configPath}`);
+    }
     // E8: checkpoints only in a full run whose number of pairs wasn't fixed.
     const checkpoints =
       mode === 'full' && options.pairs === undefined ? options.checkpoints : undefined;
+    const asked =
+      guessed === undefined || options.pairs === undefined
+        ? options.pairs
+        : Math.min(options.pairs, QUICK_RUNS);
     const pairs =
-      options.pairs ??
+      asked ??
       (mode === 'quick'
         ? QUICK_RUNS
         : (checkpoints?.at[checkpoints.at.length - 1] ?? options.defaultPairs));
@@ -407,7 +482,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     }
     const study: AppliedStudy = { ...settings, ...(split === undefined ? {} : { cpus: split }) };
     const calibration =
-      configFrom === 'base'
+      configFrom === 'base' && guessed === undefined
         ? await calibrationStatus(repo.root, baseSha, configPath, config, new Date())
         : undefined;
     const setup = {
@@ -418,6 +493,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       configPath,
       configFrom,
       config,
+      ...(guessed === undefined ? {} : { guessed }),
       mode,
       pairs,
       machine: machineInfo(env),
@@ -439,7 +515,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       config,
       appPath,
       coverageDir,
-      off: options.allFlows === true || firstPr,
+      off: options.allFlows === true || firstPr || guessed !== undefined,
     });
     if (plan.line !== '') log(`pairrun: ${plan.line}`);
     const { selection } = plan;
@@ -462,6 +538,18 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     mkdirSync(workDir, { recursive: true });
     cleanup.add('release the lock', takeLock(join(workDir, 'lock')));
     const sides = {} as Record<Side, AppSide>;
+    // A7: the files a guessed setup needs, in a folder of pairrun's own.
+    const guessedDir = join(workDir, 'guessed');
+    if (guessed !== undefined && guessed.files.length > 0) {
+      cleanup.add('remove the guessed setup', () => {
+        rmSync(guessedDir, { recursive: true, force: true });
+        return Promise.resolve();
+      });
+      for (const file of guessed.files) {
+        mkdirSync(dirname(join(guessedDir, file.path)), { recursive: true });
+        writeFileSync(join(guessedDir, file.path), file.text);
+      }
+    }
     // Base's build, saved by an earlier comparison with the same merge base (C1).
     const savedBuild =
       options.buildCache === undefined || config.app.mode !== 'commands'
@@ -493,9 +581,11 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         cleanup,
         ...(signal === undefined ? {} : { signal }),
         ...(env['PAIRRUN_DOCKER_CACHE'] === 'gha' ? { dockerCache: 'gha' as const } : {}),
-        ...(side === 'base' && configFrom === 'pr'
-          ? { servicesFallbackDir: join(workDir, 'pr', appPath) }
-          : {}),
+        ...(guessed !== undefined
+          ? { servicesFallbackDir: guessedDir }
+          : side === 'base' && configFrom === 'pr'
+            ? { servicesFallbackDir: join(workDir, 'pr', appPath) }
+            : {}),
         // B6h: what base's build runs, for the coverage file full runs write.
         ...(side === 'base' && mode === 'full' ? { buildCoverage: true } : {}),
         study: {
@@ -521,6 +611,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         kind: 'pr-failed',
         stage,
         message: error.message,
+        ...(error.missing.length === 0 ? {} : { missing: error.missing }),
       };
     };
 
@@ -1188,15 +1279,76 @@ export async function readConfig(
   prSha: string,
   prefer: 'base' | 'pr' = 'base',
 ): Promise<{ readonly config: PairrunConfig; readonly from: 'base' | 'pr' }> {
+  const found = await findConfig(root, path, baseSha, prSha, prefer);
+  if (found === undefined) throw noConfig(root, path);
+  return found;
+}
+
+/** readConfig's answer, or undefined when neither commit has the file. */
+async function findConfig(
+  root: string,
+  path: string,
+  baseSha: string,
+  prSha: string,
+  prefer: 'base' | 'pr',
+): Promise<{ readonly config: PairrunConfig; readonly from: 'base' | 'pr' } | undefined> {
   const order = prefer === 'base' ? (['base', 'pr'] as const) : (['pr', 'base'] as const);
   for (const from of order) {
     const text = await readFileAtCommit(root, from === 'base' ? baseSha : prSha, path);
     if (text !== undefined) return { config: parseConfig(text, path), from };
   }
+  return undefined;
+}
+
+function noConfig(root: string, path: string): UsageError {
   const local = existsSync(join(root, path))
     ? ' It exists in your folder: commit it first, since pairrun compares commits.'
     : '';
-  throw new UsageError(`Neither commit has ${path}.${local}`);
+  return new UsageError(`Neither commit has ${path}.${local}`);
+}
+
+/**
+ * Works a setup out for a repository without pairrun.yml (spec §13 A7), from a checkout of the
+ * merge base that is removed again right after. Not when there is a file pairrun should be
+ * using: one that isn't committed yet, or one the target branch got after the PR branched.
+ */
+async function guessConfig(
+  options: CompareRefsOptions,
+  at: {
+    readonly root: string;
+    readonly configPath: string;
+    readonly baseSha: string;
+    readonly prSha: string;
+    readonly tip: string;
+    readonly env: NodeJS.ProcessEnv;
+  },
+): Promise<GuessedSetup> {
+  const { root, configPath, baseSha, prSha, tip } = at;
+  const uncommitted =
+    existsSync(join(root, configPath)) &&
+    (await readFileAtCommit(root, await resolveRef(root, 'HEAD'), configPath)) === undefined;
+  if (options.guess === undefined || uncommitted) throw noConfig(root, configPath);
+  if (tip !== baseSha && (await readFileAtCommit(root, tip, configPath)) !== undefined) {
+    throw new UsageError(
+      `${options.base} has a ${configPath}, but this PR branched before it was added. Update the branch (merge or rebase on ${options.base}) and push`,
+    );
+  }
+  const appPath = posix.dirname(configPath);
+  // Its own folder per process: the lock on pairrun's work folder isn't taken yet.
+  const checkout = join(cacheRoot(at.env), `guess-${baseSha.slice(0, 12)}-${String(process.pid)}`);
+  try {
+    await addWorktree(root, checkout, baseSha);
+    const guess = await options.guess({
+      dir: join(checkout, appPath),
+      configPath,
+      baseFiles: await filesAtCommit(root, baseSha, appPath),
+      prFiles: await filesAtCommit(root, prSha, appPath),
+    });
+    options.onGuess?.(guess);
+    return guess;
+  } finally {
+    await removeWorktree(root, checkout);
+  }
 }
 
 export async function resolveRef(root: string, ref: string): Promise<string> {

@@ -3,7 +3,7 @@
  * `$GITHUB_STEP_SUMMARY`, with a link to the raw files. Needs no write token.
  */
 
-import { escape } from '@pairrun/report';
+import { escape, setupHelpLines, type SetupHelp } from '@pairrun/report';
 
 /** GitHub refuses a step summary over 1 MiB. */
 export const MAX_SUMMARY_BYTES = 1024 * 1024;
@@ -29,14 +29,17 @@ export function jobSummary(comment: string, links: SummaryLinks = {}): string {
 }
 
 /** A short summary for when pairrun itself failed before it had a result. */
-export function errorSummary(message: string, links: SummaryLinks = {}): string {
+export function errorSummary(message: string, links: SummaryLinks = {}, setup?: SetupHelp): string {
   const lines = [
     '<!-- pairrun -->',
     '## pairrun · pairrun error',
     '',
     `pairrun couldn't finish the comparison: ${escape(message)}`,
     '',
-    "This is pairrun's problem, not the PR's. The run log has the details.",
+    ...(setup === undefined ? [] : setupHelpLines(setup)),
+    setup === undefined
+      ? "This is pairrun's problem, not the PR's. The run log has the details."
+      : "This is about pairrun's setup, not this PR's change. The run log has the app's own lines.",
   ];
   return jobSummary(lines.join('\n'), links);
 }

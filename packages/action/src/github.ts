@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 
 import type { ComparisonAnalysis } from '@pairrun/analysis';
-import type { CommentContext } from '@pairrun/report';
+import type { CommentContext, SetupHelp } from '@pairrun/report';
 
 import { annotations, workflowCommand } from './annotations.js';
 import { REPORT_SCHEMA, writeReportFile } from './report-file.js';
@@ -56,22 +56,32 @@ export function reportToGithub(report: GithubReport, io: GithubIo): void {
     'report-file': reportFile,
     outcome: report.analysis.outcome,
     'exit-code': String(report.exitCode),
+    // A7: the Action never fails its job for a setup pairrun guessed.
+    guessed: String(report.context.guess !== undefined),
     annotations: String(notes.length),
   });
 }
 
 /** When pairrun failed before it had a result: a short summary page and the exit code. */
-export function reportErrorToGithub(message: string, exitCode: number, io: GithubIo): void {
+export function reportErrorToGithub(
+  message: string,
+  exitCode: number,
+  io: GithubIo & {
+    /** What would fix the setup (§13 A7b), when pairrun knows. */
+    readonly setup?: SetupHelp;
+  },
+): void {
   const link = runUrl(io.env);
   appendTo(
     io.env['GITHUB_STEP_SUMMARY'],
-    errorSummary(message, link === undefined ? {} : { runUrl: link }),
+    errorSummary(message, link === undefined ? {} : { runUrl: link }, io.setup),
   );
   const reportFile = writeReportFile(io.env, {
     schema: REPORT_SCHEMA,
     kind: 'error',
     message,
     exitCode,
+    ...(io.setup === undefined ? {} : { setup: io.setup }),
   });
   writeOutputs(io.env, {
     'report-file': reportFile,

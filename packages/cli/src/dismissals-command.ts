@@ -7,7 +7,7 @@
 import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 
-import { countDismissals, formatDismissalCount, restApi } from '@pairrun/action';
+import { botLogin, countDismissals, formatDismissalCount, restApi } from '@pairrun/action';
 
 import { ConfigError, EXIT, type CompareIo } from './compare-command.js';
 
@@ -21,6 +21,8 @@ GH_TOKEN, or the GitHub CLI's login (gh auth token).
 Options:
   --repo <owner/name>  the repository (default: this checkout's origin on GitHub)
   --prs <n>            how many of the latest updated PRs to read (default 100)
+  --bot-login <user>   the user pairrun comments as, when its workflows use a token
+                       of your own (default github-actions[bot])
   --json               print the count as JSON
   -h, --help           show this help`;
 
@@ -28,6 +30,7 @@ export interface DismissalsArgs {
   readonly repo?: string;
   readonly prs: number;
   readonly json: boolean;
+  readonly botLogin?: string;
 }
 
 export function parseDismissalsArgs(argv: readonly string[]): DismissalsArgs | 'help' {
@@ -38,6 +41,7 @@ export function parseDismissalsArgs(argv: readonly string[]): DismissalsArgs | '
       options: {
         repo: { type: 'string' },
         prs: { type: 'string' },
+        'bot-login': { type: 'string' },
         json: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -56,8 +60,15 @@ export function parseDismissalsArgs(argv: readonly string[]): DismissalsArgs | '
   if (v.repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(v.repo)) {
     throw new ConfigError(`--repo must look like owner/name; got "${v.repo}"`);
   }
+  let bot: string | undefined;
+  try {
+    bot = botLogin(v['bot-login']);
+  } catch (error) {
+    throw new ConfigError(`--${error instanceof Error ? error.message : String(error)}`);
+  }
   return {
     ...(v.repo === undefined ? {} : { repo: v.repo }),
+    ...(bot === undefined ? {} : { botLogin: bot }),
     prs: Number(prs),
     json: v.json === true,
   };
@@ -91,7 +102,11 @@ export async function runDismissals(args: DismissalsArgs, io: DismissalsIo): Pro
     repo,
     ...(io.fetch === undefined ? {} : { fetch: io.fetch }),
   });
-  const count = await countDismissals(api, { repo, prs: args.prs });
+  const count = await countDismissals(api, {
+    repo,
+    prs: args.prs,
+    ...(args.botLogin === undefined ? {} : { bot: args.botLogin }),
+  });
   io.stdout(
     args.json
       ? `${JSON.stringify({ repo, ...count }, null, 2)}\n`

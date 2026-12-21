@@ -24,6 +24,8 @@ import {
   takeLock,
   UsageError,
   type CompareRefsOptions,
+  type GuessedSetup,
+  type GuessInput,
 } from './compare-refs.js';
 
 const CONFIG = `version: 1
@@ -41,6 +43,13 @@ createServer((request, response) => {
   response.end('<!doctype html><title>Tiny</title><h1>Hello from the tiny app</h1>');
 }).listen(Number(process.env.PORT));
 `;
+
+/** The tiny app, refusing to start without a setting (§13 A7b). */
+const SECRET_SERVER = `if (!process.env.APP_SECRET) {
+  console.error('Error: APP_SECRET is not set');
+  process.exit(1);
+}
+${SERVER}`;
 
 const BROKEN = `console.error('the tiny app is broken');
 process.exit(1);
@@ -244,6 +253,16 @@ beforeAll(() => {
   branch('docs-only', 'main', { 'README.md': 'docs\n' });
   branch('unused-script', 'main', { 'public/unused.js': 'one\n' });
   branch('unused-script-pr', 'unused-script', { 'public/unused.js': 'two\n' });
+  // A7: the same app without pairrun.yml, and PRs from it.
+  git('switch', '--quiet', '--create', 'no-config', 'main');
+  git('rm', '--quiet', 'pairrun.yml');
+  write('server.mjs', SECRET_SERVER);
+  git('commit', '--quiet', '--no-gpg-sign', '--all', '-m', 'no pairrun.yml');
+  branch('no-config-pr', 'no-config', { 'server.mjs': `${SECRET_SERVER}// changed\n` });
+  branch('no-config-broken', 'no-config', {
+    'server.mjs': "console.error('NEW_KEY is not set');\nprocess.exit(1);\n",
+  });
+  branch('config-later', 'no-config', { 'pairrun.yml': CONFIG });
   git('switch', '--quiet', 'main');
 });
 
@@ -508,6 +527,73 @@ describe('compareRefs', () => {
     expect(git('worktree', 'list').split('\n')).toHaveLength(1);
     expect(leftovers()).toEqual([]);
   }, 120_000);
+});
+
+describe('compareRefs without a pairrun.yml (§13 A7)', () => {
+  /** Stands in for init's detection, which lives in the CLI. */
+  const seen: GuessInput[] = [];
+  const guess = (input: GuessInput): Promise<GuessedSetup> => {
+    seen.push(input);
+    expect(readdirSync(input.dir)).toContain('server.mjs');
+    return Promise.resolve({
+      config: parseConfig(CONFIG, 'pairrun.yml'),
+      text: CONFIG,
+      pages: ['/'],
+      newPages: [],
+      envExample: [],
+      files: [],
+    });
+  };
+  const secrets = { PAIRRUN_ENV_APP_SECRET: 'test', APP_SECRET: 'production' };
+
+  it('guesses from the merge base, only counts, and passes marked secrets only', async () => {
+    const lines: string[] = [];
+    seen.length = 0;
+    const result = await compareRefs({
+      ...options('no-config', 'no-config-pr'),
+      mode: 'full',
+      pairs: 9,
+      secrets,
+      guess,
+      log: (line) => lines.push(line),
+    });
+    expect(result).toMatchObject({ kind: 'compared', mode: 'quick', pairs: 3 });
+    expect(result.guessed?.text).toBe(CONFIG);
+    expect(result.selection).toMatchObject({ reason: 'off', ran: ['/'] });
+    expect(seen).toMatchObject([
+      { configPath: 'pairrun.yml', baseFiles: ['server.mjs'], prFiles: ['server.mjs'] },
+    ]);
+    expect(lines).toContain('pairrun: note: quick mode, not full: timing needs a pairrun.yml');
+    expect(lines).toContain('pairrun: the app gets APP_SECRET from PAIRRUN_ENV_ secrets');
+    expect(lines.join('\n')).not.toContain('production');
+    expect(git('worktree', 'list').split('\n')).toHaveLength(1);
+    expect(leftovers()).toEqual([]);
+  }, 120_000);
+
+  it('names the variable the app is missing, on both sides or only the PR (A7b)', async () => {
+    await expect(
+      compareRefs({ ...options('no-config', 'no-config-pr'), guess }),
+    ).rejects.toMatchObject({ missing: ['APP_SECRET'] });
+    expect(
+      await compareRefs({ ...options('no-config', 'no-config-broken'), secrets, guess }),
+    ).toMatchObject({ kind: 'pr-failed', missing: ['NEW_KEY'] });
+  }, 120_000);
+
+  it("doesn't guess when there's a file to use: not committed yet, or newer on the target", async () => {
+    await expect(
+      compareRefs({ ...options('config-later', 'no-config-pr'), guess }),
+    ).rejects.toThrow(/config-later has a pairrun\.yml, but this PR branched before/);
+    git('switch', '--quiet', 'no-config');
+    write('pairrun.yml', CONFIG);
+    try {
+      await expect(compareRefs({ ...options('no-config', 'no-config-pr'), guess })).rejects.toThrow(
+        /It exists in your folder: commit it first/,
+      );
+    } finally {
+      rmSync(join(repo, 'pairrun.yml'));
+      git('switch', '--quiet', 'main');
+    }
+  }, 60_000);
 });
 
 describe('takeLock', () => {

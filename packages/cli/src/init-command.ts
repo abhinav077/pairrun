@@ -10,8 +10,10 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { badgeJson } from './calibration-pr.js';
-import { ConfigError, EXIT } from './compare-command.js';
-import { detectProject, isDevServer, readLhci, type Detection } from './init/detect.js';
+import { EXIT } from './compare-command.js';
+import { ConfigError } from './config-error.js';
+import { chooseApp, Prompt } from './init/choose-app.js';
+import { detectProject, readLhci, type Detection } from './init/detect.js';
 import {
   BADGE_PATH,
   CALIBRATE_STUB_PATH,
@@ -199,37 +201,6 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
 // The questions
 // ---------------------------------------------------------------------------
 
-class Prompt {
-  constructor(readonly ask: ((question: string) => Promise<string>) | undefined) {}
-
-  async text(question: string, fallback?: string): Promise<string | undefined> {
-    if (this.ask === undefined) return fallback;
-    const suffix = fallback === undefined ? '' : ` [${fallback}]`;
-    const answer = (await this.ask(`${question}${suffix}: `)).trim();
-    return answer === '' ? fallback : answer;
-  }
-
-  async yesNo(question: string, fallback: boolean): Promise<boolean> {
-    if (this.ask === undefined) return fallback;
-    const answer = (await this.ask(`${question} ${fallback ? '[Y/n]' : '[y/N]'} `))
-      .trim()
-      .toLowerCase();
-    if (answer === '') return fallback;
-    return answer.startsWith('y');
-  }
-
-  async choice<T extends string>(question: string, options: readonly T[], fallback: T): Promise<T> {
-    if (this.ask === undefined) return fallback;
-    for (;;) {
-      const answer = await this.text(question, fallback);
-      const picked = options.find((option) => option === answer);
-      if (picked !== undefined) return picked;
-      const byNumber = options[Number(answer) - 1];
-      if (byNumber !== undefined) return byNumber;
-    }
-  }
-}
-
 async function chooseLhci(
   args: InitArgs,
   cwd: string,
@@ -254,110 +225,6 @@ async function chooseLhci(
   );
   if (!use) io.stdout(`Leaving ${found.file} out.\n`);
   return use ? found : undefined;
-}
-
-async function chooseApp(
-  detection: Detection,
-  lhciStart: string | undefined,
-  prompt: Prompt,
-  said: string[],
-): Promise<InitApp> {
-  const dbOnly = detection.compose.find(
-    (file) =>
-      file.postgres.length > 0 && file.appServices.length === 0 && file.prebuilt.length === 0,
-  );
-  const whole = detection.compose.find(
-    (file) => file.appServices.length > 0 && file.postgres.length > 0,
-  );
-  const composeApp = whole ?? detection.compose.find((file) => file.appServices.length > 0);
-  let start = detection.start;
-  if (start === undefined && lhciStart !== undefined) {
-    start = lhciStart;
-    said.push(`app.start from Lighthouse CI's startServerCommand`);
-    if (isDevServer(start)) {
-      said.push('that command looks like a dev server: change it to the production server');
-    }
-  }
-
-  // The app and its database are both in one Compose file, with no
-  // database-only file for plain commands: Compose runs everything.
-  const preferCompose =
-    composeApp !== undefined &&
-    (start === undefined || (dbOnly === undefined && whole !== undefined));
-  if (composeApp !== undefined && preferCompose) {
-    const service = composeApp.appServices[0];
-    const useCompose =
-      start === undefined ||
-      (await prompt.yesNo(
-        `${composeApp.file} runs the app (service ${service?.name ?? ''}) and its database. Run it with Docker Compose?`,
-        true,
-      ));
-    if (useCompose && service !== undefined) {
-      const port =
-        service.port ??
-        Number(
-          await prompt.text(
-            `Which port does the ${service.name} service listen on inside its container?`,
-            '3000',
-          ),
-        );
-      if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-        throw new ConfigError(`The port must be a whole number from 1 to 65535`);
-      }
-      return {
-        mode: 'compose',
-        compose: composeApp.file,
-        service: service.name,
-        port,
-        ...(composeApp.postgres[0] === undefined
-          ? {}
-          : { database: { service: composeApp.postgres[0], urlEnv: urlEnv(detection) } }),
-        ...seedOf(detection),
-      };
-    }
-  }
-
-  start ??= await prompt.text(
-    'How do you start the built app? The command must make it listen on the port in $PORT',
-  );
-  if (start === undefined || start === '') {
-    throw new ConfigError(
-      "pairrun couldn't work out how to start the app. Run init without --yes to answer, or write app.start in pairrun.yml",
-    );
-  }
-  // The app uses Postgres but no Compose file runs one: init writes one (A1).
-  const dbFile =
-    dbOnly?.file ??
-    (detection.postgres !== undefined && whole === undefined ? DB_COMPOSE_PATH : undefined);
-  const dbService = dbOnly?.postgres[0] ?? (dbFile === DB_COMPOSE_PATH ? 'db' : undefined);
-  if (dbFile === DB_COMPOSE_PATH) {
-    said.push(
-      `the app uses Postgres (${urlEnv(detection)}), so init wrote ${DB_COMPOSE_PATH} for it`,
-    );
-  }
-  return {
-    mode: 'commands',
-    ...(detection.build === undefined ? {} : { build: detection.build }),
-    start,
-    ...(dbFile === undefined ? {} : { services: dbFile }),
-    ...(dbService === undefined
-      ? {}
-      : { database: { service: dbService, urlEnv: urlEnv(detection) } }),
-    ...seedOf(detection),
-  };
-}
-
-function urlEnv(detection: Detection): string {
-  return detection.postgres?.urlEnv ?? 'DATABASE_URL';
-}
-
-/** The seed, after the migrations that create the tables (unless the seed already migrates). */
-function seedOf(detection: Detection): { seed?: string } {
-  const { migrate, seed } = detection;
-  if (migrate === undefined || seed?.includes('migrat') === true) {
-    return seed === undefined ? {} : { seed };
-  }
-  return { seed: seed === undefined ? migrate : `${migrate} && ${seed}` };
 }
 
 async function chooseFlows(

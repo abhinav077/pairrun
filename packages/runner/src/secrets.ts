@@ -34,6 +34,24 @@ export function takeSecrets(env: NodeJS.ProcessEnv): Record<string, string> {
   return secrets;
 }
 
+/** I5b: a secret with this prefix is meant for the app, even with no pairrun.yml to name it. */
+export const ENV_PREFIX = 'PAIRRUN_ENV_';
+
+/**
+ * With no pairrun.yml (§13 A7), nothing names the app's secrets, and pairrun never picks any on
+ * its own: only those whose name starts with `PAIRRUN_ENV_`, under the name without it.
+ */
+export function prefixedSecrets(
+  secrets: Readonly<Record<string, string>>,
+): Readonly<Record<string, string>> {
+  return Object.fromEntries(
+    Object.entries(secrets).flatMap(([name, value]) => {
+      const own = name.startsWith(ENV_PREFIX) ? name.slice(ENV_PREFIX.length) : '';
+      return /^[A-Za-z_][A-Za-z0-9_]*$/.test(own) ? [[own, value]] : [];
+    }),
+  );
+}
+
 /**
  * The apps' environment: `env` plus each secret pairrun.yml names. A name
  * already in `env` (set by hand, or locally) is kept when there's no secret

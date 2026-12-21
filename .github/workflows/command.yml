@@ -31,6 +31,14 @@ on:
         description: pairrun.yml's path, from the repository's top folder. Read from the default branch.
         type: string
         default: pairrun.yml
+      bot-login:
+        description: 'With the report-token secret: the user that token comments as, like my-bot, or my-app[bot] for a GitHub App.'
+        type: string
+        default: ''
+    secrets:
+      report-token:
+        description: A token to comment with instead of GitHub's own (GITHUB_TOKEN), so the comment comes from your bot. Set bot-login to its user name.
+        required: false
 
 jobs:
   command:
@@ -43,3 +51,5 @@ jobs:
       - uses: abhinav077/pairrun/report@v1
         with:
           config: ${{ inputs.config }}
+          github-token: ${{ secrets.report-token || github.token }}
+          bot-login: ${{ inputs.bot-login }}

@@ -8,6 +8,7 @@ import { REPORT_SCHEMA } from './report-file.js';
 import { MAX_REPORT_BYTES, parseReport } from './report-schema.js';
 import {
   ACTIONS_BOT,
+  botLogin,
   fitComment,
   MAX_COMMENT_CHARS,
   reportFirstPr,
@@ -911,6 +912,117 @@ describe('restApi', () => {
       { url: 'https://blob.example/a.zip', auth: null },
     ]);
     await expect(api.artifactZip(9, 1000)).rejects.toThrow(TooLargeError);
+  });
+});
+
+describe('a repository without pairrun.yml (§13 A7, A7b, G15b)', () => {
+  const guess = {
+    path: 'pairrun.yml',
+    text: 'version: 1\n',
+    framework: 'Next.js',
+    pages: ['/'],
+    newPages: [],
+  };
+  const setup = { missing: ['APP_SECRET'], guessed: true, guess };
+  const failed = (extra: object = {}): unknown => ({
+    schema: REPORT_SCHEMA,
+    kind: 'error',
+    message: "the app didn't start",
+    exitCode: 3,
+    ...extra,
+  });
+
+  it('reports a guessed run with the setup it used', async () => {
+    const gh = new FakeGithub().withReport(
+      resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' }), {
+        ...context,
+        guess,
+      }),
+    );
+    expect(await runReport(gh, settings())).toMatchObject({ status: { state: 'success' } });
+    expect(gh.comments[0]?.body).toContain('**No `pairrun.yml` yet, so pairrun worked out');
+    expect(gh.comments[0]?.body).toContain('The setup pairrun used');
+  });
+
+  it('comments on a failed setup, naming the variable; other errors stay a status', async () => {
+    const gh = new FakeGithub().withReport(failed({ setup }));
+    expect(await runReport(gh, settings())).toMatchObject({ kind: 'error', comment: 'created' });
+    expect(gh.comments[0]?.body).toContain('named `PAIRRUN_ENV_APP_SECRET`');
+    expect(gh.comments[0]?.body).toContain("about pairrun's setup, not this PR's change");
+
+    const other = new FakeGithub().withReport(failed());
+    expect(await runReport(other, settings())).toMatchObject({ kind: 'error', comment: 'none' });
+
+    const never = new FakeGithub().withReport(failed({ setup }));
+    never.config = `${BLOCKING}comment: never\n`;
+    expect(await runReport(never, settings())).toMatchObject({ comment: 'none' });
+  });
+
+  it('refuses a name that is not one', async () => {
+    const gh = new FakeGithub().withReport(
+      failed({ setup: { missing: ['](https://evil.example)'], guessed: true } }),
+    );
+    expect(await runReport(gh, settings())).toMatchObject({ kind: 'refused' });
+  });
+
+  it('reports the PR that adds only pairrun.yml; with a file on main, or a workflow, it does not', async () => {
+    const adds = (): FakeGithub => {
+      const gh = new FakeGithub().withReport(
+        resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' })),
+      );
+      gh.files = [{ filename: 'pairrun.yml' }, { filename: 'src/x.ts' }];
+      return gh;
+    };
+    const gh = adds();
+    expect(await runReport(gh, settings())).toMatchObject({
+      kind: 'reported',
+      status: { state: 'success' },
+    });
+    expect(gh.comments[0]?.body).toContain('**This PR adds `pairrun.yml`.**');
+
+    const found = adds();
+    found.config = BLOCKING;
+    expect(await runReport(found, settings())).toMatchObject({ kind: 'not-trusted' });
+    const broken = adds();
+    broken.config = 'version: [';
+    expect(await runReport(broken, settings())).toMatchObject({ kind: 'not-trusted' });
+    const workflow = adds();
+    workflow.files.push({ filename: '.github/workflows/pairrun-measure.yml' });
+    expect(await runReport(workflow, settings())).toMatchObject({ kind: 'not-trusted' });
+  });
+
+  it('puts the help in the first PR’s own comment', async () => {
+    const gh = new FakeGithub();
+    await reportFirstPr(gh, {
+      repo: REPO,
+      pr: 2,
+      sha: SHA,
+      runUrl: 'https://github.com/x',
+      report: Buffer.from(JSON.stringify(failed({ setup }))),
+    });
+    expect(gh.comments[0]?.body).toContain('PAIRRUN_ENV_APP_SECRET');
+  });
+});
+
+describe('bot-login (§13 I1b)', () => {
+  it('takes a user or an app, and nothing else', () => {
+    expect(botLogin(undefined)).toBeUndefined();
+    expect(botLogin(' ')).toBeUndefined();
+    expect(botLogin('my-bot')).toBe('my-bot');
+    expect(botLogin('my-app[bot]')).toBe('my-app[bot]');
+    expect(() => botLogin('a b')).toThrow(/bot-login must be/);
+  });
+
+  it("updates that user's comment, not GitHub's bot's", async () => {
+    const gh = new FakeGithub().withReport(resultReport());
+    gh.comments = [
+      { id: 1, body: '<!-- pairrun -->\nold', user: { login: ACTIONS_BOT } },
+      { id: 2, body: '<!-- pairrun -->\nold', user: { login: 'my-bot' } },
+    ];
+    const outcome = await runReport(gh, { ...settings(), botLogin: 'my-bot' });
+    expect(outcome.comment).toBe('updated');
+    expect(gh.comments[0]?.body).toContain('old');
+    expect(gh.comments[1]?.body).not.toContain('old');
   });
 });
 

@@ -15,6 +15,8 @@ npx pairrun doctor    # optional: checks the setup and tries a run here
 
 Commit the new files and open a pull request. The first PR gets a quick result and a comment within a few minutes; from the next PR on, every PR gets the full comparison. [Getting started](guide/getting-started.md) walks through it, including how to write a real flow.
 
+**No config file?** pairrun also works without `pairrun.yml`: it works a setup out from your app's files, opens up to 5 pages and counts requests, errors and queries. [Trying it without a config file](guide/getting-started.md#trying-it-without-a-config-file) shows the two workflow files that takes.
+
 ## What it checks
 
 - **Page speed** (LCP, FCP, TTFB, CLS, CPU time) with paired statistics: a regression must be clearly beyond the noise, and a "pass" means the change is provably small, not just "nothing found".
@@ -37,7 +39,7 @@ The result is a PR comment and a `pairrun` status, plus the run's summary page, 
 | `pairrun compare --base main`                      | Builds and compares two commits here, like the GitHub run. `--quick` for counts only, `--json` for scripts.                                                     |
 | `pairrun compare --base-url … --pr-url … --flow …` | Compares two running copies of an app, like two preview deploys.                                                                                                |
 | `pairrun calibrate-report <folder>`                | How noisy each metric is, from A/A runs. `--write` puts the calibration into `pairrun.yml`; `calibrate-check` says when it needs redoing.                       |
-| `pairrun dismissals`                               | How often each kind of problem was dismissed with `/pairrun dismiss` on recent PRs (`--repo`, `--prs`, `--json`).                                               |
+| `pairrun dismissals`                               | How often each kind of problem was dismissed with `/pairrun dismiss` on recent PRs (`--repo`, `--prs`, `--bot-login`, `--json`).                                |
 | `pairrun mcp`                                      | Lets an AI coding agent run pairrun: an MCP server with quick, compare, doctor and last-result tools ([AI agents](guide/agents.md)).                            |
 | `pairrun uninstall`                                | Removes the files and the required `pairrun` check.                                                                                                             |
 
@@ -302,6 +304,22 @@ pairrun answers with a 👍 (👀 while a measurement is still running: its repo
 
 **How often is pairrun wrong?** `pairrun dismissals` reads pairrun's comments on your recent PRs and counts, per kind of problem, how many were shown and how many were dismissed. A kind that people keep dismissing is noise for your app: calibrate again, or leave those files out with `ignore`.
 
+### Comments from your own bot
+
+pairrun comments as `github-actions[bot]`. To use a bot account or a GitHub App instead, give the report, command and trend stubs its token and its user name:
+
+```yaml
+jobs:
+  report:
+    uses: abhinav077/pairrun/.github/workflows/report.yml@v1
+    with:
+      bot-login: my-bot # a GitHub App comments as my-app[bot]
+    secrets:
+      report-token: ${{ secrets.MY_BOT_TOKEN }}
+```
+
+The token needs the permissions the stub lists. pairrun finds its own comment by that name, so set both, and the same in all three stubs. The trend stub keeps `secrets: inherit` (its app may need them): there, name the secret `PAIRRUN_REPORT_TOKEN` instead.
+
 ### Slow creep across PRs
 
 A metric can creep up a little with every PR, each time too little to call. pairrun watches for that in two ways, both warn-only:
@@ -311,7 +329,7 @@ A metric can creep up a little with every PR, each time too little to call. pair
 
 ### The first PR
 
-`workflow_run` workflows only run once they're on the default branch, so the PR that adds pairrun can't get a comment from the report workflow. On that PR, measure uses the PR's own `pairrun.yml`, runs in quick mode, and posts the comment and status itself (same-repo PRs only). From the next PR on, the report workflow takes over, and the two `write` permissions in the measure file can be removed.
+`workflow_run` workflows only run once they're on the default branch, so the PR that adds pairrun can't get a comment from the report workflow. On that PR, measure uses the PR's own `pairrun.yml` (or works a setup out when there is none), runs in quick mode, and posts the comment and status itself (same-repo PRs only). From the next PR on, the report workflow takes over, and the two `write` permissions in the measure file can be removed.
 
 ### Warn-only, then blocking
 
@@ -350,11 +368,13 @@ app:
 
 Both sides get them as environment variables, and the app never sees the repository's other secrets. For Compose apps, also list them under the service's `environment:` with no value. Fork PRs get no secrets (GitHub's rule), so the app runs without them there.
 
+When the app doesn't start and its log says a variable is missing, the comment names it. Without a `pairrun.yml` there's nowhere to list names, so pairrun passes on only secrets whose names start with `PAIRRUN_ENV_`, without the prefix: `PAIRRUN_ENV_APP_SECRET` reaches the app as `APP_SECRET`. Your other secrets, which may be production's, stay out of it.
+
 ### What's safe and what isn't
 
 - The report workflow never runs the PR's code. It downloads only `report.json` (refused above 5 MB), checks every field's type and length, and builds the comment itself with all text escaped, so a PR can't forge the comment's marker, ping people, or add links or HTML.
 - The command workflow never checks out or runs code. It checks each commenter's access with GitHub's API before acting, ignores bots, and reads only the `/pairrun` lines of a comment (not quoted ones or code blocks); a dismissal's reason is escaped like everything else.
-- A PR that changes `.github/workflows/pairrun*` or `pairrun.yml` is marked **not trusted**: its comment shows no numbers, and with `blocking: on` its status fails until a maintainer reviews the change.
+- A PR that changes `.github/workflows/pairrun*` or `pairrun.yml` is marked **not trusted**: its comment shows no numbers, and with `blocking: on` its status fails until a maintainer reviews the change. The exception is a PR that adds the first `pairrun.yml`: there's no check yet to weaken, so its result is shown.
 - **pairrun is not a security gate.** The measure job runs the PR's code, so a hostile PR could change its own numbers. The checks above stop it from doing more than that.
 - App logs never go into comments or summaries, only the run log, and run logs are public on public repos.
 

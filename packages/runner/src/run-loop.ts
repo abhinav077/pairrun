@@ -639,6 +639,9 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
                 loops: options.memory?.loops ?? MEMORY_LOOPS,
               },
             }),
+        ...(options.load === undefined || options.mode === 'quick'
+          ? {}
+          : { load: { pairs: options.load.pairs, seconds: options.load.seconds } }),
       });
       if (Date.now() + leftMs > checkpoints.deadline) {
         stopHere('time-cap', undecided);
@@ -778,6 +781,8 @@ export function estimateRemainingMs(input: {
   /** Diagnostic runs per side and flow. */
   readonly diagnosticRuns: number;
   readonly memory?: { readonly flow: string; readonly runs: number; readonly loops: number };
+  /** The load run (§13 D5): a warm-up and `pairs` bursts per side, `seconds` each. */
+  readonly load?: { readonly pairs: number; readonly seconds: number };
 }): number {
   let total = 0;
   for (const ms of input.runMs.values()) {
@@ -788,6 +793,7 @@ export function estimateRemainingMs(input: {
   if (input.memory !== undefined && memoryRunMs !== undefined) {
     total += memoryRunMs * input.memory.loops * input.memory.runs * 2;
   }
+  if (input.load !== undefined) total += (input.load.pairs + 1) * 2 * input.load.seconds * 1000;
   return total;
 }
 

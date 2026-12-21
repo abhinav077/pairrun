@@ -695,6 +695,15 @@ describe('runComparison', () => {
         memory: { flow: 'gone', runs: 5, loops: 6 },
       }),
     ).toBe(0);
+    // The load run (§13 D5): 8 pairs and a warm-up, 2 sides, 5 s each: 90 s.
+    expect(
+      estimateRemainingMs({
+        runMs,
+        morePairs: 0,
+        diagnosticRuns: 0,
+        load: { pairs: 8, seconds: 5 },
+      }),
+    ).toBe(90_000);
   });
 
   it('refuses fewer than 2 pairs', async () => {

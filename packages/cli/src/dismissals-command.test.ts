@@ -3,6 +3,15 @@ import { describe, expect, it } from 'vitest';
 import { parseDismissalsArgs, repoFromOrigin, runDismissals } from './dismissals-command.js';
 
 describe('pairrun dismissals (§13 G7c)', () => {
+  it('takes the user a custom token comments as (§13 I1b)', () => {
+    expect(parseDismissalsArgs(['--bot-login', 'my-app[bot]'])).toMatchObject({
+      botLogin: 'my-app[bot]',
+    });
+    expect(() => parseDismissalsArgs(['--bot-login', 'not a name'])).toThrow(
+      /--bot-login must be a GitHub user name/,
+    );
+  });
+
   it('reads its options', () => {
     expect(parseDismissalsArgs([])).toEqual({ prs: 100, json: false });
     expect(parseDismissalsArgs(['--repo', 'o/r', '--prs', '20', '--json'])).toEqual({

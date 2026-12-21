@@ -38,6 +38,9 @@ inputs:
   github-token:
     description: 'A token with pull-requests: write, statuses: write, actions: read and contents: read (step trend: issues: write).'
     default: ${{ github.token }}
+  bot-login:
+    description: "The user github-token comments as, when it isn't GitHub's own token: a bot account's name, or my-app[bot] for a GitHub App. pairrun finds its own comment by it."
+    default: ''
   step:
     description: "Empty for the PR report; trend for the weekly release check's tracking issue (§13 J3c), with report-file, base and base-sha."
     default: ''
@@ -100,6 +103,7 @@ runs:
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         PAIRRUN_CONFIG: ${{ inputs.config }}
+        PAIRRUN_BOT_LOGIN: ${{ inputs.bot-login }}
         PAIRRUN_REPORT_MAIN: ${{ steps.install.outputs.report-main }}
       run: node "$PAIRRUN_REPORT_MAIN"
 
@@ -111,5 +115,6 @@ runs:
         PAIRRUN_REPORT_FILE: ${{ inputs.report-file }}
         PAIRRUN_TREND_BASE: ${{ inputs.base }}
         PAIRRUN_TREND_BASE_SHA: ${{ inputs.base-sha }}
+        PAIRRUN_BOT_LOGIN: ${{ inputs.bot-login }}
         PAIRRUN_REPORT_MAIN: ${{ steps.install.outputs.report-main }}
       run: node "$PAIRRUN_REPORT_MAIN" trend

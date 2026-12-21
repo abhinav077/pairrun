@@ -65,6 +65,14 @@ on:
         description: "Which pairrun to run: a version from npm like 1.2.3, or source. Default: the release matching this workflow's version."
         type: string
         default: ''
+      bot-login:
+        description: 'With the report-token secret: the user that token comments as, like my-bot, or my-app[bot] for a GitHub App.'
+        type: string
+        default: ''
+    secrets:
+      report-token:
+        description: A token to comment with instead of GitHub's own (GITHUB_TOKEN), so the comment comes from your bot. Set bot-login to its user name.
+        required: false
 
 jobs:
   find:
@@ -165,6 +173,8 @@ jobs:
       - uses: abhinav077/pairrun/report@v1
         with:
           step: trend
+          github-token: ${{ secrets.report-token || github.token }}
+          bot-login: ${{ inputs.bot-login }}
           report-file: ${{ runner.temp }}/pairrun-trend/report.json
           base: ${{ needs.find.outputs.base }}
           base-sha: ${{ needs.find.outputs.sha }}

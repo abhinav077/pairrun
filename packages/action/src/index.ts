@@ -34,6 +34,7 @@ export {
   type KindCount,
 } from './dismissal-count.js';
 export { restApi } from './report-main.js';
+export { botLogin } from './report-workflow.js';
 export {
   errorSummary,
   jobSummary,

@@ -91,8 +91,11 @@ inputs:
     description: "Which pairrun to run: a version from npm like 1.2.3, or source to build this Action's checkout. Default: the npm release matching this Action's version, or the checkout built from source when npm doesn't have it yet."
     default: ''
   github-token:
-    description: 'Used only on the PR that adds pairrun, to post its comment and status (G15); needs pull-requests: write and statuses: write there.'
+    description: "Used only on the PR that adds pairrun's workflows, to post its comment and status (G15); needs pull-requests: write and statuses: write there."
     default: ${{ github.token }}
+  bot-login:
+    description: "The user github-token comments as, when it isn't GitHub's own token."
+    default: ''
 
 outputs:
   outcome:
@@ -107,6 +110,9 @@ outputs:
   annotations:
     description: How many notes pairrun put on changed lines.
     value: ${{ steps.compare.outputs.annotations }}
+  guessed:
+    description: true when the repository has no pairrun.yml and pairrun worked the setup out itself (always quick mode, never fails the job).
+    value: ${{ steps.compare.outputs.guessed || 'false' }}
   report-file:
     description: report.json, which the report workflow reads (uploaded as the pairrun-report artifact).
     value: ${{ steps.compare.outputs.report-file }}
@@ -124,6 +130,10 @@ runs:
         INPUT_CONFIG_FROM: ${{ inputs.config-from }}
         CONFIG: ${{ inputs.config }}
         PR_BASE_REF: ${{ github.base_ref }}
+        # The measure workflow that calls this Action, like owner/repo/.github/workflows/x.yml@ref.
+        WORKFLOW_REF: ${{ github.workflow_ref }}
+        REPOSITORY: ${{ github.repository }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         RUN_SHA: ${{ github.sha }}
         BASE_URL: ${{ inputs.base-url }}
@@ -153,7 +163,6 @@ runs:
             echo "pr=$commit"
             echo "merge-base=$commit"
             echo "mode=warm"
-            echo "first-pr=false"
           } >> "$GITHUB_OUTPUT"
           exit 0
         fi
@@ -163,7 +172,7 @@ runs:
             echo "::error title=pairrun::Two-URL mode needs all three inputs: base-url, pr-url and flow."
             exit 1
           fi
-          { echo "urls=true"; echo "mode=$INPUT_MODE"; echo "first-pr=false"; } >> "$GITHUB_OUTPUT"
+          { echo "urls=true"; echo "mode=$INPUT_MODE"; } >> "$GITHUB_OUTPUT"
           exit 0
         fi
         if [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" != false ]; then
@@ -182,20 +191,32 @@ runs:
         fi
         merge_base=$(git merge-base "$base" "$pr")
         # G15: base has no pairrun.yml yet, so this PR sets pairrun up: quick mode, unless asked otherwise.
-        first_pr=false
         mode="$INPUT_MODE"
         # J3a: with config-from pr both commits are trusted and the PR's pairrun.yml is used.
         if [ "$INPUT_CONFIG_FROM" != pr ] && ! git cat-file -e "$merge_base:$CONFIG" 2> /dev/null; then
-          first_pr=true
           mode="${mode:-quick}"
-          echo "pairrun: base has no $CONFIG yet, so this PR sets pairrun up: ${mode} mode, with the PR's $CONFIG."
+          if git cat-file -e "$pr:$CONFIG" 2> /dev/null; then
+            echo "pairrun: base has no $CONFIG yet, so this PR sets pairrun up: ${mode} mode, with the PR's $CONFIG."
+          else
+            echo "pairrun: no $CONFIG in either commit, so pairrun works a setup out itself: quick mode."
+          fi
+        fi
+        # G15b: the report workflow only runs from the default branch. While that has no measure
+        # workflow, this job posts the comment itself.
+        self_post=false
+        workflow="${WORKFLOW_REF#"$REPOSITORY/"}"
+        workflow="${workflow%%@*}"
+        default="refs/remotes/origin/$DEFAULT_BRANCH"
+        git rev-parse --verify --quiet "$default^{commit}" > /dev/null || default="$base"
+        if [ "$INPUT_CONFIG_FROM" != pr ] && ! git cat-file -e "$default:$workflow" 2> /dev/null; then
+          self_post=true
         fi
         {
           echo "base=$base"
           echo "pr=$pr"
           echo "merge-base=$merge_base"
           echo "mode=$mode"
-          echo "first-pr=$first_pr"
+          echo "self-post=$self_post"
         } >> "$GITHUB_OUTPUT"
 
     # pairrun needs Node 22.18 or newer; the app's own Node is left alone when it's new enough.
@@ -359,17 +380,18 @@ runs:
         retention-days: 7
         if-no-files-found: warn
 
-    # G15: on the PR that adds pairrun, the report workflow isn't on the default branch
+    # G15, G15b: on the PR that adds pairrun's workflows, the report workflow isn't on the default branch
     # yet, so this job posts the comment and status itself. Same-repo PRs only (a fork
     # PR's token can't write).
     - name: 'pairrun: first PR'
       if: >-
-        ${{ !cancelled() && steps.refs.outputs.first-pr == 'true' && steps.compare.outputs.report-file != ''
+        ${{ !cancelled() && steps.refs.outputs.self-post == 'true' && steps.compare.outputs.report-file != ''
         && github.event_name == 'pull_request'
         && github.event.pull_request.head.repo.full_name == github.repository }}
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        PAIRRUN_BOT_LOGIN: ${{ inputs.bot-login }}
         PAIRRUN_REPORT_FILE: ${{ steps.compare.outputs.report-file }}
         PAIRRUN_PR: ${{ github.event.pull_request.number }}
         PAIRRUN_SHA: ${{ steps.refs.outputs.pr }}
@@ -382,6 +404,7 @@ runs:
       env:
         CODE: ${{ steps.compare.outputs.exit-code }}
         FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+        GUESSED: ${{ steps.compare.outputs.guessed }}
         MODE: ${{ steps.refs.outputs.mode }}
       run: |
         # C1b: a commit that can't be warmed fails the job, so a broken warm-up is seen.
@@ -393,7 +416,8 @@ runs:
         case "$CODE" in
           0|2) exit 0 ;;
           1)
-            if [ "$FAIL_ON_REGRESSION" = true ]; then
+            # A7: a setup pairrun guessed never fails the job.
+            if [ "$FAIL_ON_REGRESSION" = true ] && [ "$GUESSED" != true ]; then
               echo "::error title=pairrun::A blocking regression; the run's summary page has the details."
               exit 1
             fi ;;

@@ -5,13 +5,15 @@
  *
  * Environment: GITHUB_TOKEN (needs pull-requests: write, statuses: write,
  * actions: read, contents: read), GITHUB_EVENT_PATH, GITHUB_API_URL,
- * GITHUB_SERVER_URL, GITHUB_STEP_SUMMARY, and PAIRRUN_CONFIG (pairrun.yml's path).
+ * GITHUB_SERVER_URL, GITHUB_STEP_SUMMARY, PAIRRUN_CONFIG (pairrun.yml's path) and
+ * PAIRRUN_BOT_LOGIN (the user a custom token comments as; empty for GitHub's own).
  */
 
 import { appendFileSync, readFileSync } from 'node:fs';
 
 import { runCommands, type IssueCommentEvent } from './command-workflow.js';
 import {
+  botLogin,
   reportFirstPr,
   runReport,
   TooLargeError,
@@ -150,6 +152,7 @@ export async function reportMain(
       event: event as WorkflowRunEvent,
       configPath: nonEmpty(env['PAIRRUN_CONFIG']) ?? 'pairrun.yml',
       serverUrl,
+      ...bot(env),
     });
   } catch (error) {
     log(`::error title=pairrun report::${oneLine(String(error))}`);
@@ -215,6 +218,7 @@ export async function firstPrMain(
       sha,
       runUrl: `${serverUrl}/${repo}/actions/runs/${runId}`,
       report: readFileSync(file),
+      ...bot(env),
     });
     for (const line of outcome.log) log(line);
     log(
@@ -269,6 +273,7 @@ export async function trendMain(
       head: { ref: nonEmpty(env['GITHUB_REF_NAME']) ?? 'main', sha: headSha },
       runUrl: `${serverUrl}/${repo}/actions/runs/${runId}`,
       now: new Date(),
+      ...bot(env),
     });
     for (const line of outcome.log) log(line);
     const url = `${serverUrl}/${repo}/issues/${String(outcome.issue)}`;
@@ -304,6 +309,7 @@ async function commandMain(
       event,
       configPath: nonEmpty(env['PAIRRUN_CONFIG']) ?? 'pairrun.yml',
       serverUrl: env['GITHUB_SERVER_URL'] ?? 'https://github.com',
+      ...bot(env),
     });
     for (const line of outcome.log) log(line);
     log(
@@ -314,6 +320,12 @@ async function commandMain(
     log(`::error title=pairrun commands::${oneLine(String(error))}`);
     return 1;
   }
+}
+
+/** §13 I1b: whose comments are pairrun's, when the token isn't GitHub's own. */
+function bot(env: NodeJS.ProcessEnv): { readonly botLogin?: string } {
+  const login = botLogin(env['PAIRRUN_BOT_LOGIN']);
+  return login === undefined ? {} : { botLogin: login };
 }
 
 function nonEmpty(text: string | undefined): string | undefined {

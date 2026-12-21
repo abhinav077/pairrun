@@ -36,9 +36,10 @@ export function makeReplayCertificate(now = Date.now()): ReplayCertificate {
   const spki = publicKey.export({ type: 'spki', format: 'der' });
   const algorithm = sequence(oid(ECDSA_SHA256));
   const name = sequence(set(sequence(oid(COMMON_NAME), utf8('pairrun replay'))));
-  // A positive serial number: 16 random bytes with the top bit cleared.
+  // A positive serial number: 16 random bytes, the first between 0x40 and 0x7f, so
+  // it never needs a leading 0 and never starts with one.
   const serial = randomBytes(16);
-  serial[0] = (serial[0] ?? 0) & 0x7f;
+  serial[0] = ((serial[0] ?? 0) & 0x3f) | 0x40;
   const tbs = sequence(
     tagged(0xa0, integer(Buffer.from([2]))), // version 3
     integer(serial),
@@ -87,10 +88,14 @@ function tagged(tag: number, content: Buffer): Buffer {
   return tlv(tag, content);
 }
 
-function integer(bytes: Buffer): Buffer {
+/** A positive DER INTEGER in its shortest form (DER forbids extra leading zeros). */
+export function integer(bytes: Buffer): Buffer {
+  let start = 0;
+  while (start < bytes.length - 1 && bytes[start] === 0) start++;
+  const trimmed = bytes.subarray(start);
   // A leading 0 keeps a number whose top bit is set positive.
-  const content = (bytes[0] ?? 0) & 0x80 ? Buffer.concat([Buffer.from([0]), bytes]) : bytes;
-  return tlv(0x02, content);
+  const content = (trimmed[0] ?? 0) & 0x80 ? Buffer.concat([Buffer.from([0]), trimmed]) : trimmed;
+  return tlv(0x02, content.length === 0 ? Buffer.from([0]) : content);
 }
 
 function bitString(bytes: Buffer): Buffer {

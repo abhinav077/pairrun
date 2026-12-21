@@ -7,7 +7,7 @@
  * E2), the way D4.1 compares memory growth:
  *
  * - ⚠️ when the PR is slower (one-sided Wilcoxon p < 0.05), the estimate is
- *   above Δ = max(ln 1.3, the noise term), and the median PR p95 is at least
+ *   above Δ = max(ln 1.2, the noise term), and the median PR p95 is at least
  *   5 ms above base's;
  * - ✅ when the interval's upper bound is below Δ, or the median PR p95 is
  *   less than 5 ms above base's (it could never warn);
@@ -26,12 +26,12 @@ import { analyzePairs, ALPHA, seedFromString, threshold, type Interval } from '@
 import type { Cause } from './causes.js';
 import { median } from './median.js';
 
-/** Δ's floor: 30% slower at p95. */
-export const LOAD_FLOOR = Math.log(1.3);
+/** Δ's floor: 20% slower at p95 (a one-connection pool, the textbook load regression, gave a steady +25% on the shop). */
+export const LOAD_FLOOR = Math.log(1.2);
 /** The PR's median p95 must be at least this much above base's to warn, ms. */
 export const LOAD_MIN_MS = 5;
 /** An endpoint is named as slower at this ratio of medians or more, and LOAD_MIN_MS. */
-export const LOAD_ENDPOINT_RATIO = 1.3;
+export const LOAD_ENDPOINT_RATIO = 1.2;
 /** Failures warn from this share of the PR's requests… */
 export const LOAD_FAILED_SHARE = 0.01;
 /** …when the PR failed more than twice base's count plus this. */
@@ -233,7 +233,7 @@ export function failuresVerdict(base: LoadSide, pr: LoadSide): 'warning' | 'pass
     : 'pass';
 }
 
-/** The endpoints whose median latency grew most: ratio ≥ 1.3 and ≥ 5 ms, at most 3. */
+/** The endpoints whose median latency grew most: ratio ≥ 1.2 and ≥ 5 ms, at most 3. */
 export function slowerEndpoints(
   base: readonly LoadBurst[],
   pr: readonly LoadBurst[],

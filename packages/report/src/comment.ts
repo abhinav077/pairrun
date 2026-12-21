@@ -1219,7 +1219,7 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
   if (analysis.load !== undefined) {
     const load = analysis.load;
     lines.push(
-      `Under load: ${plural(load.endpoints, 'API endpoint')} (the calls both sides' pages made with fetch or XHR), sent by ${String(load.connections)} connections at once in ${String(load.seconds)}-second bursts, base and PR taking turns with the other paused, ${plural(load.pairs, 'pair')} after a warm-up burst each. The p95 latency is compared per pair; it warns when the PR is slower, significantly and by at least 30% and 5 ms, or fails more requests, and never blocks: on a shared machine, load numbers mostly measure the machine.`,
+      `Under load: ${plural(load.endpoints, 'API endpoint')} (the calls both sides' pages made with fetch or XHR), sent by ${String(load.connections)} connections at once in ${String(load.seconds)}-second bursts, base and PR taking turns with the other paused, ${plural(load.pairs, 'pair')} after a warm-up burst each. The p95 latency is compared per pair; it warns when the PR is slower, significantly and by at least 20% and 5 ms, or fails more requests, and never blocks: on a shared machine, load numbers mostly measure the machine.`,
     );
   }
   const evidence = memoryResults(analysis).filter(([memory]) => memory.leak !== undefined);

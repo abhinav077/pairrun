@@ -64,7 +64,7 @@ describe('analyzeLoad', () => {
     expect(result?.base.p95).toBeCloseTo(20, 0);
     expect(result?.pr.p95).toBeCloseTo(60, 0);
     expect(Math.exp(result?.shift ?? 0)).toBeCloseTo(3, 0);
-    expect(result?.delta).toBeCloseTo(Math.log(1.3), 2);
+    expect(result?.delta).toBeCloseTo(Math.log(1.2), 2);
     expect(result?.slower.map((e) => e.endpoint)).toEqual(['GET /api/a', 'GET /api/b']);
     // The warm-ups are left out of the totals.
     expect(result?.base.requests).toBe(8000);
@@ -153,7 +153,7 @@ describe('failuresVerdict', () => {
 });
 
 describe('slowerEndpoints', () => {
-  it('names endpoints 1.3× and 5 ms slower or more, most extra first, at most 3', () => {
+  it('names endpoints 1.2× and 5 ms slower or more, most extra first, at most 3', () => {
     const base = [burst('base', 0, 0, { endpoints: { a: 10, b: 10, c: 10, d: 10, e: 2, f: 10 } })];
     const pr = [burst('pr', 0, 0, { endpoints: { a: 13, b: 40, c: 20, d: 30, e: 6, f: 50 } })];
     expect(slowerEndpoints(base, pr)).toEqual([
@@ -161,6 +161,6 @@ describe('slowerEndpoints', () => {
       { endpoint: 'b', base: 10, pr: 40 },
       { endpoint: 'd', base: 10, pr: 30 },
     ]);
-    // 10 → 13 is under 1.3×'s 5 ms; 2 → 6 is 3× but 4 ms.
+    // 10 → 13 is 1.3× but 3 ms; 2 → 6 is 3× but 4 ms.
   });
 });

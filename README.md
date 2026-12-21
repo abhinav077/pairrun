@@ -23,6 +23,7 @@ Commit the new files and open a pull request. The first PR gets a quick result a
 - **Server spans** (OpenTelemetry): N+1 queries in other databases (MySQL, SQLite, MongoDB, Redis…) and N+1 calls from your server to other services. Node apps need no setup; apps in other languages send their usual OpenTelemetry traces.
 - **Memory** that grows each time a flow repeats, in the browser and on a Node server, with the function that allocated what stayed and what holds it.
 - **The function that got slower** when CPU time grows, from V8's CPU profiles in the browser and on a Node server.
+- **Under load** (optional, `load: on`): the API calls your flows' pages made, sent by 8 connections at once, base and PR taking turns. It warns when the PR is slower under load or fails more requests, the kind of problem one user never sees.
 - **The cause:** the changed line behind each problem, from stack traces, source maps and coverage, or the package a dependency update bumped.
 
 The result is a PR comment and a `pairrun` status, plus the run's summary page, notes on the changed lines, and `pairrun-report.html` with a chart of every run. [How pairrun measures](guide/how-it-measures.md) explains each check.
@@ -85,6 +86,8 @@ test_id_attribute: data-test
 - **`app.seed_scale`** passes a number to the seed so it can make more rows; **`app.database.explain: false`** stops pairrun reading Postgres's query plans (see [How pairrun measures](guide/how-it-measures.md#slower-queries-and-query-plans)).
 - **`app.query_source: off`** stops pairrun adding its query-source file to the app's `NODE_OPTIONS` (it names the line that sent each database query; see [How pairrun measures](guide/how-it-measures.md#database-queries)).
 - **`app.reset`** runs while the app is paused, after the database reset. If login sessions live in that service, delete only what a run changes (cache keys, queues), or the saved login stops working.
+- **`load: on`** adds a load run after the others (see [How pairrun measures](guide/how-it-measures.md#under-load)). It only warns. `load: { connections: 16, seconds: 5, pairs: 8, writes: false }` changes its settings; `writes: true` loads POST, PUT, PATCH and DELETE calls too, so only use it when repeating them is harmless.
+- **`network.third_party: replay`** replays other sites instead of blocking them: their answers are recorded once in the warm-up runs and served to both sides, so a PR that adds a third-party script shows what it costs (see [How pairrun measures](guide/how-it-measures.md#other-sites)).
 - **The saved login** (`auth.setup`) keeps cookies, localStorage and IndexedDB, and every run starts from it. Data in the browser's private file system (OPFS) can't be saved: pairrun says so after logging in, and the flows must set that data up themselves.
 
 More on each of these, and on which `pairrun.yml` a pull request uses: [Settings for real apps](guide/real-apps.md).

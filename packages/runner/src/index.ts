@@ -84,6 +84,7 @@ export {
   type ComparisonResult,
   type FlowReport,
   type FlowStatus,
+  type LoadReport,
   type RunFailure,
   type RunKind,
   type RunMode,
@@ -95,6 +96,28 @@ export {
   type StopInfo,
   type StopReason,
 } from './run-loop.js';
+export {
+  ApiCalls,
+  cookieHeader,
+  LOAD_REQUEST_TIMEOUT_MS,
+  loadHeaders,
+  MAX_LOAD_ENDPOINTS,
+  percentile,
+  runBurst,
+  runLoad,
+  type ApiCall,
+  type BurstResult,
+  type LoadEndpoint,
+} from './load.js';
+export {
+  fetchUpstream,
+  replayChromeArgs,
+  startReplayServer,
+  type ReplayHostSummary,
+  type ReplayServer,
+  type ReplaySummary,
+} from './replay.js';
+export { makeReplayCertificate, type ReplayCertificate } from './certificate.js';
 export {
   DEFAULT_STUDY,
   parseStudy,

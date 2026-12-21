@@ -42,6 +42,7 @@ import {
   type MemoryResult,
   type MemorySamples,
 } from './memory.js';
+import { analyzeLoad, type LoadResult, type LoadSamples } from './load.js';
 import { compareLeaks, type CpuComparison } from './profiles.js';
 import { networkFindings, unsettledSteps, type Finding } from './network-findings.js';
 import { callFindings, queryFindings, totalCalls, totalQueries } from './query-findings.js';
@@ -189,6 +190,8 @@ export interface ComparisonAnalysis {
   readonly memory?: MemoryResult;
   /** The app's Node processes' memory growth (§13 D4.3), warn-only like D4.1. */
   readonly serverMemory?: MemoryResult;
+  /** The load run (§13 D5), warn-only: it never changes the outcome. */
+  readonly load?: LoadResult;
   readonly outcome: Outcome;
   /**
    * Metrics with too few usable pairs to analyse, e.g. "home page · LCP: 1 usable pair",
@@ -271,6 +274,8 @@ export interface AnalyzeComparisonOptions {
   readonly mode?: 'full' | 'quick';
   /** The memory runs (D4.1), when there were any. */
   readonly memory?: MemorySamples;
+  /** The load run's bursts (§13 D5), when there was one. */
+  readonly load?: LoadSamples;
   /**
    * True when these are the results of a checkpoint before the last one (E7b, E7c): a blocking
    * regression then needs p < 0.001 (Haybittle-Peto). Default false.
@@ -565,6 +570,10 @@ export function analyzeComparison(
     );
     return leak === undefined ? result : { ...result, leak };
   };
+  const load =
+    quick || options.load === undefined
+      ? undefined
+      : analyzeLoad(options.load, `${options.seed}:load`);
   const memoryResult = withLeak(memory?.result, 'browser');
   const serverMemoryResult = withLeak(serverMemory?.result, 'server');
   const notes = [
@@ -575,6 +584,7 @@ export function analyzeComparison(
     ...(quick ? [] : findDrift(measured).map(describeDrift)),
     ...(memory?.notes ?? []),
     ...(serverMemory?.notes ?? []),
+    ...(load?.notes ?? []),
   ];
   const order = { regression: 0, warning: 1, info: 2 } as const;
   const sorted = findings
@@ -599,6 +609,7 @@ export function analyzeComparison(
     flowIssues: issues,
     ...(memoryResult === undefined ? {} : { memory: memoryResult }),
     ...(serverMemoryResult === undefined ? {} : { serverMemory: serverMemoryResult }),
+    ...(load?.result === undefined ? {} : { load: load.result }),
     outcome: outcomeOf(timings, sorted, skipped, issues, quick, counts.length),
     skipped,
     notes,

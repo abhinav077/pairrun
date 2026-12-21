@@ -40,8 +40,20 @@ export interface PairrunConfig {
   readonly flows: readonly FlowEntry[];
   /** `setup` is a path relative to the folder of `pairrun.yml` (B3). */
   readonly auth?: { readonly setup: string };
-  /** Third-party hosts that aren't blocked (C12), lowercased. Default none. */
-  readonly network: { readonly allow: readonly string[] };
+  readonly network: {
+    /** Third-party hosts that aren't blocked (C12), lowercased. Default none. */
+    readonly allow: readonly string[];
+    /**
+     * From `third_party` (spec §13 C7): other sites blocked (C12) or recorded once in the
+     * warm-ups and replayed to both sides. Default 'block'.
+     */
+    readonly thirdParty: 'block' | 'replay';
+  };
+  /**
+   * From `load` (spec §13 D5): a load run on the API calls both sides' flows made, after the
+   * memory runs, warn-only. Missing when off (the default).
+   */
+  readonly load?: LoadConfig;
   /** The user's floors (D1). A metric left out keeps its default floor. Default {}. */
   readonly thresholds: ThresholdFloors;
   /**
@@ -95,6 +107,21 @@ export interface PairrunConfig {
    */
   readonly notes: readonly string[];
 }
+
+/** The load run's settings (spec §13 D5), with defaults filled in. */
+export interface LoadConfig {
+  /** Connections sending at once, 1–64. Default 8. */
+  readonly connections: number;
+  /** Seconds per burst, 2–30. Default 5. */
+  readonly seconds: number;
+  /** Pairs of bursts, 4–20. Default 8. */
+  readonly pairs: number;
+  /** Load POST, PUT, PATCH and DELETE calls too. Default false: GET and HEAD only. */
+  readonly writes: boolean;
+}
+
+/** The load run's defaults (spec §13 D5). */
+export const DEFAULT_LOAD: LoadConfig = { connections: 8, seconds: 5, pairs: 8, writes: false };
 
 /** How pairrun starts each side's app: plain commands or a Compose service. */
 export type AppConfig = CommandsApp | ComposeApp;
@@ -281,6 +308,7 @@ const TOP_KEYS = [
   'commands',
   'review_comments',
   'history',
+  'load',
 ] as const;
 const APP_KEYS = [
   'build',
@@ -301,7 +329,9 @@ const APP_KEYS = [
 const DATABASE_KEYS = ['service', 'url_env', 'queries', 'explain'] as const;
 const FLOW_KEYS = ['file', 'url', 'memory'] as const;
 const AUTH_KEYS = ['setup'] as const;
-const NETWORK_KEYS = ['allow'] as const;
+const NETWORK_KEYS = ['allow', 'third_party'] as const;
+const THIRD_PARTY_CHOICES = ['block', 'replay'] as const;
+const LOAD_KEYS = ['connections', 'seconds', 'pairs', 'writes'] as const;
 const METRICS: readonly (keyof ThresholdFloors)[] = ['lcp', 'cls', 'fcp', 'ttfb', 'inp'];
 const NOISE_METRICS: readonly NoiseMetric[] = [
   'lcp',
@@ -323,6 +353,7 @@ export const CONFIG_KEYS = {
   flow: FLOW_KEYS,
   auth: AUTH_KEYS,
   network: NETWORK_KEYS,
+  load: LOAD_KEYS,
   thresholds: METRICS,
   noise: NOISE_METRICS,
   calibration: CALIBRATION_KEYS,
@@ -589,7 +620,8 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
   const app = readApp(r, appEntry);
   const flows = readFlows(r, flowsEntry);
   const auth = readAuth(r, top.get('auth'));
-  const allow = readAllowedHosts(r, top.get('network'));
+  const network = readNetwork(r, top.get('network'));
+  const load = readLoad(r, top.get('load'));
   const thresholds = readThresholds(r, top.get('thresholds'));
   const noise = readNoise(r, top.get('noise'));
   const calibration = readCalibration(r, top.get('calibration'));
@@ -609,7 +641,8 @@ function readSettings(r: Reader, root: Entry): PairrunConfig | undefined {
     app,
     flows,
     ...(auth === undefined ? {} : { auth }),
-    network: { allow },
+    network,
+    ...(load === undefined ? {} : { load }),
     thresholds,
     noise,
     ...(calibration === undefined ? {} : { calibration }),
@@ -960,11 +993,36 @@ function readAuth(r: Reader, entry: Entry | undefined): PairrunConfig['auth'] {
   return setup === undefined ? undefined : { setup };
 }
 
-/** The hosts in `network.allow`, lowercased (host names ignore case). */
-function readAllowedHosts(r: Reader, entry: Entry | undefined): string[] {
+/** `network:`: the hosts in `allow`, lowercased (host names ignore case), and `third_party`. */
+function readNetwork(r: Reader, entry: Entry | undefined): PairrunConfig['network'] {
   const network = r.mapping(entry, NETWORK_KEYS);
   const items = r.list(network?.get('allow'), 'a list of host names, like [fonts.googleapis.com]');
-  return (items ?? []).map((item) => readHost(r, item)).filter(isDefined);
+  return {
+    allow: (items ?? []).map((item) => readHost(r, item)).filter(isDefined),
+    thirdParty: r.choice(network?.get('third_party'), THIRD_PARTY_CHOICES) ?? 'block',
+  };
+}
+
+/**
+ * `load:` (spec §13 D5): `on`/`off` (true/false), or a mapping of its settings, which turns it
+ * on. Undefined when it's off.
+ */
+function readLoad(r: Reader, entry: Entry | undefined): LoadConfig | undefined {
+  if (entry === undefined) return undefined;
+  if (!isMap(entry.value)) {
+    const value = scalarValue(entry.value);
+    if (value === true || value === 'on' || value === 'true') return DEFAULT_LOAD;
+    if (value === false || value === 'off' || value === 'false') return undefined;
+    r.wrongValue(entry, 'on, off, or settings like connections: 8');
+    return undefined;
+  }
+  const load = r.mapping(entry, LOAD_KEYS);
+  return {
+    connections: r.wholeNumber(load?.get('connections'), 1, 64) ?? DEFAULT_LOAD.connections,
+    seconds: r.wholeNumber(load?.get('seconds'), 2, 30) ?? DEFAULT_LOAD.seconds,
+    pairs: r.wholeNumber(load?.get('pairs'), 4, 20) ?? DEFAULT_LOAD.pairs,
+    writes: r.flag(load?.get('writes')) ?? DEFAULT_LOAD.writes,
+  };
 }
 
 function readHost(r: Reader, entry: Entry): string | undefined {

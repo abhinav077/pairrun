@@ -175,11 +175,16 @@ export function applyDismissals(
   const serverMemoryGone =
     analysis.serverMemory?.verdict === 'warning' &&
     keys.has(`server-memory|${analysis.serverMemory.flow}`);
-  const { memory, serverMemory, ...rest } = analysis;
+  const { memory, serverMemory, load, ...rest } = analysis;
+  // §13 D5: the load numbers stay; a dismissed warning is no longer a problem.
+  const loadGone = (['load-latency', 'load-errors'] as const).filter((key) => keys.has(key));
   const kept: ComparisonAnalysis = {
     ...rest,
     ...(memory === undefined || memoryGone ? {} : { memory }),
     ...(serverMemory === undefined || serverMemoryGone ? {} : { serverMemory }),
+    ...(load === undefined
+      ? {}
+      : { load: loadGone.length === 0 ? load : { ...load, dismissed: loadGone } }),
     results,
     findings,
     flowIssues,

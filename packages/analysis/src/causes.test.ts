@@ -12,6 +12,7 @@ import {
 } from './causes.js';
 import type { Bump } from './bumps.js';
 import { parseDiff, type PrDiff } from './diff.js';
+import type { LoadResult } from './load.js';
 import type { MemoryResult } from './memory.js';
 import type { Finding } from './network-findings.js';
 
@@ -857,5 +858,71 @@ describe('dependency bumps (F10)', () => {
       how: 'package',
       package: { name: 'tiny-helper', from: ['1.0.0'], to: ['1.1.0'] },
     });
+  });
+});
+
+describe('the load run’s cause (§13 D5)', () => {
+  const side = { p50: 5, p95: 20, rps: 300, requests: 9000, failed: 0, clientErrors: 0 };
+  const load: LoadResult = {
+    connections: 8,
+    seconds: 5,
+    endpoints: 2,
+    flows: ['browse'],
+    pairs: 8,
+    base: side,
+    pr: { ...side, p95: 60 },
+    shift: Math.log(3),
+    interval: { low: 1, high: 1.2 },
+    delta: Math.log(1.3),
+    pWorse: 0.004,
+    verdict: 'warning',
+    failures: 'pass',
+    slower: [{ endpoint: 'GET /api/cart', base: 10, pr: 30 }],
+  };
+  const DB = 'examples/shop/src/db/index.ts';
+  const ROUTE = 'examples/shop/src/app/api/cart/route.ts';
+  const causeWith = (diff: PrDiff, evidence: Partial<FlowEvidence>, flows = ['browse']) =>
+    attachCauses(analysis({ load: { ...load, flows } }), {
+      diff,
+      appDir: 'examples/shop',
+      evidence: [{ flow: 'browse', base: [], pr: [], ...evidence }],
+    }).load?.cause;
+
+  it('names a changed line with a slower endpoint in it first', () => {
+    const diff = diffOf(
+      fileDiff(DB, { 23: '    max: 1,' }),
+      fileDiff(ROUTE, { 4: "  const url = '/api/cart';" }),
+    );
+    expect(causeWith(diff, { serverLoaded: ['src/db/index.ts'] })).toEqual({
+      file: ROUTE,
+      line: 4,
+      label: 'in-diff',
+      how: 'url',
+    });
+  });
+
+  it('then a changed server line that ran, then one in a server file that only loaded', () => {
+    const diff = diffOf(fileDiff(DB, { 23: '    max: 1,' }), fileDiff(ROUTE, { 9: 'x()' }));
+    expect(
+      causeWith(diff, { serverRan: [{ 'src/app/api/cart/route.ts': [[1, 20]] }] }),
+    ).toMatchObject({ file: ROUTE, line: 9, how: 'ran' });
+    expect(causeWith(diff, { serverLoaded: ['src/db/index.ts'] })).toEqual({
+      file: DB,
+      line: 23,
+      label: 'likely',
+      how: 'ran',
+    });
+    // Only the flows whose calls were loaded count.
+    expect(causeWith(diff, { serverLoaded: ['src/db/index.ts'] }, ['checkout'])).toBeUndefined();
+  });
+
+  it('gives none without a warning', () => {
+    const diff = diffOf(fileDiff(DB, { 23: '    max: 1,' }));
+    const passed = attachCauses(analysis({ load: { ...load, verdict: 'pass' } }), {
+      diff,
+      appDir: 'examples/shop',
+      evidence: [{ flow: 'browse', base: [], pr: [], serverLoaded: ['src/db/index.ts'] }],
+    });
+    expect(passed.load?.cause).toBeUndefined();
   });
 });

@@ -5,6 +5,7 @@ export {
   CONFIG_KEYS,
   ConfigFileError,
   DEFAULT_HISTORY,
+  DEFAULT_LOAD,
   parseConfig,
   type AppConfig,
   type CalibrationInfo,
@@ -14,6 +15,7 @@ export {
   type FlowEntry,
   type NoiseLevels,
   type NoiseMetric,
+  type LoadConfig,
   type PairrunConfig,
   type ThresholdFloors,
 } from './config.js';

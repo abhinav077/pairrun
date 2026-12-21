@@ -1,4 +1,4 @@
-import type { ComparisonAnalysis, Finding, TimingResult } from '@pairrun/analysis';
+import type { ComparisonAnalysis, Finding, LoadResult, TimingResult } from '@pairrun/analysis';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -306,6 +306,58 @@ describe('server memory (§13 D4.3)', () => {
     expect(after.analysis.serverMemory).toBeUndefined();
     expect(after.analysis.memory).toBeDefined();
     expect(problems(after.analysis).map((p) => p.kind)).toEqual(['memory']);
+  });
+});
+
+describe('load warnings (§13 D5)', () => {
+  const side = (p95: number, failed = 0) => ({
+    p50: p95 / 2,
+    p95,
+    rps: 200,
+    requests: 8000,
+    failed,
+    clientErrors: 0,
+  });
+  const load: LoadResult = {
+    connections: 8,
+    seconds: 5,
+    endpoints: 4,
+    flows: ['home'],
+    pairs: 8,
+    base: side(20),
+    pr: side(60, 120),
+    shift: Math.log(3),
+    interval: { low: Math.log(2.5), high: Math.log(3.5) },
+    delta: Math.log(1.3),
+    pWorse: 0.004,
+    verdict: 'warning',
+    failures: 'warning',
+    slower: [{ endpoint: 'GET /api/products?page', base: 10, pr: 31 }],
+  };
+
+  it('are two problems with their own ids, dismissed one at a time, the numbers kept', () => {
+    const analysis = analysisWith({ load });
+    const list = problems(analysis);
+    expect(list.map((p) => [p.kind, p.text])).toEqual([
+      ['load-latency', 'Slower under load (8 connections): p95 20 ms → 60 ms (+200%)'],
+      [
+        'load-errors',
+        'More failed requests under load: 120 of 8,000 failed (base 0 of 8,000 failed)',
+      ],
+    ]);
+    expect(list.map(problemId)).toEqual([
+      expect.stringMatching(/^load-latency-[0-9a-f]{6}$/),
+      expect.stringMatching(/^load-errors-[0-9a-f]{6}$/),
+    ]);
+    const after = applyDismissals(analysis, [by('dismiss', 'load-latency')]);
+    expect(after.analysis.load?.dismissed).toEqual(['load-latency']);
+    expect(problems(after.analysis).map((p) => p.kind)).toEqual(['load-errors']);
+    expect(after.dismissed.map((d) => d.kind)).toEqual(['load-latency']);
+    const text = formatComment(after.analysis, github);
+    expect(text).not.toContain('| ⚠️ | API · 4 endpoints | Under load (8 connections) p95 |');
+    expect(text).toContain(
+      '| ⚠️ | API · 4 endpoints | Under load (8 connections) failed requests | 0 of 8,000 | 120 of 8,000 | 120 more | More failures under load (warns only) |',
+    );
   });
 });
 

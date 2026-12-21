@@ -805,6 +805,36 @@ describe('a tampered report.json is refused safely (M11 "done when")', () => {
     );
     expect(badKind.ok).toBe(false);
   });
+
+  it('reads the load result and the replay summary (§13 D5, C7)', () => {
+    const side = { p50: 5, p95: 20, rps: 300, requests: 9000, failed: 0, clientErrors: 3 };
+    const load = {
+      connections: 8,
+      seconds: 5,
+      endpoints: 3,
+      flows: ['home'],
+      pairs: 8,
+      base: side,
+      pr: { ...side, p95: 60 },
+      shift: Math.log(3),
+      interval: { low: 1, high: 1.2 },
+      delta: Math.log(1.3),
+      pWorse: 0.004,
+      verdict: 'warning' as const,
+      failures: 'pass' as const,
+      slower: [{ endpoint: 'GET /api/a', base: 10, pr: 30 }],
+      dismissed: ['load-errors' as const],
+    };
+    const replay = { hosts: [{ host: 'cdn.example', recorded: 2, replayed: 40, missed: 1 }] };
+    const report = resultReport(analysis({ load }), { ...context, replay });
+    const parsed = parseReport(Buffer.from(JSON.stringify(report)));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok || parsed.report.kind !== 'result') return;
+    expect(parsed.report.analysis.load?.slower[0]?.endpoint).toBe('GET /api/a');
+    expect(parsed.report.context.replay?.hosts[0]?.replayed).toBe(40);
+    const bad = JSON.stringify(report).replace('"failures":"pass"', '"failures":"maybe"');
+    expect(parseReport(Buffer.from(bad)).ok).toBe(false);
+  });
 });
 
 describe('the pieces', () => {

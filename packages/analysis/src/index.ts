@@ -158,3 +158,19 @@ export {
   SLOW_QUERY_RATIO,
   slowQueryFindings,
 } from './slow-queries.js';
+export {
+  analyzeLoad,
+  failuresVerdict,
+  LOAD_ENDPOINT_RATIO,
+  LOAD_FAILED_EXTRA,
+  LOAD_FAILED_SHARE,
+  LOAD_FLOOR,
+  LOAD_MIN_MS,
+  slowerEndpoints,
+  type LoadAnalysis,
+  type LoadBurst,
+  type LoadResult,
+  type LoadSamples,
+  type LoadSide,
+  type SlowerEndpoint,
+} from './load.js';

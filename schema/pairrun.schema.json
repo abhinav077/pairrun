@@ -196,8 +196,46 @@
             "type": "string",
             "pattern": "^(\\*\\.)?[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*$"
           }
+        },
+        "third_party": {
+          "description": "What happens to requests to other sites: block (default: they fail, the same on both sides) or replay (recorded once in the warm-up runs, then the same answers replayed to both sides, so a PR's new third-party script shows its cost).",
+          "enum": ["block", "replay"]
         }
       }
+    },
+    "load": {
+      "description": "A load run on the API calls both sides' flows made (fetch and XHR to the app), in paired bursts after the other runs. Warns only, never blocks. on, off, or its settings. Default off.",
+      "anyOf": [
+        { "enum": ["on", "off", true, false] },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "connections": {
+              "description": "Connections sending requests at once. Default 8.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64
+            },
+            "seconds": {
+              "description": "Seconds per burst. Default 5.",
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 30
+            },
+            "pairs": {
+              "description": "Pairs of bursts (base, PR). Default 8.",
+              "type": "integer",
+              "minimum": 4,
+              "maximum": 20
+            },
+            "writes": {
+              "description": "Load POST, PUT, PATCH and DELETE calls too. Default false: GET and HEAD only.",
+              "type": "boolean"
+            }
+          }
+        }
+      ]
     },
     "thresholds": {
       "description": "The smallest change worth reporting, per metric.",

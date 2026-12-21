@@ -1528,3 +1528,89 @@ jobs:
           docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
           docker volume ls --quiet --filter name=pairrun- | tee --append leftovers
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # §13 M25 (D5, C7): the load run warns when the PR shrinks the shop's database
+  # pool to one connection, names the slowest endpoint and the pool line; and a
+  # real CDN's script, recorded once in the warm-ups and replayed to both sides,
+  # gives every flow the same third-party answers (no misses), while the load run
+  # on an unchanged server does not warn.
+  load-replay:
+    name: load run and replay of other sites
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Plant a one-connection pool and a CDN script on branches
+        run: |
+          commit() { git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message "$1"; }
+          here=$(git rev-parse HEAD)
+          git switch --create pool-one
+          (cd examples/shop && node scripts/ci-plants.ts pool-one)
+          if git diff --quiet; then echo "nothing was planted"; exit 1; fi
+          commit 'Plant a one-connection database pool'
+          git switch --quiet --create cdn-script "$here"
+          (cd examples/shop && node scripts/ci-plants.ts cdn-script)
+          if git diff --quiet; then echo "nothing was planted"; exit 1; fi
+          commit 'Plant a CDN script on every page'
+          git switch --quiet --detach "$here"
+      - name: 'One connection: slower under load, naming the endpoint and the pool line'
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr pool-one --config examples/shop/pairrun.yml \
+            --pairs 4 --load --no-memory --out "$RUNNER_TEMP/pool" --json > pool.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          cp "$(find "$RUNNER_TEMP/pool" -name comment.md | head -n 1)" pool.md
+          cat pool.md
+          jq '{outcome, appFailure, load, notes}' pool.json
+          jq --exit-status '
+            .appFailure == null
+            and .load.verdict == "warning" and .load.failures == "pass"
+            and (.load.slower | length) > 0
+            and .load.cause.file == "examples/shop/src/db/index.ts"
+            and .load.cause.label == "likely"
+            and (.loadRuns.bursts | length) > 0
+          ' pool.json
+          grep -F '| ⚠️ | API · ' pool.md
+          grep -F '🏋️ **Under load:**' pool.md
+      - name: 'A CDN script: recorded once and replayed, and the load run does not warn'
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr cdn-script --config examples/shop/pairrun.yml \
+            --pairs 4 --load --third-party replay --no-memory --out "$RUNNER_TEMP/cdn" --json > cdn.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          cp "$(find "$RUNNER_TEMP/cdn" -name comment.md | head -n 1)" cdn.md
+          cat cdn.md
+          jq '{outcome, appFailure, replay, load, notes}' cdn.json
+          jq --exit-status '
+            .appFailure == null
+            and any(.replay.hosts[]; .host == "cdn.jsdelivr.net"
+              and .recorded > 0 and .replayed > 0 and .missed == 0)
+            and .load.verdict != "warning" and .load.failures != "warning"
+          ' cdn.json
+          grep -F 'cdn.jsdelivr.net' cdn.md
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          docker volume ls --quiet --filter name=pairrun- | tee --append leftovers
+          { pgrep --list-full --full '[n]ext start|[n]ext-server' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

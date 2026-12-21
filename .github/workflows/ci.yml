@@ -919,7 +919,7 @@ jobs:
               and .cause.file == "examples/sqlite-notes/server.js"
               and .cause.label == "in-diff" and .cause.how == "profile")
           ' notes.json
-          grep -F '| Server memory growth |' notes.md
+          grep -F '📍 **browse** · Server memory growth → `examples/sqlite-notes/server.js:' notes.md
           grep -F '🧠 **browse** · Server memory growth: allocated at `notesPage`' notes.md
           grep -F 'Server CPU: slower: `rankNotes`' notes.md
       - name: "The notes app's A/A: no memory warning and no evidence run"

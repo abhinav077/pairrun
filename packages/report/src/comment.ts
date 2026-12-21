@@ -20,6 +20,7 @@ import {
   type FlowDiagnostics,
   type FlowIssue,
   type GrownGroup,
+  type LoadResult,
   type MemoryResult,
   type MetricResult,
   type NotRun,
@@ -231,6 +232,12 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     const row = flowIssueRow(issue);
     if (row) visible.push(row);
   }
+  // The load run (§13 D5) only warns, like memory.
+  if (analysis.load !== undefined) {
+    const rows = loadRows(analysis.load);
+    visible.push(...rows.visible);
+    passed.push(...rows.passed);
+  }
   visible.sort((a, b) => a.order - b.order);
 
   const dismissed = context.dismissed ?? [];
@@ -295,6 +302,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     ...lcpLines(analysis),
     ...leakLines(analysis),
     ...slowerLines(analysis),
+    ...loadLines(analysis),
     ...analysis.links.map(linkLine),
     ...(nothingMeasured(analysis)
       ? ['❔ No flow could be compared on both sides, so nothing was measured.']
@@ -458,6 +466,10 @@ function causeLines(analysis: ComparisonAnalysis): string[] {
     if (memory.cause === undefined) continue;
     entries.push({ order: 1, where: memory.flow, what: MEMORY_WORDS[place], cause: memory.cause });
   }
+  const load = analysis.load;
+  if (load?.cause !== undefined && loadWarnings(load) > 0) {
+    entries.push({ order: 1, where: 'API', what: 'Under load', cause: load.cause });
+  }
   entries.sort((a, b) => a.order - b.order);
   const lines = entries.slice(0, MAX_CAUSES).map(({ where, what, cause }) => {
     const seen =
@@ -601,12 +613,15 @@ function headline(analysis: ComparisonAnalysis, dismissed: number): string {
     count((r) => r.verdict === 'warning') +
     issues('warning') +
     findings('warning') +
-    memoryCount('warning');
+    memoryCount('warning') +
+    (analysis.load === undefined ? 0 : loadWarnings(analysis.load));
   const unsure =
     count((r) => r.verdict === 'inconclusive') + analysis.skipped.length + issues('inconclusive');
   // A memory check that couldn't decide is in the folded list, but not counted: it never blocks.
   const passed =
-    count((r) => r.verdict === 'pass' || r.verdict === 'improvement') + memoryCount('pass');
+    count((r) => r.verdict === 'pass' || r.verdict === 'improvement') +
+    memoryCount('pass') +
+    (analysis.load?.verdict === 'pass' ? 1 : 0);
   const parts = [analysis.mode === 'quick' ? 'pairrun (quick)' : 'pairrun'];
   if (regressions > 0) parts.push(`⛔ ${plural(regressions, 'regression')}`);
   if (warnings > 0) parts.push(`⚠️ ${plural(warnings, 'warning')}`);
@@ -873,6 +888,88 @@ function leakLines(analysis: ComparisonAnalysis): string[] {
   });
 }
 
+/**
+ * The load run's rows (§13 D5): "Under load" with its p95s, ⚠️ in the table or a folded ✅/❔
+ * row; a failures row only when it warns. A dismissed warning is folded like a pass.
+ */
+function loadRows(load: LoadResult): { visible: Row[]; passed: Row[] } {
+  const where = `API · ${plural(load.endpoints, 'endpoint')}`;
+  const metric = `Under load (${String(load.connections)} connections)`;
+  const pct = (shift: number): string => {
+    const value = Math.round(logShiftToPercent(shift));
+    return `${value >= 0 ? '+' : '−'}${Math.abs(value).toLocaleString('en-US')}%`;
+  };
+  const change = `${pct(load.shift)} (${pct(load.interval.low)} … ${pct(load.interval.high)})`;
+  const visible: Row[] = [];
+  const passed: Row[] = [];
+  const dismissed = load.dismissed ?? [];
+  if (load.verdict === 'warning' && !dismissed.includes('load-latency')) {
+    visible.push({
+      icon: '⚠️',
+      order: 1,
+      key: 'load-latency',
+      kind: 'load-latency',
+      cells: [
+        where,
+        `${metric} p95`,
+        msWords(load.base.p95),
+        msWords(load.pr.p95),
+        change,
+        'Slower under load (warns only)',
+      ],
+    });
+  } else {
+    passed.push({
+      icon: load.verdict === 'inconclusive' ? '❔' : '✅',
+      order: 0,
+      cells: [
+        where,
+        `${metric} p95`,
+        `${change}; base ${msWords(load.base.p95)}, PR ${msWords(load.pr.p95)}${load.verdict === 'inconclusive' ? ', unclear (warns only, so it never blocks)' : ''}`,
+        `${pct(load.delta)} and 5 ms`,
+      ],
+    });
+  }
+  if (load.failures === 'warning' && !dismissed.includes('load-errors')) {
+    const share = (failed: number, requests: number): string =>
+      `${failed.toLocaleString('en-US')} of ${requests.toLocaleString('en-US')}`;
+    visible.push({
+      icon: '⚠️',
+      order: 1,
+      key: 'load-errors',
+      kind: 'load-errors',
+      cells: [
+        where,
+        `${metric} failed requests`,
+        share(load.base.failed, load.base.requests),
+        share(load.pr.failed, load.pr.requests),
+        `${String(load.pr.failed - load.base.failed)} more`,
+        'More failures under load (warns only)',
+      ],
+    });
+  }
+  return { visible, passed };
+}
+
+/** The load run's warnings still standing (§13 D5): latency and failures, minus dismissed ones. */
+function loadWarnings(load: LoadResult): number {
+  const dismissed = load.dismissed ?? [];
+  return (
+    (load.verdict === 'warning' && !dismissed.includes('load-latency') ? 1 : 0) +
+    (load.failures === 'warning' && !dismissed.includes('load-errors') ? 1 : 0)
+  );
+}
+
+/** Under a load warning, the endpoints that got slowest (§13 D5), at most 3. */
+function loadLines(analysis: ComparisonAnalysis): string[] {
+  const load = analysis.load;
+  if (load === undefined || loadWarnings(load) === 0) return [];
+  return load.slower.map(
+    (e) =>
+      `🏋️ **Under load:** \`${escapeCode(e.endpoint)}\` ${msWords(e.base)} → ${msWords(e.pr)} (×${(e.pr / Math.max(e.base, 0.01)).toFixed(1)})`,
+  );
+}
+
 /** At most this many grown sites and kept groups are shown under a memory warning. */
 const MAX_LEAK_LINES = 3;
 
@@ -1117,6 +1214,12 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
       same
         ? "Server memory: after each of those loops the app's Node processes also collected garbage and reported their heap, compared the same way."
         : `Server memory: "${escape(analysis.serverMemory.flow)}" looped 6 times (back to its start page through the app's own links), ${plural(analysis.serverMemory.pairs, 'run')} per side; after each loop the app's Node processes collected garbage and reported their heap. Growth per loop is the slope over loops 2–6; it warns when the PR grows more than base, significantly and by at least 0.5 MB per loop, and never blocks.`,
+    );
+  }
+  if (analysis.load !== undefined) {
+    const load = analysis.load;
+    lines.push(
+      `Under load: ${plural(load.endpoints, 'API endpoint')} (the calls both sides' pages made with fetch or XHR), sent by ${String(load.connections)} connections at once in ${String(load.seconds)}-second bursts, base and PR taking turns with the other paused, ${plural(load.pairs, 'pair')} after a warm-up burst each. The p95 latency is compared per pair; it warns when the PR is slower, significantly and by at least 30% and 5 ms, or fails more requests, and never blocks: on a shared machine, load numbers mostly measure the machine.`,
     );
   }
   const evidence = memoryResults(analysis).filter(([memory]) => memory.leak !== undefined);

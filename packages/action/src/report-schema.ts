@@ -214,6 +214,42 @@ const memory = z.object({
   leak: optional(leak),
 });
 
+/** §13 D5: one side's numbers over its bursts. */
+const loadSide = z.object({
+  p50: z.number().nonnegative(),
+  p95: z.number().nonnegative(),
+  rps: z.number().nonnegative(),
+  requests: count(),
+  failed: count(),
+  clientErrors: count(),
+});
+
+const load = z.object({
+  connections: count(),
+  seconds: z.number().positive(),
+  endpoints: count(),
+  flows: optional(list(text(), 200)),
+  pairs: count(),
+  base: loadSide,
+  pr: loadSide,
+  shift: z.number(),
+  interval,
+  delta: z.number(),
+  pWorse: z.number(),
+  verdict: z.enum(['warning', 'pass', 'inconclusive']),
+  failures: z.enum(['warning', 'pass']),
+  slower: list(
+    z.object({
+      endpoint: text(),
+      base: z.number().nonnegative(),
+      pr: z.number().nonnegative(),
+    }),
+    10,
+  ),
+  cause: optional(cause),
+  dismissed: optional(list(z.enum(['load-latency', 'load-errors']), 2)),
+});
+
 const lcpElement = z.object({ selector: text(), url: optional(text()) });
 const diagnostics = z.object({
   flow: text(),
@@ -229,6 +265,7 @@ export const analysisSchema = z.object({
   flowIssues: list(flowIssue),
   memory: optional(memory),
   serverMemory: optional(memory),
+  load: optional(load),
   outcome: z.enum(['regression', 'inconclusive', 'pass']),
   skipped: list(text()),
   notes: list(text(LONG_TEXT)),

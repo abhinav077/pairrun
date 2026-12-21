@@ -17,7 +17,7 @@ export interface Problem {
   /**
    * What it is, the same from one push to the next (spec §13 G7a): `timing|<flow>|<metric>`,
    * `finding|<type>|<flow>|<step>|<errorKind>|<system>|<subject>`, `failed|<flow>`,
-   * `memory|<flow>`, or `app` for the PR's app failing (never dismissed).
+   * `memory|<flow>`, `load-latency`, `load-errors`, or `app` for the PR's app failing (never dismissed).
    */
   readonly key: string;
   /** The word a dismissal can name: `lcp`, `n-plus-one`, `flow-failed`, `memory`… (G7a). */
@@ -105,6 +105,28 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
         ]
       : [],
   );
+  // §13 D5: slower under load, and failing more under load; each dismissable on its own.
+  const load: Problem[] = [];
+  const l = analysis.load;
+  if (l?.verdict === 'warning' && l.dismissed?.includes('load-latency') !== true) {
+    const pct = Math.round(logShiftToPercent(l.shift)).toLocaleString('en-US');
+    load.push({
+      verdict: 'warning',
+      key: 'load-latency',
+      kind: 'load-latency',
+      text: `Slower under load (${String(l.connections)} connections): p95 ${ms(l.base.p95)} → ${ms(l.pr.p95)} (+${pct}%)`,
+      ...(l.cause === undefined ? {} : { cause: l.cause }),
+    });
+  }
+  if (l?.failures === 'warning' && l.dismissed?.includes('load-errors') !== true) {
+    load.push({
+      verdict: 'warning',
+      key: 'load-errors',
+      kind: 'load-errors',
+      text: `More failed requests under load: ${failedWords(l.pr.failed, l.pr.requests)} (base ${failedWords(l.base.failed, l.base.requests)})`,
+      ...(l.cause === undefined ? {} : { cause: l.cause }),
+    });
+  }
   return [
     ...worse(true),
     ...found('regression'),
@@ -112,7 +134,18 @@ export function problems(analysis: ComparisonAnalysis): Problem[] {
     ...found('warning'),
     ...failedInPr,
     ...memory,
+    ...load,
   ];
+}
+
+/** `12 ms`, `1.2 ms`. */
+function ms(value: number): string {
+  return `${value >= 10 ? Math.round(value).toLocaleString('en-US') : value.toFixed(1)} ms`;
+}
+
+/** `41 of 3,200 failed`. */
+function failedWords(failed: number, requests: number): string {
+  return `${failed.toLocaleString('en-US')} of ${requests.toLocaleString('en-US')} failed`;
 }
 
 /** A timing metric's kind in ids (G7a): lower case, words joined by `-` (`main-thread-cpu`). */

@@ -93,6 +93,8 @@ export interface FlowEvidence {
    * the stacks pairrun's preload or the app's spans gave them.
    */
   readonly calls?: { readonly base: readonly RunQueries[]; readonly pr: readonly RunQueries[] };
+  /** The server's coverage in the PR's diagnostic runs (B6h): source → lines that ran (§13 D5). */
+  readonly serverRan?: readonly Readonly<Record<string, LineRanges>>[];
   /** The server's CPU profile in each diagnostic run (§13 F3); the browser's is in each run's evidence. */
   readonly serverCpu?: {
     readonly base: readonly CpuProfileSummary[];
@@ -188,6 +190,18 @@ export function attachCauses(given: ComparisonAnalysis, input: CauseInput): Comp
     const cause = decide(own, [], runs, undefined);
     if (cause !== undefined) memory = { ...memory, cause };
   }
+  // §13 D5: under load, a changed line naming a slower endpoint, else one the server ran in
+  // the flows whose calls were loaded. Never a guess from the browser's coverage.
+  let load = analysis.load;
+  if (load !== undefined && (load.verdict === 'warning' || load.failures === 'warning')) {
+    const flows = new Set(load.flows ?? []);
+    const cause =
+      finder.fromLiteral(load.slower.flatMap((e) => urlLiterals(e.endpoint))) ??
+      finder.fromRanMaps(
+        input.evidence.filter((e) => flows.has(e.flow)).flatMap((e) => e.serverRan ?? []),
+      );
+    if (cause !== undefined) load = { ...load, cause };
+  }
   let serverMemory: MemoryResult | undefined = analysis.serverMemory;
   if (serverMemory?.verdict === 'warning') {
     const cause = finder.fromFunctions(leakStacks(serverMemory), 'allocation');
@@ -200,6 +214,7 @@ export function attachCauses(given: ComparisonAnalysis, input: CauseInput): Comp
     results,
     ...(memory === undefined ? {} : { memory }),
     ...(serverMemory === undefined ? {} : { serverMemory }),
+    ...(load === undefined ? {} : { load }),
     diagnostics,
     ...(notCovered.length === 0 ? {} : { notCovered }),
   };
@@ -792,9 +807,14 @@ class CauseFinder {
 
   /** Likely: a changed line that ran in the step (every step when `step` is undefined). */
   fromRan(runs: readonly RunEvidence[], step: string | undefined): Cause | undefined {
+    return this.fromRanMaps(stepsOf(runs, step).map((evidence) => evidence.ran));
+  }
+
+  /** Likely: a changed line that ran, from coverage maps (source → line ranges). */
+  fromRanMaps(maps: readonly Readonly<Record<string, LineRanges>>[]): Cause | undefined {
     const ran = new Map<string, LineRanges[]>();
-    for (const evidence of stepsOf(runs, step)) {
-      for (const [source, ranges] of Object.entries(evidence.ran)) {
+    for (const map of maps) {
+      for (const [source, ranges] of Object.entries(map)) {
         const file = resolveFile(this.#diff, source, this.#appDir);
         if (file === undefined) continue;
         ran.set(file.path, [...(ran.get(file.path) ?? []), ranges]);

@@ -341,7 +341,13 @@ describe('replay in a real browser', () => {
     expect(await first.evaluate('window.widget')).toBe(1);
     expect(await first.evaluate('window.pixel')).toBe('ok');
     await warmUp.close();
-    expect(fake.calls).toHaveLength(2);
+    // Both sites were fetched; Chrome may ask for one twice while recording
+    // (GitHub's Chrome did), and the first answer is the one kept.
+    const asked = () => fake.calls.map((call) => `${call.method} ${call.host}${call.path}`);
+    expect(new Set(fake.calls.map((call) => call.host)), asked().join(', ')).toEqual(
+      new Set(['cdn.third.example', 'pixel.third.example']),
+    );
+    const recorded = fake.calls.length;
 
     server.setRecording(false);
     const timed = await browser.newContext();
@@ -354,12 +360,15 @@ describe('replay in a real browser', () => {
     );
     expect(otherPort).toBe('failed');
     await timed.close();
-    expect(fake.calls).toHaveLength(2);
+    // Nothing reached the real sites once recording stopped.
+    expect(fake.calls, asked().join(', ')).toHaveLength(recorded);
     const hosts = server.summary().hosts;
-    expect(hosts.map((h) => [h.host, h.recorded, h.replayed])).toEqual([
-      ['cdn.third.example', 1, 1],
-      ['pixel.third.example', 1, 1],
-    ]);
+    expect(hosts.map((h) => h.host)).toEqual(['cdn.third.example', 'pixel.third.example']);
+    for (const h of hosts) {
+      expect(h.recorded, asked().join(', ')).toBeGreaterThan(0);
+      expect(h.replayed).toBeGreaterThan(0);
+      expect(h.missed).toBe(0);
+    }
   }, 60_000);
 });
 

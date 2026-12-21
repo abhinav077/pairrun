@@ -5,7 +5,7 @@
 1. pairrun checks out the PR's merge base ("base") and the PR into two folders, builds both, and starts both apps on the same machine, each with its own database.
 2. It seeds each database once, logs in once per side (`auth.setup`), and saves the seeded database as a template. Before every run the database is reset from it.
 3. It runs every flow on both sides, alternating: base, PR, PR, base, base, PR… The side that isn't running is paused, so it can't steal CPU. The first run of each side is a warm-up and is thrown away.
-4. Requests to any site other than the app get an empty answer, so a slow ad or widget can't make one side look slower. The comment lists the blocked sites; `network.allow` lets some through.
+4. Requests to any site other than the app fail, the same on both sides, so a slow ad or widget can't make one side look slower. The comment lists the blocked sites; `network.allow` lets some through, and `network.third_party: replay` replays them instead ([Other sites](#other-sites)).
 5. It compares the two sides with paired statistics and writes the comment, `result.json` (every sample) and `pairrun-report.html` (the comment, a chart of every run, and screenshots).
 
 ## How many pairs
@@ -83,6 +83,22 @@ It only warns (⚠️), and only when the PR grows more than base in every pair,
 ## Which function got slower
 
 The diagnostic runs (two per side, never timed) also record CPU profiles: V8 samples the stack every 250 µs, in the browser and, for a Node app started with plain commands, on the server. Each function of your code gets its self time (samples where it was running) and its total time (samples where it was on the stack, counted once even when it recurses); time in packages is added up per package. When a Main-thread CPU or Server CPU result is worse (⛔, ⚠️, or ❔ and slower), pairrun lists the functions that got slower: both PR runs spent more time in it than both base runs, by at least 5 ms and 20% ("slower: `rankNotes` (`server.js:99`) 0 ms → 62 ms", at most 3 in the comment). Two runs a side can't carry a test, so this explains a CPU result and never decides one. The diagnostic runs record coverage too, which keeps V8 from optimizing, so a function's times there are larger than in the timed runs; they're only compared with each other. Built code renames functions or drops their names, so pairrun reads each function's name from its first line in the source map's copy of your file. A slower function that contains a changed line is the result's cause, _in your diff_; then a caller that does, _called from your diff_.
+
+## Other sites
+
+By default the browser can't reach any site but the app: Chrome is told their names don't exist, so their requests fail at once, the same on both sides. That keeps outside noise out, but it also hides what a third-party script costs: a PR that adds an analytics or chat widget looks free, because the widget never arrives.
+
+With `network.third_party: replay` (or `--third-party replay`), pairrun records other sites instead. It starts a small server on the machine, with a certificate it makes for that comparison and never saves, and tells Chrome to send other sites' ports 443 and 80 there and to accept that one certificate for any name. During the warm-up runs (and the login), every request the server hasn't seen is fetched once from the real site and kept in memory, compressed as it came. Every run after that gets the saved answer at once, the same bytes on both sides. A query string is matched to the saved answer with the most parameters in common, so cache-busters (`?_=1734…`) still match. A request first seen after the warm-ups gets no answer, as a blocked site would, and the comment names its host. Other ports, WebSockets and requests through a service worker stay blocked. Answers over 10 MB, or past 100 MB in all, aren't kept. Nothing about them is saved but counts per host.
+
+What it can't do: answers come back at once, with no network delay, so the time a slow CDN takes isn't measured (only what the browser does with the script). Calls your server makes to other sites still go out for real. Each request is recorded once, in whichever side's warm-up asks first, and both sides get that answer, so a site that answers differently from minute to minute can't make the sides differ.
+
+## Under load
+
+With `load: on` (or `--load`), a full run ends with a load run. It loads the API calls the flows' pages made in the diagnostic runs: requests to the app's own address made with `fetch` or `XMLHttpRequest`, on both sides (a call only one side made can't be compared, and the comment says so), GET and HEAD only unless `load.writes: true`, at most 30, those made most often first. Each is sent as the page sent it, with the saved login's cookies (`auth.setup`) and nothing else from the browser.
+
+The load comes in bursts: 8 connections (`load.connections`) each send the next call as soon as the last answer arrived, for 5 seconds (`load.seconds`). Base and PR take turns, base, PR, PR, base… for 8 pairs (`load.pairs`), after a warm-up burst each; before each burst the database is reset and the other side paused, as in the runs. pairrun times every request from sending to the last byte and keeps each burst's median and 95th percentile (p95), requests per second, and failures (5xx answers, timeouts after 10 s, refused connections; 4xx answers are counted apart and never failures).
+
+It compares each pair's p95 like the memory check compares growth, and only warns (⚠️): when the PR is slower in the pairs, significantly, by at least 30% (or more, when the bursts are noisy) and 5 ms. Less than 5 ms slower always passes. The PR also gets a warning when at least 1% of its requests fail, more than twice as many as base (counted per request sent) plus 5. Under a warning the comment names the endpoints that got slowest ("`GET /api/cart` 3 ms → 24 ms (×8.0)"), and a cause when the PR changed a line that names one of them, or a server line that ran in the flows that made them. It never blocks: on a shared machine, load numbers mostly measure the machine. The load run adds about `(pairs + 1) × 2 × seconds`, a minute and a half with the defaults.
 
 ## Which flows run
 

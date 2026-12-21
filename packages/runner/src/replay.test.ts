@@ -357,9 +357,15 @@ describe('replay in a real browser', () => {
     server.setRecording(false);
     const timed = await browser.newContext();
     const page = await timed.newPage();
+    const failed: string[] = [];
+    page.on('requestfailed', (request) => {
+      failed.push(`${request.url()} ${request.failure()?.errorText ?? ''}`);
+    });
     await page.goto(`${origin}/`);
-    expect(await page.evaluate('window.widget')).toBe(1);
-    expect(await page.evaluate('window.pixel')).toBe('ok');
+    const why = () =>
+      `failed: ${failed.join(', ')}; summary: ${JSON.stringify(server?.summary())}; upstream: ${asked().join(', ')}`;
+    expect(await page.evaluate('window.widget'), why()).toBe(1);
+    expect(await page.evaluate('window.pixel'), why()).toBe('ok');
     const otherPort = await page.evaluate(
       "fetch('https://cdn.third.example:8443/x').then(() => 'answered', () => 'failed')",
     );

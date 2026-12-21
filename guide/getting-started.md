@@ -85,6 +85,20 @@ Merge it. From the next PR on, every PR gets the full comparison: page speed, re
 
 The merge also starts the warm workflow (`pairrun-warm.yml`), which builds each new commit of the default branch and records which files each flow loads. PRs then reuse that build and run only the flows their changes reach. See [Faster PRs](../README.md#faster-prs).
 
+## Trying it without a config file
+
+You can skip steps 1 to 3 to see what pairrun says about your app. Commit only the measure and report workflows, copied from [the README](../README.md#on-github), and open a pull request. When neither the PR nor the commit it branched from has a `pairrun.yml`, pairrun works a setup out itself:
+
+- **How the app starts**: the same detection as `init` (scripts in `package.json`, a Compose file, the framework). If the app uses Postgres and no Compose file runs one, pairrun brings its own.
+- **Which pages**: the URLs in a Lighthouse CI config, else the pages of a Next.js app that have no parameters, else `/`. At most 5, and only pages both sides have.
+- **What it checks**: requests, errors and database queries, always in quick mode. It never blocks a merge.
+
+The comment says that it was a guess and shows the file it used, ready to commit as `pairrun.yml`. That file turns on page speed and lets you choose the flows.
+
+**If the app needs a setting to start**, like an `APP_SECRET`, the comment names the variable it found in the app's log. Add an Actions secret called `PAIRRUN_ENV_APP_SECRET` with a test value and re-run. pairrun passes on only secrets with that prefix (and removes it), so the app never gets a production secret by accident.
+
+It works on your machine too: `npx pairrun compare --base main` in a repository without `pairrun.yml` does the same. When pairrun can't tell how the app starts, it says so: run `npx pairrun init`. For an app in a subfolder, set the workflow's `config` input to where its file would be, like `apps/web/pairrun.yml`.
+
 ## 5. Later: let it block merges
 
 pairrun starts warn-only. The calibration workflow (`pairrun-calibrate.yml`, written by `init`) measures how noisy your app is with 20 comparisons of the default branch with itself, and opens a PR that writes it into `pairrun.yml` and says whether `blocking: on` is safe. See [Warn-only, then blocking](../README.md#warn-only-then-blocking) in the README. What the setup fingerprint covers: `pairrun.yml`'s `app`, `flows`, `auth`, `network`, `test_id_attribute` and `run.profile`, and the flow and login files themselves, but not files the flows import; after changing a shared helper, start the workflow by hand with `force`.

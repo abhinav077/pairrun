@@ -69,6 +69,8 @@ A PR's run reads `pairrun.yml` from the commit the PR branched from (its merge b
 
 The first PR that adds `pairrun.yml` uses the PR's own file (there's nothing on the target branch yet).
 
+With no `pairrun.yml` in either commit, pairrun [works a setup out](getting-started.md#trying-it-without-a-config-file) from the merge base's files, so a PR can't change that either. If the target branch got its `pairrun.yml` after the PR branched, pairrun asks you to update the branch instead of guessing.
+
 ## When the calibration counts as out of date
 
 The `calibration:` block has a fingerprint of the setup it measured: `pairrun.yml`'s `app`, `flows`, `auth`, `network`, `test_id_attribute` and `run.profile`, plus the contents of every flow file and of `auth.setup`. When those change, the comment adds a ⚠️ line saying the calibration may no longer fit, and the calibrate workflow's next run (on that change, or Mondays) calibrates again.

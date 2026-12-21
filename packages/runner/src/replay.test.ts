@@ -2,11 +2,12 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import type { AddressInfo } from 'node:net';
+import { createSecureContext } from 'node:tls';
 import type { Browser } from '@playwright/test';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { launchBrowser } from './browser.js';
-import { makeReplayCertificate } from './certificate.js';
+import { integer, makeReplayCertificate } from './certificate.js';
 import {
   replayChromeArgs,
   startReplayServer,
@@ -29,6 +30,27 @@ describe('makeReplayCertificate', () => {
     // The hash Chrome is given is the hash of the certificate's own public key.
     const spki = x509.publicKey.export({ type: 'spki', format: 'der' });
     expect(made.spkiHash).toBe(createHash('sha256').update(spki).digest('base64'));
+  });
+
+  it('makes certificates TLS accepts every time (one in 256 once had an extra leading 0)', () => {
+    // An A/A run on GitHub failed with "asn1 encoding routines::illegal padding": a
+    // random serial number starting with 0x00 then a byte below 0x80. 2,000 tries
+    // would meet that about 8 times.
+    for (let i = 0; i < 2000; i++) {
+      const made = makeReplayCertificate();
+      expect(() => createSecureContext({ key: made.key, cert: made.cert })).not.toThrow();
+      expect(new X509Certificate(made.cert).serialNumber).not.toMatch(/^00/);
+    }
+  });
+
+  it('writes integers in their shortest DER form', () => {
+    const hex = (bytes: number[]) => integer(Buffer.from(bytes)).toString('hex');
+    expect(hex([0x00, 0x12])).toBe('020112');
+    expect(hex([0x00, 0x00, 0x92])).toBe('02020092');
+    expect(hex([0x92])).toBe('02020092');
+    expect(hex([0x7f, 0x00])).toBe('02027f00');
+    expect(hex([0x00])).toBe('020100');
+    expect(hex([0x00, 0x00])).toBe('020100');
   });
 
   it('makes a new key every time', () => {

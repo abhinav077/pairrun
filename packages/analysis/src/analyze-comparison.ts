@@ -36,7 +36,13 @@ import { DEFAULT_FLOORS } from './defaults.js';
 import { describeDrift, findDrift } from './drift.js';
 import { flowIssues, type FlowIssue, type FlowOutcome } from './flow-issues.js';
 import { median } from './median.js';
-import { analyzeMemory, type MemoryResult, type MemorySamples } from './memory.js';
+import {
+  analyzeMemory,
+  type MemoryPlace,
+  type MemoryResult,
+  type MemorySamples,
+} from './memory.js';
+import { compareLeaks, type CpuComparison } from './profiles.js';
 import { networkFindings, unsettledSteps, type Finding } from './network-findings.js';
 import { callFindings, queryFindings, totalCalls, totalQueries } from './query-findings.js';
 import { slowQueryFindings } from './slow-queries.js';
@@ -133,6 +139,8 @@ export interface TimingResult {
   readonly pBetter: number;
   /** For a regression or warning: the changed line it most likely came from (F2, F6). */
   readonly cause?: Cause;
+  /** Main-thread or Server CPU, worse: the functions that got slower (§13 F3). */
+  readonly profile?: CpuComparison;
 }
 
 /**
@@ -179,6 +187,8 @@ export interface ComparisonAnalysis {
   readonly flowIssues: readonly FlowIssue[];
   /** Memory growth (D4.1), warn-only: it never changes the outcome. */
   readonly memory?: MemoryResult;
+  /** The app's Node processes' memory growth (§13 D4.3), warn-only like D4.1. */
+  readonly serverMemory?: MemoryResult;
   readonly outcome: Outcome;
   /**
    * Metrics with too few usable pairs to analyse, e.g. "home page · LCP: 1 usable pair",
@@ -535,8 +545,28 @@ export function analyzeComparison(
     results.push(...counts.filter((c) => c.flow === flow));
     results.push(...queryCounts.filter((c) => c.flow === flow));
   }
+  const memorySamples = quick ? undefined : options.memory;
   const memory =
-    options.memory === undefined || quick ? undefined : analyzeMemory(options.memory, options.seed);
+    memorySamples === undefined ? undefined : analyzeMemory(memorySamples, options.seed);
+  const serverMemory =
+    memorySamples === undefined
+      ? undefined
+      : analyzeMemory(memorySamples, `${options.seed}:server`, 'server');
+  // §13 F4, D4.2: what the evidence runs found, base against PR.
+  const withLeak = (
+    result: MemoryResult | undefined,
+    place: MemoryPlace,
+  ): MemoryResult | undefined => {
+    if (result === undefined) return undefined;
+    const evidence = memorySamples?.evidence ?? [];
+    const leak = compareLeaks(
+      evidence.find((run) => run.side === 'base')?.leak?.[place],
+      evidence.find((run) => run.side === 'pr')?.leak?.[place],
+    );
+    return leak === undefined ? result : { ...result, leak };
+  };
+  const memoryResult = withLeak(memory?.result, 'browser');
+  const serverMemoryResult = withLeak(serverMemory?.result, 'server');
   const notes = [
     ...droppedNote(options.dropPairs ?? []),
     ...baseFailureNotes(options.flows ?? []),
@@ -544,6 +574,7 @@ export function analyzeComparison(
     ...databaseNotes,
     ...(quick ? [] : findDrift(measured).map(describeDrift)),
     ...(memory?.notes ?? []),
+    ...(serverMemory?.notes ?? []),
   ];
   const order = { regression: 0, warning: 1, info: 2 } as const;
   const sorted = findings
@@ -566,7 +597,8 @@ export function analyzeComparison(
       return link === undefined ? [] : [link];
     }),
     flowIssues: issues,
-    ...(memory?.result === undefined ? {} : { memory: memory.result }),
+    ...(memoryResult === undefined ? {} : { memory: memoryResult }),
+    ...(serverMemoryResult === undefined ? {} : { serverMemory: serverMemoryResult }),
     outcome: outcomeOf(timings, sorted, skipped, issues, quick, counts.length),
     skipped,
     notes,

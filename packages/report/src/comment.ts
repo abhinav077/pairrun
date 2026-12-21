@@ -19,6 +19,7 @@ import {
   type Finding,
   type FlowDiagnostics,
   type FlowIssue,
+  type GrownGroup,
   type MemoryResult,
   type MetricResult,
   type NotRun,
@@ -208,10 +209,10 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     else passed.push(passedRow(result, analysis.findings));
   }
   for (const finding of analysis.findings) visible.push(findingRow(finding));
-  // Memory growth (D4.1) only warns: a warning is shown, anything else is folded away.
-  if (analysis.memory !== undefined) {
-    const row = memoryRow(analysis.memory);
-    if (analysis.memory.verdict === 'warning') visible.push(row);
+  // Memory growth (D4.1, D4.3) only warns: a warning is shown, anything else is folded away.
+  for (const [memory, place] of memoryResults(analysis)) {
+    const row = memoryRow(memory, place);
+    if (memory.verdict === 'warning') visible.push(row);
     else passed.push(row);
   }
   for (const issue of analysis.flowIssues) {
@@ -280,6 +281,8 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   if (context.history !== undefined) lines.push(...historyLines(context.history, escape));
   const remarks = [
     ...lcpLines(analysis),
+    ...leakLines(analysis),
+    ...slowerLines(analysis),
     ...analysis.links.map(linkLine),
     ...(nothingMeasured(analysis)
       ? ['❔ No flow could be compared on both sides, so nothing was measured.']
@@ -439,9 +442,9 @@ function causeLines(analysis: ComparisonAnalysis): string[] {
       cause: finding.cause,
     });
   }
-  const memory = analysis.memory;
-  if (memory?.cause !== undefined) {
-    entries.push({ order: 1, where: memory.flow, what: 'Memory growth', cause: memory.cause });
+  for (const [memory, place] of memoryResults(analysis)) {
+    if (memory.cause === undefined) continue;
+    entries.push({ order: 1, where: memory.flow, what: MEMORY_WORDS[place], cause: memory.cause });
   }
   entries.sort((a, b) => a.order - b.order);
   const lines = entries.slice(0, MAX_CAUSES).map(({ where, what, cause }) => {
@@ -579,17 +582,19 @@ function headline(analysis: ComparisonAnalysis, dismissed: number): string {
   const findings = (verdict: Finding['verdict']): number =>
     analysis.findings.filter((f) => f.verdict === verdict).length;
   const regressions = count((r) => r.verdict === 'regression') + findings('regression');
-  const memory = analysis.memory?.verdict;
+  const memories = memoryResults(analysis).map(([memory]) => memory.verdict);
+  const memoryCount = (verdict: MemoryResult['verdict']): number =>
+    memories.filter((v) => v === verdict).length;
   const warnings =
     count((r) => r.verdict === 'warning') +
     issues('warning') +
     findings('warning') +
-    (memory === 'warning' ? 1 : 0);
+    memoryCount('warning');
   const unsure =
     count((r) => r.verdict === 'inconclusive') + analysis.skipped.length + issues('inconclusive');
   // A memory check that couldn't decide is in the folded list, but not counted: it never blocks.
   const passed =
-    count((r) => r.verdict === 'pass' || r.verdict === 'improvement') + (memory === 'pass' ? 1 : 0);
+    count((r) => r.verdict === 'pass' || r.verdict === 'improvement') + memoryCount('pass');
   const parts = [analysis.mode === 'quick' ? 'pairrun (quick)' : 'pairrun'];
   if (regressions > 0) parts.push(`⛔ ${plural(regressions, 'regression')}`);
   if (warnings > 0) parts.push(`⚠️ ${plural(warnings, 'warning')}`);
@@ -825,12 +830,107 @@ function notComparedLine(issue: FlowIssue): string | undefined {
   return undefined;
 }
 
+type MemoryPlaceName = 'browser' | 'server';
+
+const MEMORY_WORDS: Record<MemoryPlaceName, string> = {
+  browser: 'Memory growth',
+  server: 'Server memory growth',
+};
+
+/** The browser's memory result (D4.1) and the server's (D4.3), those that ran. */
+function memoryResults(analysis: ComparisonAnalysis): [MemoryResult, MemoryPlaceName][] {
+  const results: [MemoryResult, MemoryPlaceName][] = [];
+  if (analysis.memory !== undefined) results.push([analysis.memory, 'browser']);
+  if (analysis.serverMemory !== undefined) results.push([analysis.serverMemory, 'server']);
+  return results;
+}
+
+/** Under each memory warning, what stayed and where it was made (F4, D4.2): at most 3 lines. */
+function leakLines(analysis: ComparisonAnalysis): string[] {
+  return memoryResults(analysis).flatMap(([memory, place]) => {
+    if (memory.verdict !== 'warning' || memory.leak === undefined) return [];
+    const where = `🧠 **${escape(memory.flow)}** · ${MEMORY_WORDS[place]}:`;
+    const lines = [
+      ...memory.leak.sites.map(
+        (site) =>
+          `${where} allocated at ${functionWords(site)}, ${sizeWords(site.pr - site.base, true)} kept`,
+      ),
+      ...memory.leak.kept.map((group) => `${where} ${keptWords(group)}`),
+    ].slice(0, MAX_LEAK_LINES);
+    return [...lines, ...memory.leak.notes.map((note) => `ℹ️ ${escape(note)}`)];
+  });
+}
+
+/** At most this many grown sites and kept groups are shown under a memory warning. */
+const MAX_LEAK_LINES = 3;
+
+/** "kept 2,400 × `Object` (+0.9 MB), held by `Window` → … → `onResize` (ProductGallery.tsx:36)". */
+function keptWords(group: GrownGroup): string {
+  const count = (group.pr.count - group.base.count).toLocaleString('en-US');
+  const kept = `kept ${count} × \`${escapeCode(group.name)}\` (${sizeWords(group.pr.bytes - group.base.bytes, true)})`;
+  if (group.path === undefined || group.path.length === 0) return kept;
+  const steps = group.path.map((step) => {
+    if (step.kind === 'gap') return '…';
+    const at =
+      step.source === undefined
+        ? ''
+        : ` (${escape(baseName(step.source.file))}:${String(step.source.line)})`;
+    return `\`${escapeCode(step.name)}\`${at}`;
+  });
+  return `${kept}, held by ${steps.join(' → ')}`;
+}
+
+/** Under each worse CPU result, the functions that got slower (F3): at most 3 lines. */
+function slowerLines(analysis: ComparisonAnalysis): string[] {
+  return analysis.results.flatMap((result) => {
+    if (result.kind !== 'timing' || result.profile === undefined) return [];
+    return result.profile.slower
+      .slice(0, MAX_SLOWER_LINES)
+      .map(
+        (fn) =>
+          `🐢 **${escape(result.flow)}** · ${result.metric}: slower: ${functionWords(fn)} ${msWords(fn.base)} → ${msWords(fn.pr)}`,
+      );
+  });
+}
+
+/** At most this many slower functions are shown under a CPU result. */
+const MAX_SLOWER_LINES = 3;
+
+/** "`sortProducts` (`src/lib/catalog.ts:12`)", or "an anonymous function (…)". */
+function functionWords(ref: {
+  readonly file: string;
+  readonly line: number;
+  readonly fn: string;
+}): string {
+  const name = ref.fn === '' ? 'an anonymous function' : `\`${escapeCode(ref.fn)}\``;
+  return `${name} (\`${escapeCode(ref.file)}:${String(ref.line)}\`)`;
+}
+
+/** "3 ms", "84 ms", "1.2 s". */
+function msWords(ms: number): string {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${String(Math.round(ms))} ms`;
+}
+
+/** "2.4 MB", "0.9 MB" or "80 KB" (under 0.1 MB); with a sign when asked. */
+function sizeWords(bytes: number, sign = false): string {
+  const plus = sign && bytes >= 0 ? '+' : '';
+  return Math.abs(bytes) >= 0.1 * 1024 * 1024
+    ? `${plus}${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    : `${plus}${String(Math.round(bytes / 1024))} KB`;
+}
+
+function baseName(path: string): string {
+  return path.split(/[\\/]/).at(-1) ?? path;
+}
+
 /**
- * Memory growth (D4.1): ⚠️ in the table when the PR grows more, otherwise a folded row,
+ * Memory growth (D4.1, D4.3): ⚠️ in the table when the PR grows more, otherwise a folded row,
  * ✅ or ❔. Its cells fit either table: the visible one has Base, PR, Change and Verdict, the
  * folded one only Change and Could catch, so a folded row says both sides in its Change.
  */
-function memoryRow(memory: MemoryResult): Row {
+function memoryRow(memory: MemoryResult, place: MemoryPlaceName = 'browser'): Row {
+  const metric = MEMORY_WORDS[place];
+  const kind = place === 'browser' ? 'memory' : 'server-memory';
   const perLoop = (mb: number): string => `${signedMb(mb)} MB/loop`;
   const range = `${signed(memory.interval.low, 1)} … ${signed(memory.interval.high, 1)}`;
   const change = `${perLoop(memory.shift)} (${range})`;
@@ -839,15 +939,15 @@ function memoryRow(memory: MemoryResult): Row {
     return {
       icon: '⚠️',
       order: 1,
-      key: `memory|${memory.flow}`,
-      kind: 'memory',
+      key: `${kind}|${memory.flow}`,
+      kind,
       cells: [
         escape(memory.flow),
-        'Memory growth',
+        metric,
         perLoop(memory.base),
         perLoop(memory.pr),
         change,
-        'Memory growth (warns only)',
+        `${metric} (warns only)`,
       ],
     };
   }
@@ -856,7 +956,7 @@ function memoryRow(memory: MemoryResult): Row {
     order: 0,
     cells: [
       escape(memory.flow),
-      'Memory growth',
+      metric,
       `${change}; base ${perLoop(memory.base)}, PR ${perLoop(memory.pr)}${memory.verdict === 'inconclusive' ? ', unclear (warns only, so it never blocks)' : ''}`,
       couldCatch,
     ],
@@ -995,6 +1095,28 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
   if (analysis.memory !== undefined) {
     lines.push(
       `Memory: "${escape(analysis.memory.flow)}" looped 6 times in one page (back to its start page through the app's own links), ${plural(analysis.memory.pairs, 'run')} per side; after each loop, garbage collection, then the JS heap. Growth per loop is the slope over loops 2–6; it warns when the PR grows more than base, significantly and by at least 0.5 MB per loop, and never blocks.`,
+    );
+  }
+  if (analysis.serverMemory !== undefined) {
+    const same = analysis.memory !== undefined;
+    lines.push(
+      same
+        ? "Server memory: after each of those loops the app's Node processes also collected garbage and reported their heap, compared the same way."
+        : `Server memory: "${escape(analysis.serverMemory.flow)}" looped 6 times (back to its start page through the app's own links), ${plural(analysis.serverMemory.pairs, 'run')} per side; after each loop the app's Node processes collected garbage and reported their heap. Growth per loop is the slope over loops 2–6; it warns when the PR grows more than base, significantly and by at least 0.5 MB per loop, and never blocks.`,
+    );
+  }
+  const evidence = memoryResults(analysis).filter(([memory]) => memory.leak !== undefined);
+  if (evidence.length > 0) {
+    const snapshots = evidence.some(([, place]) => place === 'browser')
+      ? "; in the browser, two heap snapshots (after loops 2 and 6) show what's holding the objects made in between"
+      : '';
+    lines.push(
+      `Growth was suspected, so one more memory run per side (an evidence run, not used for the verdict) recorded where the memory that stayed was allocated (V8's sampling heap profiler, loops 2–6)${snapshots}. A site counts when the PR keeps at least 256 KB more; a kind of object, at least 4 more and 64 KB more.`,
+    );
+  }
+  if (ran && analysis.mode !== 'quick' && (analysis.diagnostics ?? []).length > 0) {
+    lines.push(
+      "The diagnostic runs also recorded CPU profiles (a sample every 250 µs, browser and Node server). A function counts as slower when both PR runs spent more time in it than both base runs, by at least 5 ms and 20%; it explains a CPU result but never decides one. Those runs record coverage too, which keeps V8 from optimizing, so a function's times there are larger than in the timed runs: compare base's with the PR's.",
     );
   }
   if (hasQueries(analysis)) {

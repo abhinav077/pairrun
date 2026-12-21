@@ -34,6 +34,8 @@ export interface Hunk {
   readonly end: number;
   /** Every PR line the hunk shows, changed or not. */
   readonly lines: readonly ChangedLine[];
+  /** PR lines minus base lines in the hunk: how far it moves the lines after it. */
+  readonly shift?: number;
 }
 
 export interface PrDiff {
@@ -48,7 +50,7 @@ interface FileDraft {
   status: ChangedFile['status'];
   added: ChangedLine[];
   deletedAt: number[];
-  hunks: { start: number; end: number; lines: ChangedLine[] }[];
+  hunks: { start: number; end: number; lines: ChangedLine[]; shift: number }[];
 }
 
 /**
@@ -99,9 +101,10 @@ export function parseDiff(text: string): PrDiff {
       endRemoval();
       newLine = Number(header[3]);
       const count = header[4] === undefined ? 1 : Number(header[4]);
+      const oldCount = header[2] === undefined ? 1 : Number(header[2]);
       // A hunk whose new side is empty starts *after* its line.
       if (count === 0) newLine++;
-      hunk = { start: newLine, end: newLine - 1, lines: [] };
+      hunk = { start: newLine, end: newLine - 1, lines: [], shift: count - oldCount };
       file.hunks.push(hunk);
       continue;
     }
@@ -195,4 +198,17 @@ function unquote(path: string): string {
 
 function stripPrefix(path: string, prefix: string): string {
   return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+}
+
+/**
+ * The base line a PR line was at, for lines outside the changes: the PR line minus how far the
+ * hunks before it moved it. Inside a hunk it's close, not exact.
+ */
+export function baseLineOf(file: ChangedFile, prLine: number): number {
+  let moved = 0;
+  for (const hunk of file.hunks) {
+    if (hunk.end >= prLine) break;
+    moved += hunk.shift ?? 0;
+  }
+  return prLine - moved;
 }

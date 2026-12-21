@@ -10,7 +10,7 @@
 
 import { launchBrowser } from './browser.js';
 import { loadFlows } from './load-flows.js';
-import type { MemoryRunRecord } from './memory-loop.js';
+import type { MemoryEvidenceWanted, MemoryReport, MemoryRunRecord } from './memory-loop.js';
 import { hostResolverRules } from './study.js';
 import {
   runComparison,
@@ -40,6 +40,8 @@ export interface CompareOptions {
   readonly memory?: boolean;
   /** Called after every memory run. */
   readonly onMemoryRun?: (run: MemoryRunRecord) => void;
+  /** Where growth is suspected after the memory runs, an evidence run records what stays (§13 F4). */
+  readonly memoryEvidence?: (report: MemoryReport) => MemoryEvidenceWanted;
   /** Stops the comparison early (Ctrl-C). */
   readonly signal?: AbortSignal;
 }
@@ -81,7 +83,16 @@ export async function compareUrls(options: CompareOptions): Promise<CompareRunRe
       ...(options.checkpoints === undefined || options.mode === 'quick'
         ? {}
         : { checkpoints: options.checkpoints }),
-      ...(options.memory === false || flows[0] === undefined ? {} : { memory: { flow: flows[0] } }),
+      ...(options.memory === false || flows[0] === undefined
+        ? {}
+        : {
+            memory: {
+              flow: flows[0],
+              ...(options.memoryEvidence === undefined
+                ? {}
+                : { wantEvidence: options.memoryEvidence }),
+            },
+          }),
       ...(options.onMemoryRun === undefined ? {} : { onMemoryRun: options.onMemoryRun }),
       ...(signal === undefined ? {} : { signal }),
     });

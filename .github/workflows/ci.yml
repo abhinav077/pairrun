@@ -807,7 +807,7 @@ jobs:
             and any(.findings[]; .type == "server-n-plus-one" and .flow == "notes"
               and .verdict == "regression" and .subject == "GET 127.0.0.1/ratings/:id"
               and .cause.file == "examples/sqlite-notes/server.js" and .cause.how == "stack")
-            and all(.findings[]; .flow == "notes")
+            and all(.findings[]; .flow == "notes" or .flow == "browse")
           ' notes.json
           grep -F '| N+1 queries (SQLite) |' notes.md
           grep -F '| N+1 server calls |' notes.md
@@ -844,6 +844,126 @@ jobs:
             if (JSON.stringify(otel?.pr?.systems) !== JSON.stringify(["postgresql"])) throw new Error(`spans: ${JSON.stringify(otel)}`);
             if (!same) throw new Error("the log and the spans disagree");
           '
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          { pgrep --list-full --full '[n]ext start|[n]ext-server|[s]qlite-notes' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # M24: memory and CPU depth (§13 D4.2, D4.3, F3, F4). The shop's planted leak must get a
+  # memory ⚠️ whose allocating function is in ProductGallery.tsx and whose kept objects are
+  # held through onResize; a planted slow sort in the shop's client must get a Main-thread CPU
+  # result naming sortByRecency, in the diff. The notes app's planted server leak (every list
+  # request keeps all 4,000 notes) must get a server memory ⚠️ naming notesPage, and its planted
+  # slow function a Server CPU result naming rankNotes. The notes app's A/A has no memory
+  # warning (the shop's A/A is in the compare job). 10 pairs: with the false-discovery
+  # correction over every metric, 8 pairs all worse still read as unclear.
+  memory-cpu:
+    name: memory and CPU depth (leaks, allocation sites, CPU profiles)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Plant the leaks and the slow code on branches
+        run: |
+          commit() { git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message "$1"; }
+          here=$(git rev-parse HEAD)
+          git switch --create shop-plants
+          (cd examples/shop && node scripts/plant.ts memory-leak && node scripts/ci-plants.ts slow-sort)
+          if git diff --quiet; then echo "nothing was planted"; exit 1; fi
+          commit 'Plant the memory leak and a slow sort'
+          git switch --quiet --create notes-plants "$here"
+          node examples/sqlite-notes/plant.js server-leak slow-function
+          if git diff --quiet; then echo "nothing was planted"; exit 1; fi
+          commit 'Plant a server leak and a slow function'
+          git switch --quiet --detach "$here"
+      - name: 'The notes app: a server memory warning naming notesPage, and rankNotes slower'
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr notes-plants --config examples/sqlite-notes/pairrun.yml \
+            --pairs 10 --out "$RUNNER_TEMP/notes" --json > notes.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          cp "$(find "$RUNNER_TEMP/notes" -name comment.md | head -n 1)" notes.md
+          cat notes.md
+          jq '{outcome, appFailure, serverMemory, memory, notes, cpu: [.results[] | select(.metric == "Server CPU") | {flow, verdict, base, pr, cause, profile}]}' notes.json
+          jq --exit-status '
+            .appFailure == null
+            and .serverMemory.flow == "browse" and .serverMemory.verdict == "warning"
+            and .serverMemory.pr > 0.5
+            and .serverMemory.leak.sites[0].fn == "notesPage"
+            and .serverMemory.leak.sites[0].file == "examples/sqlite-notes/server.js"
+            and .serverMemory.cause.file == "examples/sqlite-notes/server.js"
+            and .serverMemory.cause.label == "in-diff" and .serverMemory.cause.how == "allocation"
+            and .memory == null
+            and any(.results[]; .kind == "timing" and .metric == "Server CPU"
+              and (.verdict == "regression" or .verdict == "warning")
+              and any(.profile.slower[]; .fn == "rankNotes")
+              and .cause.file == "examples/sqlite-notes/server.js"
+              and .cause.label == "in-diff" and .cause.how == "profile")
+          ' notes.json
+          grep -F '📍 **browse** · Server memory growth → `examples/sqlite-notes/server.js:' notes.md
+          grep -F '🧠 **browse** · Server memory growth: allocated at `notesPage`' notes.md
+          grep -F 'Server CPU: slower: `rankNotes`' notes.md
+      - name: "The notes app's A/A: no memory warning and no evidence run"
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr HEAD --config examples/sqlite-notes/pairrun.yml \
+            --pairs 4 --json > notes-aa.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          jq '{outcome, serverMemory, memory, notes}' notes-aa.json
+          [ "$code" -eq 0 ] || [ "$code" -eq 2 ]
+          jq --exit-status '
+            .appFailure == null
+            and .serverMemory.flow == "browse" and .serverMemory.pairs == 5
+            and .serverMemory.verdict != "warning" and .serverMemory.leak == null
+            and all(.memoryRuns.runs[]; .evidence != true) and .memoryRuns.evidence == null
+          ' notes-aa.json
+      - name: "The shop: the leak's allocating function and what holds it, and sortByRecency slower"
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr shop-plants --config examples/shop/pairrun.yml \
+            --pairs 10 --out "$RUNNER_TEMP/shop" --json > shop.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          cp "$(find "$RUNNER_TEMP/shop" -name comment.md | head -n 1)" shop.md
+          cat shop.md
+          jq '{outcome, appFailure, memory, cpu: [.results[] | select(.metric == "Main-thread CPU") | {flow, verdict, base, pr, cause, profile}]}' shop.json
+          jq --exit-status '
+            .appFailure == null
+            and .memory.flow == "browse" and .memory.verdict == "warning"
+            and any(.memory.leak.sites[]; .file == "examples/shop/src/components/ProductGallery.tsx")
+            and any(.memory.leak.kept[]; any(.path[]?; .name == "onResize"))
+            and .memory.cause.file == "examples/shop/src/components/ProductGallery.tsx"
+            and any(.results[]; .kind == "timing" and .metric == "Main-thread CPU"
+              and (.verdict == "regression" or .verdict == "warning")
+              and any(.profile.slower[]; .fn == "sortByRecency")
+              and .cause.file == "examples/shop/src/components/ViewTracker.tsx"
+              and .cause.label == "in-diff" and .cause.how == "profile")
+          ' shop.json
+          grep -F '🧠 **browse** · Memory growth: allocated at' shop.md
+          grep -F '`onResize` (ProductGallery.tsx:' shop.md
+          grep -F 'Main-thread CPU: slower: `sortByRecency`' shop.md
       - name: Nothing is left behind
         if: always()
         run: |

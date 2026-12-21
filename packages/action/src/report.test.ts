@@ -753,6 +753,58 @@ describe('a tampered report.json is refused safely (M11 "done when")', () => {
       bumped.ok && bumped.report.kind === 'result' && bumped.report.analysis.findings[0]?.cause,
     ).toEqual(bump);
   });
+
+  it('keeps server memory, what stayed and the slower functions (§13 M24a)', () => {
+    const growth = {
+      flow: 'notes',
+      pairs: 5,
+      base: 0,
+      pr: 1,
+      shift: 1,
+      interval: { low: 0.9, high: 1.1 },
+      delta: 0.5,
+      pWorse: 0.03,
+      verdict: 'warning' as const,
+      cause: { file: 'src/db.ts', line: 9, label: 'in-diff' as const, how: 'allocation' as const },
+      leak: {
+        sites: [{ file: 'src/db.ts', line: 9, fn: 'keep', base: 0, pr: 3e6, stack: [] }],
+        kept: [
+          {
+            name: 'Array',
+            base: { count: 0, bytes: 0 },
+            pr: { count: 5, bytes: 1e5 },
+            path: [
+              {
+                name: 'onResize',
+                kind: 'closure' as const,
+                at: { scriptId: '7', line: 1, column: 2 },
+                source: { file: 'a.ts', line: 3 },
+              },
+            ],
+          },
+        ],
+        notes: [],
+      },
+    };
+    const parsed = parseReport(
+      Buffer.from(JSON.stringify(resultReport(analysis({ memory: growth, serverMemory: growth })))),
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok || parsed.report.kind !== 'result') return;
+    expect(parsed.report.analysis.serverMemory?.leak?.sites[0]?.fn).toBe('keep');
+    expect(parsed.report.analysis.serverMemory?.cause?.how).toBe('allocation');
+    // V8's own script ids stay out of the comment's data.
+    expect(parsed.report.analysis.memory?.leak?.kept[0]?.path?.[0]).not.toHaveProperty('at');
+    const badKind = parseReport(
+      Buffer.from(
+        JSON.stringify(resultReport(analysis({ memory: growth }))).replace(
+          '"kind":"closure"',
+          '"kind":"evil"',
+        ),
+      ),
+    );
+    expect(badKind.ok).toBe(false);
+  });
 });
 
 describe('the pieces', () => {

@@ -26,6 +26,8 @@ import { join } from 'node:path';
 
 import {
   EvidenceRecorder,
+  type CpuProfileSummary,
+  type HeapSamplingSummary,
   harDocument,
   mergeRunQueries,
   scrubTraceFile,
@@ -58,6 +60,7 @@ import {
   MEMORY_LOOPS,
   MEMORY_RUNS,
   runMemoryOnce,
+  type MemoryEvidenceWanted,
   type MemoryReport,
   type MemoryRunRecord,
 } from './memory-loop.js';
@@ -104,10 +107,22 @@ export interface SideTarget {
    * `take` after its last settle. undefined when the side can't record it (Compose, no
    * receiver).
    */
+  readonly serverMemory?: {
+    /** Each Node process's used heap after garbage collection, bytes by pid (§13 D4.3). */
+    readonly heap: () => Promise<Readonly<Record<number, number>> | undefined>;
+    /** Starts V8's sampling heap profiler in the app's processes (§13 F4). */
+    readonly startSampling: () => Promise<void>;
+    /**
+     * Takes it: where the memory still alive was allocated. undefined when the app's scripts
+     * can't be read here (Compose).
+     */
+    readonly takeSampling?: () => Promise<HeapSamplingSummary | undefined>;
+  };
   readonly serverCoverage?: {
+    /** Starts the coverage, and the server's CPU profile with it (F3). */
     readonly start: () => Promise<void>;
     /** undefined when no process answered. */
-    readonly take: () => Promise<ServerCoverage | undefined>;
+    readonly take: () => Promise<ServerTake | undefined>;
   };
 }
 
@@ -149,6 +164,14 @@ export interface RunRecord {
   readonly evidence?: RunEvidence;
   /** Which server functions a diagnostic run ran (B6h), as source paths and lines. */
   readonly serverCoverage?: ServerCoverage;
+  /** The server's CPU profile in a diagnostic run, summarised (F3). */
+  readonly serverProfile?: CpuProfileSummary;
+}
+
+/** What a diagnostic run's server coverage brought back. */
+export interface ServerTake {
+  readonly coverage: ServerCoverage;
+  readonly profile?: CpuProfileSummary;
 }
 
 /**
@@ -227,6 +250,11 @@ export interface ComparisonOptions {
     readonly flow: Flow;
     readonly runs?: number;
     readonly loops?: number;
+    /**
+     * Asked after the memory runs (§13 F4): where growth is suspected, one evidence run per
+     * side records what stays. Left out, there's no evidence run.
+     */
+    readonly wantEvidence?: (report: MemoryReport) => MemoryEvidenceWanted;
   };
   /** Called after every memory run. */
   readonly onMemoryRun?: (run: MemoryRunRecord) => void;
@@ -585,6 +613,7 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
       : await memoryCheck(options, options.memory, stateOf(options.memory.flow).status, {
           startTime,
           strays,
+          maps,
           // Memory runs continue the sequence of runs.
           nextSequence: () => runs.length + memorySequence++,
         });
@@ -647,7 +676,12 @@ async function memoryCheck(
   options: ComparisonOptions,
   memory: NonNullable<ComparisonOptions['memory']>,
   status: FlowStatus,
-  shared: { startTime: number; strays: StrayErrors; nextSequence: () => number },
+  shared: {
+    startTime: number;
+    strays: StrayErrors;
+    maps: Record<Side, SourceMaps>;
+    nextSequence: () => number;
+  },
 ): Promise<MemoryReport> {
   const { flow } = memory;
   if (status !== 'measured') {
@@ -655,30 +689,40 @@ async function memoryCheck(
   }
   const runs: MemoryRunRecord[] = [];
   const loops = memory.loops ?? MEMORY_LOOPS;
-  for (let pair = 0; pair < (memory.runs ?? MEMORY_RUNS); pair++) {
+  const count = memory.runs ?? MEMORY_RUNS;
+  const once = (
+    side: Side,
+    pair: number,
+    evidence?: MemoryEvidenceWanted,
+  ): Promise<MemoryRunRecord> => {
+    shared.strays.throwIfFatal();
+    throwIfStopped(options.signal);
+    return runMemoryOnce({
+      browser: options.browser,
+      flow,
+      side,
+      target: options.sides[side],
+      pair,
+      sequence: shared.nextSequence(),
+      controls: browserControlScript({
+        startTime: shared.startTime,
+        seed: runSeed(RANDOM_SEED, { flow: flow.name, kind: 'memory', pair }),
+      }),
+      allow: options.allow ?? [],
+      block: options.block ?? 'route',
+      settle: options.settle ?? {},
+      // Each loop gets as long as a whole timing run; an evidence run twice that (snapshots).
+      timeoutMs:
+        (options.runTimeoutMs ?? RUN_TIMEOUT_MS) * loops * (evidence === undefined ? 1 : 2),
+      loops,
+      strays: shared.strays,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(evidence === undefined ? {} : { evidence, maps: shared.maps[side] }),
+    });
+  };
+  for (let pair = 0; pair < count; pair++) {
     for (const side of pairOrder(pair)) {
-      shared.strays.throwIfFatal();
-      throwIfStopped(options.signal);
-      const record = await runMemoryOnce({
-        browser: options.browser,
-        flow,
-        side,
-        target: options.sides[side],
-        pair,
-        sequence: shared.nextSequence(),
-        controls: browserControlScript({
-          startTime: shared.startTime,
-          seed: runSeed(RANDOM_SEED, { flow: flow.name, kind: 'memory', pair }),
-        }),
-        allow: options.allow ?? [],
-        block: options.block ?? 'route',
-        settle: options.settle ?? {},
-        // Each loop gets as long as a whole timing run.
-        timeoutMs: (options.runTimeoutMs ?? RUN_TIMEOUT_MS) * loops,
-        loops,
-        strays: shared.strays,
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-      });
+      const record = await once(side, pair);
       throwIfStopped(options.signal);
       runs.push(record);
       options.onMemoryRun?.(record);
@@ -687,7 +731,17 @@ async function memoryCheck(
       }
     }
   }
-  return { flow: flow.name, runs };
+  // §13 F4: where the PR's memory seems to grow more, one more run per side records what stays.
+  const wanted = memory.wantEvidence?.({ flow: flow.name, runs });
+  if (wanted === undefined || (!wanted.browser && !wanted.server)) return { flow: flow.name, runs };
+  const evidence: MemoryRunRecord[] = [];
+  for (const side of ['base', 'pr'] as const) {
+    const record = await once(side, count, wanted);
+    throwIfStopped(options.signal);
+    evidence.push(record);
+    options.onMemoryRun?.(record);
+  }
+  return { flow: flow.name, runs, evidence };
 }
 
 /** A flow's status from whether its warm-up passed on each side (spec B's table). */
@@ -898,7 +952,10 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     await collector.attach(context);
     const { network } = collector;
     // Like the database probe, evidence never fails a run: without it, there's simply none.
-    let evidence = args.maps === undefined ? undefined : new EvidenceRecorder(origin, args.maps);
+    let evidence =
+      args.maps === undefined
+        ? undefined
+        : new EvidenceRecorder(origin, args.maps, { profile: kind === 'diagnostic' });
     const starting = evidence;
     if (starting !== undefined && !(await succeeds(() => starting.attachContext(context)))) {
       evidence = undefined;
@@ -1011,9 +1068,13 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
     if (spanRun !== undefined) queries = mergeRunQueries(queries, spanRun.queries);
     // Taken even after a failure, so the app's processes stop counting.
     let serverCoverage: ServerCoverage | undefined;
+    let serverProfile: CpuProfileSummary | undefined;
     if (coverageStarted && signal?.aborted !== true) {
       const taken = await coverage.take().catch(() => undefined);
-      if (failure === undefined) serverCoverage = taken;
+      if (failure === undefined) {
+        serverCoverage = taken?.coverage;
+        serverProfile = taken?.profile;
+      }
     }
 
     // Mapped while the app still runs: its scripts and maps are fetched from it. Never fails a run.
@@ -1069,6 +1130,7 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
       ...(har === undefined ? {} : { har }),
       ...(runEvidence === undefined ? {} : { evidence: runEvidence }),
       ...(serverCoverage === undefined ? {} : { serverCoverage }),
+      ...(serverProfile === undefined ? {} : { serverProfile }),
     };
   } finally {
     // Stop listening before the context closes: closing it rejects any call the flow

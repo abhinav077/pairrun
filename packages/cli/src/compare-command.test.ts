@@ -558,6 +558,32 @@ describe('evidenceByFlow', () => {
       { flow: 'b', base: [], pr: [evidence('three')] },
     ]);
   });
+
+  it("hands the server's CPU profiles to the cause finder when both sides have one (F3)", () => {
+    const profile = (ms: number) => ({
+      durationMs: 100,
+      samples: 10,
+      busyMs: ms,
+      functions: [],
+      packages: {},
+    });
+    const run = (side: 'base' | 'pr', ms?: number): RunRecord => ({
+      flow: 'a',
+      side,
+      kind: 'diagnostic',
+      pair: 0,
+      sequence: 0,
+      steps: [],
+      duration: 1,
+      blockedHosts: [],
+      ...(ms === undefined ? {} : { serverProfile: profile(ms) }),
+    });
+    expect(evidenceByFlow([run('base', 5), run('pr', 9)])[0]?.serverCpu).toEqual({
+      base: [profile(5)],
+      pr: [profile(9)],
+    });
+    expect(evidenceByFlow([run('base'), run('pr', 9)])[0]?.serverCpu).toBeUndefined();
+  });
 });
 
 describe('server spans (spec §13 D6e, D6f)', () => {

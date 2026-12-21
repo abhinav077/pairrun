@@ -113,6 +113,23 @@ describe('analyzeMemory', () => {
     });
   });
 
+  it('checks only the server when the pages load whole (D4.3)', () => {
+    const why = 'loop 2 loaded a whole new page';
+    const runs = samples(0, 1).runs.map((run) => ({
+      ...run,
+      heapMb: [],
+      serverHeapMb: run.heapMb,
+      browserNotLooped: why,
+    }));
+    const memory = { flow: 'notes', runs };
+    expect(analyzeMemory(memory, 's')).toEqual({
+      notes: [
+        `Memory growth in "notes" wasn't checked in the browser: ${why}. The server's memory was.`,
+      ],
+    });
+    expect(analyzeMemory(memory, 's', 'server').result?.verdict).toBe('warning');
+  });
+
   it('gives the same interval for the same seed', () => {
     const a = analyzeMemory(samples(0, 1), 'abc').result;
     const b = analyzeMemory(samples(0, 1), 'abc').result;

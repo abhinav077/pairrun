@@ -154,9 +154,12 @@ class FakeSession implements CdpSessionLike {
   readonly sent: string[] = [];
   readonly #listeners = new Map<string, ((params: unknown) => void)[]>();
   coverage: unknown = { result: [] };
+  /** What each `Profiler.stop` returns, in turn. */
+  profiles: unknown[] = [];
 
   send(method: string): Promise<unknown> {
     this.sent.push(method);
+    if (method === 'Profiler.stop') return Promise.resolve({ profile: this.profiles.shift() });
     return Promise.resolve(method === 'Profiler.takePreciseCoverage' ? this.coverage : {});
   }
 
@@ -170,6 +173,66 @@ class FakeSession implements CdpSessionLike {
 }
 
 describe('EvidenceRecorder', () => {
+  it('records a CPU profile per step when asked, and sums it up by function (F3)', async () => {
+    const recorder = new EvidenceRecorder(APP, maps(), { profile: true });
+    const session = new FakeSession();
+    await recorder.attach(session);
+    expect(session.sent).toEqual(
+      expect.arrayContaining(['Profiler.setSamplingInterval', 'Profiler.start']),
+    );
+    // The function on line 1 (CartLink.tsx:41) holds the first line of the script.
+    const end = SCRIPT.indexOf('\n');
+    session.coverage = {
+      result: [
+        {
+          url: SCRIPT_URL,
+          functions: [{ ranges: [{ startOffset: 0, endOffset: end, count: 1 }] }],
+        },
+      ],
+    };
+    const node = (id: number, fn: string, line: number, hits: number, children: number[] = []) => ({
+      id,
+      callFrame: { functionName: fn, url: SCRIPT_URL, lineNumber: line, columnNumber: 0 },
+      hitCount: hits,
+      children,
+    });
+    session.profiles = [
+      {
+        startTime: 0,
+        endTime: 4000,
+        nodes: [node(1, '(root)', -1, 0, [2]), node(2, 'count', 0, 4)],
+      },
+      {
+        startTime: 0,
+        endTime: 2000,
+        nodes: [node(1, '(root)', -1, 0, [2]), node(2, 'count', 0, 2)],
+      },
+    ];
+    recorder.startStep('one');
+    await recorder.takeCoverage();
+    recorder.startStep('two');
+    await recorder.takeCoverage();
+    const result = await recorder.result();
+    expect(result.cpu?.durationMs).toBe(6);
+    expect(result.cpu?.functions).toEqual([
+      {
+        file: 'examples/shop/src/components/CartLink.tsx',
+        line: 41,
+        fn: 'count',
+        selfMs: 6,
+        totalMs: 6,
+        callers: [],
+      },
+    ]);
+    // Without `profile`, nothing of the kind.
+    const plain = new EvidenceRecorder(APP, maps());
+    const other = new FakeSession();
+    await plain.attach(other);
+    await plain.takeCoverage();
+    expect(other.sent).not.toContain('Profiler.start');
+    expect((await plain.result()).cpu).toBeUndefined();
+  });
+
   it('files stacks, errors, coverage and the LCP element under steps, mapped', async () => {
     const recorder = new EvidenceRecorder(APP, maps());
     const session = new FakeSession();

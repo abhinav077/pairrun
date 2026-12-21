@@ -52,7 +52,12 @@ import {
 } from './git.js';
 import { loadFlowSources, loadFlows, type FlowSource } from './load-flows.js';
 import { machineInfo, type MachineInfo } from './machine.js';
-import { MEMORY_RUNS, type MemoryRunRecord } from './memory-loop.js';
+import {
+  MEMORY_RUNS,
+  type MemoryEvidenceWanted,
+  type MemoryReport,
+  type MemoryRunRecord,
+} from './memory-loop.js';
 import { scrubLine } from './processes.js';
 import { shippedSources } from './shipped-sources.js';
 import { baseRunsFitBase, chooseFlows, planFlows, recordCoverage } from './plan-flows.js';
@@ -130,6 +135,8 @@ export interface CompareRefsOptions {
    * file's first flow. Full mode only. Default true; `--no-memory` turns it off.
    */
   readonly memory?: boolean;
+  /** Where growth is suspected after the memory runs, an evidence run records what stays (§13 F4). */
+  readonly memoryEvidence?: (report: MemoryReport) => MemoryEvidenceWanted;
   /**
    * Checkpoints (spec E7b): in a full run without a fixed `pairs`, the run looks at its results
    * after each of `at` and stops when `decide` says so. Ignored in quick mode and when `pairs`
@@ -677,7 +684,16 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
                   : { onCheckpoint: checkpoints.onCheckpoint }),
               },
             }),
-        ...(memoryFlow === undefined ? {} : { memory: { flow: memoryFlow } }),
+        ...(memoryFlow === undefined
+          ? {}
+          : {
+              memory: {
+                flow: memoryFlow,
+                ...(options.memoryEvidence === undefined
+                  ? {}
+                  : { wantEvidence: options.memoryEvidence }),
+              },
+            }),
         ...(options.onMemoryRun === undefined ? {} : { onMemoryRun: options.onMemoryRun }),
         ...(signal === undefined ? {} : { signal }),
       });

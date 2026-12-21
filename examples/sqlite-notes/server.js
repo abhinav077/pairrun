@@ -18,7 +18,7 @@ const { fetch } = globalThis;
 
 const port = Number(process.env.PORT ?? 3000);
 
-// The notes live in memory: every start has the same 20 notes, so there's nothing to reset.
+// The notes live in memory: every start has the same 4,000 notes, so there's nothing to reset.
 const db = new DatabaseSync(':memory:');
 db.exec(`
   CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL);
@@ -27,7 +27,7 @@ db.exec(`
 const insertNote = db.prepare('INSERT INTO notes (id, title, body) VALUES (?, ?, ?)');
 const insertTag = db.prepare('INSERT INTO tags (note_id, name) VALUES (?, ?)');
 const TAGS = ['home', 'work', 'ideas', 'reading', 'errands'];
-for (let id = 1; id <= 20; id++) {
+for (let id = 1; id <= 4000; id++) {
   insertNote.run(id, `Note ${String(id)}`, `What note ${String(id)} says.`);
   insertTag.run(id, TAGS[id % TAGS.length] ?? 'home');
   insertTag.run(id, TAGS[(id + 2) % TAGS.length] ?? 'work');

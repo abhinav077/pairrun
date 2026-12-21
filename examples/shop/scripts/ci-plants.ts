@@ -4,6 +4,7 @@
 //   node scripts/ci-plants.ts widget <dir> 1.1.0   # the bump: package.json and lockfile only
 //   node scripts/ci-plants.ts big-stylesheet       # a 150 KB stylesheet in the layout
 //   node scripts/ci-plants.ts drop-index           # a migration that drops orders_user_id_idx (M21)
+//   node scripts/ci-plants.ts slow-sort            # a slow sort on every product page (M24)
 //
 // shop-widget is a tiny npm package made here and packed into <dir> (outside the
 // repository), so a bump changes nothing but package.json and package-lock.json, like a
@@ -36,9 +37,10 @@ const WIDGET = {
 if (what === 'widget') widget(rest[0], rest[1]);
 else if (what === 'big-stylesheet') bigStylesheet();
 else if (what === 'drop-index') dropIndex();
+else if (what === 'slow-sort') slowSort();
 else {
   console.error(
-    'Usage: node scripts/ci-plants.ts widget <dir> <1.0.0|1.1.0> | big-stylesheet | drop-index',
+    'Usage: node scripts/ci-plants.ts widget <dir> <1.0.0|1.1.0> | big-stylesheet | drop-index | slow-sort',
   );
   process.exit(4);
 }
@@ -206,4 +208,41 @@ function dropIndex(): void {
   if (after === before) throw new Error("couldn't find orders_user_id_idx in src/db/schema.ts");
   writeFileSync(schemaPath, after);
   console.log(`Planted ${tag}: orders.user_id has no index.`);
+}
+
+/**
+ * M24 (spec §13 F3): the recently viewed list goes through a new helper that insertion-sorts
+ * a 1,000-entry view history 300 times, about 70 ms of main-thread work on every product page.
+ * pairrun's CPU profile should name `sortByRecency`, in the diff.
+ */
+function slowSort(): void {
+  const path = join(shop, 'src/components/ViewTracker.tsx');
+  const before = readFileSync(path, 'utf8');
+  const find = 'const updated = [productId, ...viewed.filter((id) => id !== productId)];';
+  if (before.split(find).length !== 2) throw new Error(`couldn't find ${find} in ViewTracker.tsx`);
+  const after = `${before.replace(
+    find,
+    'const updated = sortByRecency([productId, ...viewed.filter((id) => id !== productId)]);',
+  )}
+/** The list, most recent first, checked against a long view history. */
+function sortByRecency(ids: number[]): number[] {
+  let moves = 0;
+  for (let round = 0; round < 300; round++) {
+    const history = Array.from({ length: 1000 }, (_, i) => (i * 7919 + round) % 1000);
+    for (let i = 1; i < history.length; i++) {
+      const value = history[i] ?? 0;
+      let j = i - 1;
+      while (j >= 0 && (history[j] ?? 0) < value) {
+        history[j + 1] = history[j] ?? 0;
+        j--;
+        moves++;
+      }
+      history[j + 1] = value;
+    }
+  }
+  return moves >= 0 ? ids : [];
+}
+`;
+  writeFileSync(path, after);
+  console.log('Planted sortByRecency in ViewTracker.tsx.');
 }

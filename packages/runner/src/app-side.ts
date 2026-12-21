@@ -576,6 +576,34 @@ export class AppSide {
       queries: () => this.#queryLog?.beginRun(),
       spans: () => this.#otel?.beginRun({ logOn: this.#queryLog !== undefined }),
       ...this.#serverCoverageHooks(),
+      ...this.#serverMemoryHooks(),
+    };
+  }
+
+  /** §13 D4.3, F4: the Node processes' heap, and where what stays was allocated. */
+  #serverMemoryHooks(): Pick<SideTarget, 'serverMemory'> {
+    const receiver = this.#otel;
+    if (receiver === undefined) return {};
+    const mapper = this.#coverageMapper();
+    return {
+      serverMemory: {
+        heap: async () => {
+          const answers = await receiver.ask('heap');
+          const read = answers.filter((a) => typeof a.bytes === 'number');
+          return read.length === 0
+            ? undefined
+            : Object.fromEntries(read.map((a) => [a.pid, a.bytes ?? 0]));
+        },
+        startSampling: async () => {
+          await receiver.ask('heap-sampling-start');
+        },
+        ...(mapper === undefined
+          ? {}
+          : {
+              takeSampling: async () =>
+                mapper.heapSampling(await receiver.ask('heap-sampling-take', 10_000)),
+            }),
+      },
     };
   }
 
@@ -587,11 +615,13 @@ export class AppSide {
     return {
       serverCoverage: {
         start: async () => {
-          await receiver.coverage('start');
+          await receiver.coverage('start', 2000, { profile: true });
         },
         take: async () => {
           const raw = await receiver.coverage('take');
-          return raw.length === 0 ? undefined : mapper.map(raw);
+          if (raw.length === 0) return undefined;
+          const profile = await mapper.profile(raw);
+          return { coverage: await mapper.map(raw), ...(profile === undefined ? {} : { profile }) };
         },
       },
     };
@@ -983,7 +1013,7 @@ export class AppSide {
     const receiver = this.#otel;
     if (receiver === undefined) return {};
     // Plain commands run from the checkout, so their server coverage can be mapped (B6h).
-    return { ...otelEnvironment(this.#otelHost, receiver.port), PAIRRUN_COVERAGE: '1' };
+    return otelEnvironment(this.#otelHost, receiver.port);
   }
 
   /**

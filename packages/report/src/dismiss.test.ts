@@ -277,6 +277,38 @@ describe('applyDismissals (G7b)', () => {
   });
 });
 
+describe('server memory (§13 D4.3)', () => {
+  const growth = {
+    flow: 'notes',
+    verdict: 'warning',
+    pairs: 5,
+    base: 0.1,
+    pr: 2,
+    shift: 1.9,
+    interval: { low: 1.5, high: 2.3 },
+    delta: 0.5,
+    pWorse: 1 / 32,
+  } as const;
+
+  it('is its own problem, apart from the browser memory of the same flow', () => {
+    const both = analysisWith({ memory: { ...growth }, serverMemory: { ...growth } });
+    const list = problems(both);
+    expect(list.map((p) => p.kind)).toEqual(['memory', 'server-memory']);
+    expect(list[1]?.text).toBe('Server memory growth in "notes": +2.0 MB per loop (base +0.1 MB)');
+    const [browser, server] = list.map(problemId);
+    expect(server).toMatch(/^server-memory-[0-9a-f]{6}$/);
+    expect(server).not.toBe(browser);
+  });
+
+  it('is dismissed on its own', () => {
+    const both = analysisWith({ memory: { ...growth }, serverMemory: { ...growth } });
+    const after = applyDismissals(both, [by('dismiss', 'server-memory')]);
+    expect(after.analysis.serverMemory).toBeUndefined();
+    expect(after.analysis.memory).toBeDefined();
+    expect(problems(after.analysis).map((p) => p.kind)).toEqual(['memory']);
+  });
+});
+
 describe('the comment with dismissals (G7b, G7c)', () => {
   const analysis = analysisWith({
     outcome: 'regression',

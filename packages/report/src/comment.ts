@@ -26,6 +26,7 @@ import {
   type MetricResult,
   type NotRun,
   type TimingResult,
+  MAX_BISECT_COMMITS,
 } from '@pairrun/analysis';
 import { logShiftToPercent } from '@pairrun/stats';
 
@@ -345,6 +346,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   } else if (
     commands !== undefined &&
     (context.prCommits ?? 0) > 1 &&
+    (context.prCommits ?? 0) <= MAX_BISECT_COMMITS &&
     analysis.appFailure === undefined &&
     problems(analysis).some((p) => p.verdict === 'regression')
   ) {
@@ -1437,7 +1439,7 @@ function machinesWords(
       ? `${pairs[0] ?? '0'} pairs each`
       : `${pairs.slice(0, -1).join(', ')} and ${pairs.at(-1) ?? ''} pairs`;
   const { runner, vcpus } = machinePlace(first);
-  return `${used.length === 1 ? 'one machine' : `${String(used.length)} machines at once`}, both runs of a pair always on the same one (${each}; ${runner}, ${vcpus}; ${cpus})`;
+  return `${used.length === 1 ? 'one machine' : `${String(used.length)} machines at once`}, both runs of a pair always on the same one (${each}; ${runner}, ${vcpus}; ${cpus})${used.length === 1 ? '' : ', every second machine starting with the PR'}`;
 }
 
 /** "+16% (+310 ms) (+11 … +22%)" for timings, "+0.050 (+0.031 … +0.070)" for CLS. */

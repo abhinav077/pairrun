@@ -72,6 +72,8 @@ describe('nextPages (§13 A7)', () => {
     ]);
     expect(nextPages(['app/page.tsx', 'src/app/a/page.tsx'])).toEqual(['/']);
     expect(nextBasePath("const c = {\n  basePath: '/docs',\n};")).toBe('/docs');
+    expect(nextBasePath("module.exports = { basePath: '/docs' };")).toBe('/docs');
+    expect(nextBasePath("  // basePath: '/old',")).toBe('');
     expect(nextBasePath('  basePath: process.env.BASE,')).toBe('');
   });
 });
@@ -125,6 +127,26 @@ describe('guessSetup (§13 A7)', () => {
     expect(setup.config.app).toMatchObject({
       start: 'npx vite preview --port $PORT --strictPort',
     });
+  });
+
+  it("opens only the front page when another framework's folders look like pages", async () => {
+    const setup = await guess({
+      'package.json': pkg({ vite: '8.0.0' }, { build: 'vite build' }),
+      'src/pages/Home.tsx': '',
+      'src/pages/ProductDetail.tsx': '',
+    });
+    expect(setup).toMatchObject({ pages: ['/'], newPages: [] });
+  });
+
+  it('waits for a page the app serves: below its basePath, or the first there is', async () => {
+    const ready = async (files: Record<string, string>): Promise<string> =>
+      /ready: (\S+)/.exec((await guess({ 'package.json': NEXT, ...files })).text)?.[1] ?? '';
+    const config = { 'next.config.js': "module.exports = { basePath: '/docs' };" };
+    expect(await ready({ ...config, 'app/page.tsx': '' })).toBe('/docs');
+    expect(await ready({ ...config, 'app/page.tsx': '', 'app/healthz/route.ts': '' })).toBe(
+      '/docs/healthz',
+    );
+    expect(await ready({ 'app/dashboard/page.tsx': '' })).toBe('/dashboard');
   });
 
   it('runs an app that only has a Compose file with Compose', async () => {

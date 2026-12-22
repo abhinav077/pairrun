@@ -642,12 +642,11 @@ class CauseFinder {
       );
       if (cause !== undefined) return cause;
     }
-    // §13 D6g: the slower request handlers the app's own spans name.
-    const handlers = (result.handlers ?? []).flatMap(({ file, line, fn }) =>
-      file === undefined || line === undefined ? [] : [[{ file, line, fn: fn ?? '' }]],
-    );
-    if (handlers.length > 0) {
-      const cause = this.fromFunctions(handlers, 'handler');
+    // §13 D6g: the slower request handlers the app's own spans name, one at a time: the one with
+    // the most extra time comes first, even when a change is closer to a smaller one.
+    for (const { file, line, fn } of result.handlers ?? []) {
+      if (file === undefined || line === undefined) continue;
+      const cause = this.fromFunctions([[{ file, line, fn: fn ?? '' }]], 'handler');
       if (cause !== undefined) return cause;
     }
     if (result.metric === 'TTFB' || result.metric === 'Server CPU') return undefined;

@@ -59,6 +59,10 @@ class FakeGithub implements GithubApi {
   before: (() => void)[] = [];
   report: unknown = { schema: REPORT_SCHEMA, kind: 'result', analysis, context };
   prFiles = [{ filename: 'src/a.ts' }];
+  /** Merged PRs, newest first; none has a pairrun comment. */
+  merged: number[] = [];
+  title = 'Two carts';
+  pr = 7;
   private n = 0;
 
   get site(): Record<string, string> {
@@ -74,15 +78,27 @@ class FakeGithub implements GithubApi {
     const ok = (json: unknown): Promise<ApiResponse> => Promise.resolve({ status: 200, json });
     const route = (path.split('?')[0] ?? '').replace(`/repos/${REPO}`, '');
     if (method !== 'GET' && route !== '/graphql') this.writes.push(`${method} ${route}`);
-    if (route === '/graphql') return ok({ data: { repository: { pullRequests: { nodes: [] } } } });
+    if (route === '/graphql') {
+      const nodes = this.merged.map((number, i) => ({
+        number,
+        mergedAt: `2026-12-${String(28 - i)}`,
+        comments: { nodes: [] },
+      }));
+      return ok({ data: { repository: { pullRequests: { nodes } } } });
+    }
     if (route === '/issues') return ok([]);
     if (route === '/pulls') {
       expect(path).toContain('state=all');
       return ok([
-        { number: 7, title: 'Two carts', head: { sha: HEAD }, base: { repo: { full_name: REPO } } },
+        {
+          number: this.pr,
+          title: this.title,
+          head: { sha: HEAD },
+          base: { repo: { full_name: REPO } },
+        },
       ]);
     }
-    if (route === '/pulls/7/files') return ok(this.prFiles);
+    if (route === `/pulls/${String(this.pr)}/files`) return ok(this.prFiles);
     if (/^\/actions\/runs\/\d+\/artifacts$/.test(route)) {
       return ok({ artifacts: [{ id: 5, expired: false }] });
     }
@@ -202,6 +218,79 @@ describe('publishPages (§13 G10)', () => {
         .filter((p) => p.endsWith('report.json'))
         .sort(),
     ).toEqual(['pairrun/runs/2/report.json', 'pairrun/runs/3/report.json']);
+  });
+
+  it("adds up every merged PR's newest result, with a comment or not", async () => {
+    const api = new FakeGithub();
+    const measured = (shift: number): unknown => ({
+      schema: REPORT_SCHEMA,
+      kind: 'result',
+      context,
+      analysis: {
+        ...analysis,
+        mode: 'full',
+        findings: [],
+        outcome: 'pass',
+        results: [
+          {
+            kind: 'timing',
+            flow: 'browse',
+            metric: 'LCP',
+            scale: 'log',
+            pairs: 40,
+            unit: 'ms',
+            blocking: true,
+            base: 1000,
+            pr: 1000,
+            shift,
+            interval: { low: shift - 0.01, high: shift + 0.01 },
+            delta: 0.05,
+            floor: 0.05,
+            verdict: 'pass',
+            pWorse: 0.5,
+            pBetter: 0.5,
+          },
+        ],
+      },
+    });
+    const runs = [
+      [1, 0.3], // replaced by the PR's next run
+      [1, 0.01],
+      [2, 0.02],
+      [3, 0.03],
+      [4, 0.5], // not merged
+    ] as const;
+    for (const [i, [pr, shift]] of runs.entries()) {
+      api.pr = pr;
+      api.report = measured(shift);
+      await publish(api, { event: event(i + 1), now: new Date(Date.UTC(2026, 11, 1 + i)) });
+    }
+    api.merged = [3, 2, 1];
+    await publish(api, { event: { repository: event().repository } });
+    const html = api.site['pairrun/index.html'] ?? '';
+    expect(html).toContain('📈 <strong>browse · LCP</strong> +6.2% over 3 PRs');
+    expect(api.site['pairrun/entries.json']?.match(/"timing"/g)).toHaveLength(4);
+  });
+
+  it("shortens a failed app's log and a long title, without cutting an emoji in half", async () => {
+    const api = new FakeGithub();
+    api.title = `${'a'.repeat(198)}😀😀😀`;
+    api.report = {
+      schema: REPORT_SCHEMA,
+      kind: 'result',
+      context,
+      analysis: {
+        ...analysis,
+        findings: [{ ...analysis.findings[0], subject: `${'x'.repeat(900)}\nline two` }],
+      },
+    };
+    await publish(api);
+    const { entries } = JSON.parse(api.site['pairrun/entries.json'] ?? '') as {
+      entries: { title: string; problems: string[] }[];
+    };
+    expect(entries[0]?.title).toBe(`${'a'.repeat(198)}😀…`);
+    expect(entries[0]?.problems[0]?.length).toBeLessThanOrEqual(300);
+    expect(entries[0]?.problems[0]).not.toContain('\n');
   });
 
   it('starts again when another run moved the branch, never forcing it', async () => {

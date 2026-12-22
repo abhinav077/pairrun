@@ -16,19 +16,22 @@
  * - `help`: the list of commands.
  */
 
-import type { NothingToBisect } from '@pairrun/analysis';
+import { MAX_BISECT_COMMITS, type NothingToBisect } from '@pairrun/analysis';
 import {
+  applyDismissals,
   bisectTargets,
   commandHelp,
   nothingToBisect,
   parseCommands,
   targets,
   type Command,
+  type DismissCommand,
 } from '@pairrun/report';
 
 import { REPORT_ARTIFACT } from './report-file.js';
 import {
   BISECT_LABEL,
+  dismissalsOn,
   hasAccess,
   isBot,
   listFiles,
@@ -126,6 +129,7 @@ export async function runCommands(
     );
     return finish('off');
   }
+  const level = config.commands;
   const pr = (await api.request('GET', `/repos/${repo}/pulls/${String(event.issue.number)}`))
     .json as { state?: string; head?: { sha?: string } } | null;
   const sha = pr?.head?.sha;
@@ -200,7 +204,15 @@ export async function runCommands(
     replies.push(await rerunFull(api, repo, event.issue.number, runs, settings, log));
     if (bisect) replies.push('Ask for `/pairrun bisect` again when that result is there.');
   } else if (bisect) {
-    const answer = await startBisect(api, repo, event.issue.number, runs, settings, log);
+    const answer = await startBisect(
+      api,
+      repo,
+      event.issue.number,
+      runs,
+      () => dismissalsOn(api, repo, event.issue.number, settings.botLogin, level, log),
+      settings,
+      log,
+    );
     await react(answer.started ? 'rocket' : 'confused');
     replies.push(`@${login} ${answer.reply}`);
   }
@@ -304,6 +316,7 @@ async function startBisect(
   repo: string,
   pr: number,
   runs: readonly MeasureRun[],
+  dismissals: () => Promise<readonly DismissCommand[]>,
   settings: CommandSettings,
   log: string[],
 ): Promise<{ readonly started: boolean; readonly reply: string }> {
@@ -326,12 +339,15 @@ async function startBisect(
   }
   const loaded = await loadReport(api, repo, run.id, log);
   if (!loaded.ok) return no("pairrun's newest run has no result to bisect.");
-  const { analysis, context, configFrom } = loaded;
+  const { context, configFrom } = loaded;
+  // A dismissed problem isn't searched for: its answer would be hidden with it (§13 G7b).
+  const { analysis } = applyDismissals(loaded.analysis, await dismissals());
   let nothing: NothingToBisect | undefined;
   if (analysis.appFailure !== undefined) nothing = 'app-failed';
   else if (bisectTargets(analysis).length === 0) nothing = 'no-regression';
   else if (configFrom === 'pr' || context.guess !== undefined) nothing = 'setup';
   else if (context.prCommits === 1) nothing = 'one-commit';
+  else if ((context.prCommits ?? 0) > MAX_BISECT_COMMITS) nothing = 'too-many-commits';
   if (nothing !== undefined) return no(`nothing to bisect: ${nothingToBisect(nothing)}.`);
 
   await api.request('POST', `/repos/${repo}/issues/${String(pr)}/labels`, {

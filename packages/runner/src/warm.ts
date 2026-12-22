@@ -125,7 +125,7 @@ export async function warm(options: WarmOptions): Promise<WarmResult> {
     const savedBuild =
       options.buildCache === undefined || config.app.mode !== 'commands'
         ? undefined
-        : baseBuildFile(resolve(options.buildCache), commit, config.app, appPath);
+        : baseBuildFile(resolve(options.buildCache), commit, config.app, appPath, secrets.set);
     const reusedBuild = savedBuild !== undefined && (await restoreBuild(savedBuild, worktree));
     const side = new AppSide({
       side: 'base',

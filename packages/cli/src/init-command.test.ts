@@ -173,7 +173,10 @@ describe('pairrun init', () => {
       health: '/healthz',
       postgres: { urlEnv: 'DATABASE_URL' },
     });
-    expect(tasks.notes).toEqual([expect.stringContaining('ALLOWED_HOSTS')]);
+    expect(tasks.notes).toEqual([
+      expect.stringContaining('ALLOWED_HOSTS'),
+      expect.stringContaining('app.database.queries: false'),
+    ]);
   });
 
   it('sets up a Django app without asking (M29)', async () => {
@@ -216,6 +219,60 @@ describe('pairrun init', () => {
     );
     expect(poetry.build).toContain('pipx run poetry install');
     expect(poetry.start).toContain('-m gunicorn blog.wsgi ');
+  });
+
+  it('finds a way to install every kind of Python package list, or says there is none', () => {
+    const app = (files: Record<string, string>): ReturnType<typeof detectProject> =>
+      detectProject(
+        repo({
+          'manage.py': "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'blog.settings')\n",
+          ...files,
+        }),
+      );
+    expect(app({ Pipfile: 'django = "*"', 'Pipfile.lock': '{}' }).build).toBe(
+      'PIPENV_VENV_IN_PROJECT=1 pipx run pipenv install --deploy',
+    );
+    expect(app({ 'requirements/local.txt': 'django' }).build).toContain(
+      '-r requirements/local.txt',
+    );
+    expect(app({ 'pyproject.toml': '[project]\ndependencies = ["django"]\n' }).build).toBe(
+      'pipx run uv sync --no-dev --no-install-project',
+    );
+    const none = app({ 'pyproject.toml': '[tool.black]\nline-length = 100\n' });
+    expect(none).not.toHaveProperty('build');
+    expect(none.notes.join('\n')).toContain('no list of Python packages found');
+  });
+
+  it('reads a Django app that also has a package.json for its CSS, and nested apps', () => {
+    const files = {
+      'manage.py': "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shop.settings')\n",
+      'requirements.txt': 'django\ngunicorn\npsycopg\nopentelemetry-sdk\n',
+      'package.json': JSON.stringify({ devDependencies: { vite: '7' }, scripts: { dev: 'vite' } }),
+      'shop/settings.py':
+        "ROOT_URLCONF = 'shop.urls'\nDATABASES = {'default': {'NAME': os.environ['DB_NAME']}}\n",
+      'shop/urls.py':
+        "path('api/', include('apps.api.urls')), path('', include('apps.core.urls'))\n",
+      'apps/api/urls.py': "path('healthz', ok)\n",
+      'apps/core/urls.py': "path('health', ok)\n",
+      'apps/core/management/commands/seed.py': '',
+    };
+    const found = detectProject(repo(files));
+    expect(found).toMatchObject({
+      framework: 'Django',
+      seed: '.venv/bin/python manage.py seed',
+      health: '/health',
+      postgres: { urlEnv: 'DATABASE_URL' },
+    });
+    expect(found).not.toHaveProperty('packageManager');
+    const notes = found.notes.join('\n');
+    expect(notes).toContain("don't seem to read one database address");
+    expect(notes).toContain('app.database.queries: false');
+    expect(notes).toContain('package.json looks like');
+    // A package.json that starts a server is the app.
+    const node = { scripts: { start: 'node server.js' }, dependencies: { express: '5' } };
+    expect(detectProject(repo({ ...files, 'package.json': JSON.stringify(node) })).start).toBe(
+      'npm start',
+    );
   });
 
   it('never overwrites with --yes, and asks otherwise', async () => {

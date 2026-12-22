@@ -97,7 +97,7 @@ function answerText(answer: BisectAnswer, bisection: Bisection): string {
   const total = bisection.commits;
   if (answer.parts !== undefined) {
     const { index, sha, shift } = answer.parts;
-    return `came in at least two parts: ${share(answer, shift)} was there by ${commitRef(sha)} (commit ${String(index)} of ${String(total)}), the rest came later.`;
+    return `could not be pinned to one commit: ${share(answer, shift)} was there by ${commitRef(sha)} (commit ${String(index)} of ${String(total)}). Either the rest came later, or the machine that searched shows less of the slowdown and that commit is the one.`;
   }
   if (answer.range !== undefined) {
     const { from, to, why } = answer.range;

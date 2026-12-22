@@ -26,8 +26,8 @@ export const UNINSTALL_USAGE = `Usage: pairrun uninstall [options]
 
 Removes .github/workflows/pairrun-measure.yml, pairrun-report.yml,
 pairrun-calibrate.yml, pairrun-warm.yml, pairrun-command.yml,
-pairrun-trend.yml, .github/pairrun-badge.json and pairrun.yml (your flows in
-perf/ stay). Then removes "pairrun" from the
+pairrun-trend.yml, pairrun-pages.yml, .github/pairrun-badge.json and
+pairrun.yml (your flows in perf/ stay). Then removes "pairrun" from the
 default branch's required status checks if the GitHub CLI (gh) is logged in,
 or tells you where to do it. Commit the removal afterwards.
 
@@ -101,6 +101,11 @@ export async function runUninstall(args: UninstallArgs, io: UninstallIo): Promis
     return EXIT.pass;
   }
 
+  if (present.includes(join(root, PAGES_STUB_PATH))) {
+    io.stdout(
+      '  The results page stays online: to take it down, delete its folder on the gh-pages branch (or the branch), or turn it off in Settings → Pages.\n',
+    );
+  }
   await removeRequiredCheck(io, yes);
   io.stdout('\nCommit the removal. Your flows (perf/) are left in place.\n');
   return EXIT.pass;

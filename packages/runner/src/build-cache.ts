@@ -6,8 +6,10 @@
  * base again. The PR is always built.
  *
  * The file's name is a key made from base's commit, pairrun.yml's `app`
- * section and the app's folder, so a different base or different build
- * commands never reuse it. Only the newest file is kept.
+ * section, the app's folder and the names of the secrets that are set, so a
+ * different base, different build commands or a secret added since (it may go
+ * into the build) never reuse it. Only the newest two files are kept:
+ * a bisection of a PR that merged the target branch has two merge bases.
  *
  * A bisection (spec §13 F7h) saves the builds of the commits it measures the same way, next to
  * base's, and keeps the newest few.
@@ -32,21 +34,36 @@ export function baseBuildFile(
   baseSha: string,
   app: AppConfig,
   appPath: string,
+  secretNames: readonly string[] = [],
 ): string {
-  return join(dir, `base-${buildKey(baseSha, app, appPath)}.tar`);
+  return join(dir, `base-${buildKey(baseSha, app, appPath, secretNames)}.tar`);
 }
+
+/** Base builds kept in one folder. */
+export const BASE_BUILDS_KEPT = 2;
 
 /** Builds of a PR's commits kept in one folder (F7h): each can be hundreds of MB. */
 export const COMMIT_BUILDS_KEPT = 3;
 
 /** A bisected commit's saved build, e.g. `<dir>/commit-3f9a0c1d2e4b5a6c.tar` (spec §13 F7h). */
-export function commitBuildFile(dir: string, sha: string, app: AppConfig, appPath: string): string {
-  return join(dir, `commit-${buildKey(sha, app, appPath)}.tar`);
+export function commitBuildFile(
+  dir: string,
+  sha: string,
+  app: AppConfig,
+  appPath: string,
+  secretNames: readonly string[] = [],
+): string {
+  return join(dir, `commit-${buildKey(sha, app, appPath, secretNames)}.tar`);
 }
 
-function buildKey(baseSha: string, app: AppConfig, appPath: string): string {
+function buildKey(
+  baseSha: string,
+  app: AppConfig,
+  appPath: string,
+  secretNames: readonly string[],
+): string {
   return createHash('sha256')
-    .update(JSON.stringify({ baseSha, app, appPath, node: process.version }))
+    .update(JSON.stringify({ baseSha, app, appPath, node: process.version, secretNames }))
     .digest('hex')
     .slice(0, 16);
 }
@@ -71,8 +88,8 @@ export async function restoreBuild(file: string, worktree: string): Promise<bool
 /**
  * Saves a worktree after its build, without its `.git` link (the next worktree has its own).
  * Written under a temporary name and renamed, so a stopped run never leaves half a file; the
- * older saved builds of its kind go: every other `base-` file, all but the newest
- * COMMIT_BUILDS_KEPT `commit-` files.
+ * older saved builds of its kind go: all but the newest BASE_BUILDS_KEPT `base-` files and the
+ * newest COMMIT_BUILDS_KEPT `commit-` files.
  */
 export async function saveBuild(file: string, worktree: string): Promise<void> {
   const dir = join(file, '..');
@@ -94,7 +111,7 @@ export async function saveBuild(file: string, worktree: string): Promise<void> {
     .map((name) => join(dir, name))
     .filter((path) => path !== file)
     .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-  for (const path of older.slice(commit ? COMMIT_BUILDS_KEPT - 1 : 0)) {
+  for (const path of older.slice((commit ? COMMIT_BUILDS_KEPT : BASE_BUILDS_KEPT) - 1)) {
     rmSync(path, { force: true });
   }
 }

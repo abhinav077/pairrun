@@ -935,6 +935,16 @@ describe('a repository without pairrun.yml (§13 A7, A7b, G15b)', () => {
     expect(await runReport(gh, settings())).toMatchObject({ status: { state: 'success' } });
     expect(gh.comments[0]?.body).toContain('**No `pairrun.yml` yet, so pairrun worked out');
     expect(gh.comments[0]?.body).toContain('The setup pairrun used');
+
+    // The PR's target branch may lack the file that the default branch has: still never blocks.
+    const other = new FakeGithub().withReport(
+      resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' }), {
+        ...context,
+        guess,
+      }),
+    );
+    other.config = BLOCKING;
+    expect(await runReport(other, settings())).toMatchObject({ status: { state: 'success' } });
   });
 
   it('comments on a failed setup, naming the variable; other errors stay a status', async () => {
@@ -1003,6 +1013,7 @@ describe('bot-login (§13 I1b)', () => {
     expect(botLogin(' ')).toBeUndefined();
     expect(botLogin('my-bot')).toBe('my-bot');
     expect(botLogin('my-app[bot]')).toBe('my-app[bot]');
+    expect(botLogin('deploy_acme')).toBe('deploy_acme');
     expect(() => botLogin('a b')).toThrow(/bot-login must be/);
   });
 
@@ -1010,7 +1021,7 @@ describe('bot-login (§13 I1b)', () => {
     const gh = new FakeGithub().withReport(resultReport());
     gh.comments = [
       { id: 1, body: '<!-- pairrun -->\nold', user: { login: ACTIONS_BOT } },
-      { id: 2, body: '<!-- pairrun -->\nold', user: { login: 'my-bot' } },
+      { id: 2, body: '<!-- pairrun -->\nold', user: { login: 'My-Bot' } },
     ];
     const outcome = await runReport(gh, { ...settings(), botLogin: 'my-bot' });
     expect(outcome.comment).toBe('updated');
@@ -1396,6 +1407,14 @@ describe('the command workflow (§13 G8, G8c)', () => {
       expect(replies(gh)[0]?.body).not.toContain('private');
     });
 
+    it('starts nothing for a problem that was dismissed', async () => {
+      const gh = withResult(RED);
+      gh.comments.push(comment(30, 'alice', '/pairrun dismiss lcp'));
+      await run(gh, '/pairrun bisect');
+      expect(started(gh)).toEqual([]);
+      expect(replies(gh)[0]?.body).toMatch(/no ⛔/);
+    });
+
     it('says that minutes count on a private repository', async () => {
       const gh = withResult(RED);
       await run(gh, '/pairrun bisect', 'alice', {
@@ -1413,6 +1432,7 @@ describe('the command workflow (§13 G8, G8c)', () => {
         [withResult(analysis()), /no ⛔/],
         [withResult(failed), /app failed/],
         [withResult(RED, { context: { ...context, prCommits: 1 } }), /only one commit/],
+        [withResult(RED, { context: { ...context, prCommits: 501 } }), /500/],
         [withResult(RED, { configFrom: 'pr' }), /sets pairrun up/],
         [
           new FakeGithub().withReport({
@@ -1520,6 +1540,27 @@ describe('the bisect label in the report (§13 G8e)', () => {
     const failed = labelled({ schema: REPORT_SCHEMA, kind: 'error', message: 'x', exitCode: 3 });
     await runReport(failed, settings());
     expect(removed(failed)).toBe(1);
+  });
+
+  it('a bisection that gives nothing leaves the ⛔ status and the comment alone', async () => {
+    const error = { schema: REPORT_SCHEMA, kind: 'error', message: 'x', exitCode: 3 };
+    for (const [report, conclusion] of [
+      [resultReport(RED), 'cancelled'],
+      [error, 'failure'],
+    ] as const) {
+      const gh = labelled(report);
+      gh.config = BLOCKING;
+      gh.comments = [comment(1, ACTIONS_BOT, '<!-- pairrun -->\nthe ⛔ result')];
+      await runReport(gh, settings(event({ run_attempt: 2, conclusion })));
+      expect(gh.statuses()).toEqual([]);
+      expect(gh.comments[0]?.body).toContain('the ⛔ result');
+      expect(gh.comments[1]?.body).toContain("pairrun's earlier result stands");
+      expect(removed(gh)).toBe(1);
+    }
+    // The label on a first run: there's no earlier result, so the status is set.
+    const first = labelled(error);
+    await runReport(first, settings());
+    expect(first.statuses()).toHaveLength(1);
   });
 
   it('still reports when the label cannot be taken off, and never tries without one', async () => {

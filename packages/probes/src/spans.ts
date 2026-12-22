@@ -261,9 +261,11 @@ function serverRoute(span: Span, byId: ReadonlyMap<string, Span>): string | unde
       const route = first(current.attributes, 'http.route');
       if (route === undefined) return undefined;
       const method = first(current.attributes, 'http.request.method', 'http.method');
-      // A route is a template already (`/notes/{id}`, `/notes/:id`): only a query string goes.
-      // Django's routes have no first slash (`projects/<int:id>`).
-      const path = `/${(route.split('?')[0] ?? route).replace(/^\//, '')}`.slice(0, 200);
+      // A route is a template already (`/notes/{id}`, `/notes/:id`): only a query string goes,
+      // and the `?` of a regex route (`^notes/(?P<pk>\d+)/$`) or of `/:id?` isn't one. Django's
+      // routes have no first slash (`projects/<int:id>`).
+      const template = route.replace(/(?<!\()\?[\w.~%[\]-]+=.*$/s, '');
+      const path = `/${template.replace(/^\//, '')}`.slice(0, 200);
       return method === undefined ? path : `${method.toUpperCase()} ${path}`;
     }
     current = current.parentSpanId === undefined ? undefined : byId.get(current.parentSpanId);

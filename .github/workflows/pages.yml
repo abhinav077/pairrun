@@ -47,7 +47,7 @@ on:
         type: boolean
         default: false
       bot-login:
-        description: 'If the report comments with your own token: the user it comments as (the trend reads those comments).'
+        description: 'If the release check writes its issue with your own token: the user it writes as (the page links that issue).'
         type: string
         default: ''
 

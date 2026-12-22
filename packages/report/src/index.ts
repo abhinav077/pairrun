@@ -50,6 +50,7 @@ export {
 } from './html.js';
 export {
   historyLines,
+  flooredEntries,
   historyRows,
   MIN_HISTORY_PRS,
   timingEntries,

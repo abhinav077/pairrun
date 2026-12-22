@@ -2,7 +2,7 @@
 
 pairrun works with Django, and any other Python server, the same way as with Node: it builds and starts base and the PR, runs your flows on both, and compares. This page is what's different.
 
-`npx pairrun init` recognises a Django app (`manage.py`) and fills in `pairrun.yml`: a `.venv` from your `requirements.txt`, `uv.lock` or `poetry.lock`, gunicorn on `$PORT`, `migrate`, and your seed command if you have one. A complete example is in [`examples/django-tasks`](../examples/django-tasks).
+`npx pairrun init` recognises a Django app (`manage.py`) and fills in `pairrun.yml`: a `.venv` from your `requirements.txt`, `uv.lock`, `poetry.lock`, `Pipfile` or `pyproject.toml`, gunicorn on `$PORT`, `migrate`, and your seed command if you have one. A complete example is in [`examples/django-tasks`](../examples/django-tasks).
 
 ```yaml
 app:
@@ -35,6 +35,8 @@ opentelemetry-instrumentation-django
 opentelemetry-instrumentation-psycopg
 ```
 
+With psycopg 2 (`psycopg2` or `psycopg2-binary` in your packages), take `opentelemetry-instrumentation-psycopg2` instead of the last one, and in `tracing.py` use `from opentelemetry.instrumentation.psycopg2 import Psycopg2Instrumentor` and `Psycopg2Instrumentor().instrument()`.
+
 Copy [`config/tracing.py`](../examples/django-tasks/config/tracing.py) into your app, then:
 
 1. in `wsgi.py`, call `start_tracing()` before `get_wsgi_application()`;
@@ -44,7 +46,7 @@ Copy [`config/tracing.py`](../examples/django-tasks/config/tracing.py) into your
 It does nothing when `OTEL_EXPORTER_OTLP_ENDPOINT` isn't set; pairrun sets it for its own runs. With it:
 
 - an **N+1 query** names the line that sent it;
-- a **slower page** names the view that got slower: "🐢 **list** · slower on the server: `GET /` (`project_list`, `tasks/views.py:7`) 9 ms → 74 ms", and the changed line nearest to it.
+- a **slower page** names the view that got slower: "🐢 **list** · slower on the server: `GET /` (`project_list`, `tasks/views.py:7`) 9 ms → 74 ms", and the changed line nearest to it. For a class-based view it's the method that ran (`TaskList.get`), or the class when the method is Django's own.
 
 Query plans and slower queries (`EXPLAIN`) come from Postgres's log, so they're off with `queries: false`.
 

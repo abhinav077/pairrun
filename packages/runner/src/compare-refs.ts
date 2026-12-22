@@ -605,13 +605,13 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const savedBuild =
       options.buildCache === undefined || config.app.mode !== 'commands'
         ? undefined
-        : baseBuildFile(resolve(options.buildCache), baseSha, config.app, appPath);
+        : baseBuildFile(resolve(options.buildCache), baseSha, config.app, appPath, secrets.set);
     let reusedBaseBuild = false;
     // F7h: the commit's own build, when an earlier bisection measured it.
     const savedCommitBuild =
       bisect === undefined || options.buildCache === undefined || config.app.mode !== 'commands'
         ? undefined
-        : commitBuildFile(resolve(options.buildCache), prSha, config.app, appPath);
+        : commitBuildFile(resolve(options.buildCache), prSha, config.app, appPath, secrets.set);
     let reusedCommitBuild = false;
     for (const side of ['base', 'pr'] as const) {
       const worktree = join(workDir, side);

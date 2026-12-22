@@ -34,6 +34,17 @@ export const SLOW_QUERY_MIN_EXTRA_MS = 2;
 /** A time per execution below this counts as this (span clocks can say 0). */
 const MIN_EACH_MS = 0.01;
 
+/** One query shape of one step, as it was compared. */
+export interface ComparedShape {
+  readonly step: string;
+  readonly subject: string;
+  readonly system?: string;
+  /** Clearly less slower than what makes a finding: its interval ends below the ratio. */
+  readonly clear: boolean;
+  /** The median extra time per run is below what makes a finding. */
+  readonly small: boolean;
+}
+
 /**
  * The slow-query findings of one flow. `base` and `pr` are paired: index i of each is one
  * pair. `skip` holds `step\0planKey` of shapes another database finding already reports (N+1).
@@ -48,6 +59,8 @@ export function slowQueryFindings(
     readonly skip?: ReadonlySet<string>;
     /** Which machine each pair ran on, when there were several (§13 E11d). */
     readonly machines?: readonly number[];
+    /** Told about every shape both sides ran, found slower or not: a bisection needs to know. */
+    readonly onShape?: (shape: ComparedShape) => void;
   },
 ): Finding[] {
   if (base.length !== pr.length || base.length < SLOW_QUERY_MIN_PAIRS) return [];
@@ -77,10 +90,20 @@ export function slowQueryFindings(
         if (b.execMs === undefined || p.execMs === undefined) continue;
         pairs.push({ base: b, pr: p, machine: options.machines?.[i] });
       }
-      if (pairs.length < SLOW_QUERY_MIN_PAIRS) continue;
+      const shape = pairs[0]?.pr;
+      const tell = (clear: boolean, small: boolean): void => {
+        const subject = shape?.sql ?? key;
+        const system = shape?.system === undefined ? {} : { system: shape.system };
+        options.onShape?.({ step, subject, ...system, clear, small });
+      };
+      if (pairs.length < SLOW_QUERY_MIN_PAIRS) {
+        if (pairs.length > 0) tell(false, false);
+        continue;
+      }
       const each = (q: QueryCount): number => Math.max(q.execMs ?? 0, MIN_EACH_MS) / q.count;
       const extraMs = median(pairs.map((x) => (x.pr.execMs ?? 0) - (x.base.execMs ?? 0)));
-      if (extraMs < SLOW_QUERY_MIN_EXTRA_MS) continue;
+      const small = extraMs < SLOW_QUERY_MIN_EXTRA_MS;
+      if (small && options.onShape === undefined) continue;
       const machines = pairs.flatMap((x) => (x.machine === undefined ? [] : [x.machine]));
       const analysis = analyzePairs(
         pairs.map((x) => each(x.base)),
@@ -91,8 +114,8 @@ export function slowQueryFindings(
           ...(machines.length < pairs.length ? {} : { machines }),
         },
       );
-      if (!(analysis.interval.low >= Math.log(SLOW_QUERY_RATIO))) continue;
-      const shape = pairs[0]?.pr;
+      tell(analysis.interval.high < Math.log(SLOW_QUERY_RATIO), small);
+      if (small || !(analysis.interval.low >= Math.log(SLOW_QUERY_RATIO))) continue;
       const baseEach = median(pairs.map((x) => each(x.base)));
       const prEach = median(pairs.map((x) => each(x.pr)));
       const basePlan = options.plans?.base[key];

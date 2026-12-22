@@ -6,7 +6,7 @@
  * interval is clear of zero. It never changes a verdict or the status.
  */
 
-import type { ComparisonAnalysis } from '@pairrun/analysis';
+import type { ComparisonAnalysis, TimingResult } from '@pairrun/analysis';
 
 /** One timing result as the data line keeps it (H1): flow, metric, shift and its 95% interval. */
 export interface TimingEntry {
@@ -15,6 +15,8 @@ export interface TimingEntry {
   readonly s: number;
   readonly lo: number;
   readonly hi: number;
+  /** The metric's floor (D1), on the difference scale: only in the results page's list (G10d). */
+  readonly fl?: number;
 }
 
 /** One merged PR's entries. */
@@ -67,18 +69,27 @@ const Z = 1.96;
 /** The data line's `timing` (H1): every timing result, 4 decimals. */
 export function timingEntries(analysis: ComparisonAnalysis): TimingEntry[] {
   const round = (x: number): number => Math.round(x * 1e4) / 1e4;
-  return analysis.results.flatMap((r) =>
-    r.kind === 'timing' && Number.isFinite(r.shift)
-      ? [
-          {
-            f: r.flow,
-            m: r.metric,
-            s: round(r.shift),
-            lo: round(r.interval.low),
-            hi: round(r.interval.high),
-          },
-        ]
-      : [],
+  return timings(analysis).map((r) => ({
+    f: r.flow,
+    m: r.metric,
+    s: round(r.shift),
+    lo: round(r.interval.low),
+    hi: round(r.interval.high),
+  }));
+}
+
+/** The same with each metric's floor, for the results page: it has no PR of its own to take it from. */
+export function flooredEntries(analysis: ComparisonAnalysis): TimingEntry[] {
+  const floors = timings(analysis).map((r) => r.floor ?? r.delta);
+  return timingEntries(analysis).map((entry, i) => {
+    const floor = floors[i];
+    return floor === undefined || !Number.isFinite(floor) ? entry : { ...entry, fl: floor };
+  });
+}
+
+function timings(analysis: ComparisonAnalysis): TimingResult[] {
+  return analysis.results.filter(
+    (r): r is TimingResult => r.kind === 'timing' && Number.isFinite(r.shift),
   );
 }
 

@@ -89,4 +89,55 @@ describe('slower request handlers (D6g)', () => {
     });
     expect(results[1]).not.toHaveProperty('handlers');
   });
+
+  it('names the handler with the most extra time, not the one nearest to a change', () => {
+    const diff = parseDiff(`diff --git a/tasks/views.py b/tasks/views.py
+--- a/tasks/views.py
++++ b/tasks/views.py
+@@ -30,1 +30,2 @@ def project_list(request):
+     rows = []
++    slow(rows)
+@@ -80,1 +81,2 @@ def small(request):
+     x = 1
++    y = 2
+`);
+    const small = (ms: number): HandlerTime => ({
+      route: 'GET /small',
+      count: 1,
+      ms,
+      source: { file: 'tasks/views.py', line: 81 },
+    });
+    const ttfb = { kind: 'timing', flow: 'list', metric: 'TTFB', verdict: 'regression', shift: 1 };
+    const { results } = attachCauses(
+      {
+        results: [ttfb as unknown as TimingResult],
+        findings: [],
+        notes: [],
+        skipped: [],
+        links: [],
+        outcome: 'regression',
+      } as unknown as ComparisonAnalysis,
+      {
+        evidence: [
+          {
+            flow: 'list',
+            base: [],
+            pr: [],
+            handlers: {
+              base: [
+                [home(9), small(5)],
+                [home(9), small(5)],
+              ],
+              pr: [
+                [home(90), small(15)],
+                [home(90), small(15)],
+              ],
+            },
+          },
+        ],
+        diff,
+      },
+    );
+    expect(results[0]).toMatchObject({ cause: { line: 31, label: 'likely', how: 'handler' } });
+  });
 });

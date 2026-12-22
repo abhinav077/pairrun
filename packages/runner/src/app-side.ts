@@ -67,6 +67,7 @@ import {
   type AppProcess,
 } from './processes.js';
 import { missingVariables } from './missing-variables.js';
+import { isSecretValue } from './secrets.js';
 import type { Side, SideTarget } from './run-loop.js';
 import {
   needsImageCommand,
@@ -104,7 +105,7 @@ export class AppStageError extends Error {
 
   /** The variables the app says are missing (§13 A7b): names only, safe to show. */
   get missing(): readonly string[] {
-    return missingVariables([this.message, ...this.tail]);
+    return missingVariables([this.message, ...this.tail], isSecretValue);
   }
 }
 

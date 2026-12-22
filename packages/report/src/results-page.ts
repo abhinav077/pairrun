@@ -5,7 +5,12 @@
  * Content-Security-Policy allows no scripts.
  */
 
-import { MIN_HISTORY_PRS, type MergedResult, type ReleaseCheck } from './history.js';
+import {
+  MIN_HISTORY_PRS,
+  type MergedResult,
+  type ReleaseCheck,
+  type TimingEntry,
+} from './history.js';
 import { attr, page, text } from './html.js';
 
 /** One measure run on the page: what `entries.json` keeps of it. */
@@ -22,6 +27,8 @@ export interface PageEntry {
   readonly warnings: number;
   /** The first problems, most serious first, as plain lines. */
   readonly problems: readonly string[];
+  /** Its timing results, for the trend: kept for each PR's newest measured run only. */
+  readonly timing?: readonly TimingEntry[];
 }
 
 export interface ResultsPageInput {
@@ -30,7 +37,7 @@ export interface ResultsPageInput {
   /** e.g. `https://github.com`. */
   readonly serverUrl: string;
   readonly entries: readonly PageEntry[];
-  /** Merged PRs' timing results, newest merged first (H2). */
+  /** Merged PRs' timing results, newest merged first. */
   readonly merged: readonly MergedResult[];
   readonly release?: ReleaseCheck;
 }
@@ -40,6 +47,8 @@ export interface TrendSeries {
   readonly flow: string;
   readonly metric: string;
   readonly scale: 'log' | 'diff';
+  /** The newest result's floor: a smaller sum is never called creep (H3). */
+  readonly floor: number;
   readonly points: readonly {
     readonly pr: number;
     readonly shift: number;
@@ -69,6 +78,7 @@ export function trendSeries(merged: readonly MergedResult[]): TrendSeries[] {
           flow: e.f,
           metric: e.m,
           scale: e.m === 'CLS' ? 'diff' : 'log',
+          floor: e.fl ?? sofar?.series.floor ?? 0,
           points: [...points, { pr, shift: e.s, sum, low: sum - half, high: sum + half }],
         },
       });
@@ -80,9 +90,10 @@ export function trendSeries(merged: readonly MergedResult[]): TrendSeries[] {
     .sort((a, b) => Number(crept(b)) - Number(crept(a)) || a.flow.localeCompare(b.flow));
 }
 
-/** The sum's interval is clear of zero on the slower side. */
+/** Creep as the comment calls it (H3): the interval is above zero, and the sum reaches the floor. */
 function crept(series: TrendSeries): boolean {
-  return (series.points.at(-1)?.low ?? 0) > 0;
+  const last = series.points.at(-1);
+  return last !== undefined && last.low > 0 && last.sum >= series.floor;
 }
 
 export function resultsPage(input: ResultsPageInput): string {
@@ -99,7 +110,7 @@ ${releaseLine(input.release)}
 ${
   trend.length === 0
     ? `<p>The trend starts once ${String(MIN_HISTORY_PRS)} merged pull requests have measured the same flow.</p>`
-    : `<p class="legend">Each merged pull request's change, added up. The band is the 95% interval: where it ends above zero (📈, first), the flow got slower for real, even if no single pull request was big enough to block.</p>
+    : `<p class="legend">Each merged pull request's change, added up. The band is the 95% interval. 📈 (first) marks a flow that probably got slower, even if no single pull request was big enough to block: the band ends above zero and the sum is big enough to matter. It's an estimate, and with many charts one can be marked by chance.</p>
 <div class="charts">${moved.map(trendChart).join('')}</div>
 ${trendTable(trend)}`
 }`;

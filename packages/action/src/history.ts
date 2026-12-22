@@ -57,7 +57,12 @@ export async function mergedResults(
   api: GithubApi,
   settings: HistorySettings,
   log: string[],
-): Promise<{ readonly looked: number; readonly merged: MergedResult[] }> {
+): Promise<{
+  readonly looked: number;
+  readonly merged: MergedResult[];
+  /** Every merged PR looked at, newest merged first, with a comment or not. */
+  readonly numbers: readonly number[];
+}> {
   const [owner, name] = settings.repo.split('/');
   const { json } = await api.request('POST', '/graphql', {
     query: QUERY,
@@ -89,7 +94,7 @@ export async function mergedResults(
       merged.push({ pr: node.number as number, timing: data.timing });
     }
   }
-  return { looked: nodes.length, merged };
+  return { looked: nodes.length, merged, numbers: sorted.map((n) => n.number as number) };
 }
 
 /** The tracking issue's latest result, from its body (J3c). */

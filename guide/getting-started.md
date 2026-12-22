@@ -90,7 +90,7 @@ The merge also starts the warm workflow (`pairrun-warm.yml`), which builds each 
 You can skip steps 1 to 3 to see what pairrun says about your app. Commit only the measure and report workflows, copied from [the README](../README.md#on-github), and open a pull request. When neither the PR nor the commit it branched from has a `pairrun.yml`, pairrun works a setup out itself:
 
 - **How the app starts**: the same detection as `init` (scripts in `package.json`, a Compose file, the framework). If the app uses Postgres and no Compose file runs one, pairrun brings its own.
-- **Which pages**: the URLs in a Lighthouse CI config, else the pages of a Next.js app that have no parameters, else `/`. At most 5, and only pages both sides have.
+- **Which pages**: the URLs in a Lighthouse CI config, else the pages of a Next.js app that have no parameters, else `/`. At most 5. A Next.js page is opened only when both sides have it.
 - **What it checks**: requests, errors and database queries, always in quick mode. It never blocks a merge.
 
 The comment says that it was a guess and shows the file it used, ready to commit as `pairrun.yml`. That file turns on page speed and lets you choose the flows.

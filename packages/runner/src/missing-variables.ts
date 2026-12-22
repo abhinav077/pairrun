@@ -24,9 +24,13 @@ const PATTERNS: readonly RegExp[] = [
   // "Missing required environment variable: APP_SECRET", "Environment variable not found: X"
   // (Prisma), "You must set the X environment variable", "Please define X".
   new RegExp(
-    `\\b(?:[Mm]issing|MISSING|[Nn]ot found|[Uu]ndefined|[Uu]nset|[Rr]equired|[Mm]ust (?:set|provide|define|specify)|[Pp]lease (?:set|provide|define|specify|add))\\b[^\\n"'\`A-Z]{0,60}${QUOTED}`,
+    `\\b(?:[Mm]issing|MISSING|[Nn]ot found|[Uu]ndefined(?! \\(reading)|[Uu]nset|[Rr]equired|[Mm]ust (?:set|provide|define|specify)|[Pp]lease (?:set|provide|define|specify|add))\\b[^\\n"'\`A-Z]{0,60}${QUOTED}`,
     'g',
   ),
+  // django-environ: "Set the SECRET_KEY environment variable".
+  new RegExp(`\\b[Ss]et the ${QUOTED} env(?:ironment)? var`, 'g'),
+  // zod 4's prettifyError and t3-env: "→ at APP_SECRET".
+  new RegExp(`→ at ["'\`]?(${NAME})["'\`]?\\s*$`, 'g'),
   // Python: KeyError: 'APP_SECRET'.
   new RegExp(`\\bKeyError: ["'](${NAME})["']`, 'g'),
   // bash -u: "APP_SECRET: unbound variable", "APP_SECRET: parameter not set".
@@ -37,6 +41,9 @@ const PATTERNS: readonly RegExp[] = [
   // zod and t3-env: `APP_SECRET: [ 'Required' ]`, `"APP_SECRET": ["Required"]`.
   new RegExp(`(?<![\\w-])["']?(${NAME})["']?:\\s*\\[\\s*["'](?:Required|Invalid input)`, 'g'),
 ];
+
+/** zod's issues, often printed over several lines: `"path": [ "APP_SECRET" ]`. */
+const ISSUE_PATH = new RegExp(`["']?\\bpath["']?:\\s*\\[\\s*["'](${NAME})["'],?\\s*\\]`, 'g');
 
 /** "The following environment variables are not defined:", with the names on the lines below. */
 const LIST_HEADING =
@@ -69,12 +76,26 @@ const NOT_SETTINGS = new Set([
   'NULL',
 ]);
 
-/** The names the lines say are missing, in the order they appear, each once. */
-export function missingVariables(lines: readonly string[]): string[] {
+/**
+ * A key or token in capitals and digits, like `AKIAIOSFODNN7EXAMPLE`: "key not found: …" can show
+ * a value where another message shows a name. Names that long have a `_`.
+ */
+function looksLikeValue(name: string): boolean {
+  return !name.includes('_') && name.length >= 12 && /\d/.test(name);
+}
+
+/**
+ * The names the lines say are missing, in the order they appear, each once. `isValue` says
+ * whether a text is (part of) a secret's value: those never come out.
+ */
+export function missingVariables(
+  lines: readonly string[],
+  isValue: (text: string) => boolean = () => false,
+): string[] {
   const found = new Set<string>();
   const add = (name: string | undefined): void => {
     if (name === undefined || NOT_SETTINGS.has(name) || /^E[A-Z]+$/.test(name)) return;
-    found.add(name);
+    if (!looksLikeValue(name) && !isValue(name)) found.add(name);
   };
   let inList = false;
   for (const raw of lines.flatMap((text) => text.split(/\r?\n/))) {
@@ -95,5 +116,10 @@ export function missingVariables(lines: readonly string[]): string[] {
       for (const match of line.matchAll(pattern)) add(match[1]);
     }
   }
+  const text = lines
+    .join('\n')
+    .slice(0, 200_000)
+    .replace(/\\(["'])/g, '$1');
+  for (const match of text.matchAll(ISSUE_PATH)) add(match[1]);
   return [...found].slice(0, MAX_MISSING);
 }

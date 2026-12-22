@@ -10,6 +10,8 @@ import { createHash } from 'node:crypto';
 import { CAUSE_LABELS, type Cause, type ComparisonAnalysis } from '@pairrun/analysis';
 import { escape, problemId, problems, type Dismissal } from '@pairrun/report';
 
+import { isLogin } from './login.js';
+
 /** At most this many lines get a comment per result, regressions first (as G12's notes). */
 export const MAX_LINE_COMMENTS = 10;
 const LINE_MARKER = '<!-- pairrun-line ';
@@ -199,7 +201,7 @@ async function listPosted(
     for (const c of list) {
       const body = c.body ?? '';
       // Anyone can write the marker; only pairrun's own comments count.
-      if (c.user?.login !== bot || !body.startsWith(LINE_MARKER)) continue;
+      if (!isLogin(c.user, bot) || !body.startsWith(LINE_MARKER)) continue;
       const m = /^<!-- pairrun-line ([0-9a-f]{16}) ([a-z0-9,-]*) -->/.exec(body);
       if (m === null) continue;
       found.push({ id: c.id, key: m[1] ?? '', ids: (m[2] ?? '').split(',').filter(Boolean), body });

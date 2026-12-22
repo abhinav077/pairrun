@@ -5,6 +5,7 @@
 
 import { bcaInterval, type Interval } from './bootstrap.js';
 import { hodgesLehmann } from './hodges-lehmann.js';
+import { machineSpread, type MachineSpread } from './machines.js';
 import { wilcoxonSignedRank, type WilcoxonResult } from './wilcoxon.js';
 
 /**
@@ -27,6 +28,8 @@ export interface PairAnalysis {
   readonly interval: Interval;
   /** Standard error of the mean difference: sd(dᵢ) / √n. Feeds the noise term of Δ. */
   readonly standardError: number;
+  /** How much the machines' disagreement widened the interval (§13 E11d); 1 on one machine. */
+  readonly widen: number;
 }
 
 export interface AnalyzeOptions {
@@ -35,6 +38,8 @@ export interface AnalyzeOptions {
   readonly seed: number;
   readonly resamples?: number;
   readonly confidence?: number;
+  /** Which machine each pair was measured on, when there were several (§13 E11d). */
+  readonly machines?: readonly number[];
 }
 
 export function pairDifferences(
@@ -65,18 +70,37 @@ export function analyzePairs(
   options: AnalyzeOptions,
 ): PairAnalysis {
   const differences = pairDifferences(base, pr, options.scale);
+  const shift = hodgesLehmann(differences);
+  const interval = bcaInterval(differences, hodgesLehmann, {
+    seed: options.seed,
+    ...(options.resamples === undefined ? {} : { resamples: options.resamples }),
+    ...(options.confidence === undefined ? {} : { confidence: options.confidence }),
+  });
+  const spread =
+    options.machines === undefined ? undefined : machineSpread(differences, options.machines);
   return {
     scale: options.scale,
     pairs: differences.length,
     differences,
     wilcoxon: wilcoxonSignedRank(differences),
-    shift: hodgesLehmann(differences),
-    interval: bcaInterval(differences, hodgesLehmann, {
-      seed: options.seed,
-      ...(options.resamples === undefined ? {} : { resamples: options.resamples }),
-      ...(options.confidence === undefined ? {} : { confidence: options.confidence }),
-    }),
-    standardError: standardError(differences),
+    shift,
+    interval: spread === undefined ? interval : widened(shift, interval, spread),
+    standardError: spread?.standardError ?? standardError(differences),
+    widen: spread?.widen ?? 1,
+  };
+}
+
+/** The interval stretched around the estimate by as much as the machines disagree (§13 E11d). */
+function widened(shift: number, interval: Interval, spread: MachineSpread): Interval {
+  if (spread.widen === 1) return interval;
+  // Every machine gave one value over and over, and not the same one: nothing to stretch.
+  if (!Number.isFinite(spread.widen)) {
+    const half = 1.96 * spread.standardError;
+    return { low: shift - half, high: shift + half };
+  }
+  return {
+    low: shift - (shift - interval.low) * spread.widen,
+    high: shift + (interval.high - shift) * spread.widen,
   };
 }
 

@@ -33,11 +33,14 @@ export interface Drift {
   readonly metric: TimingMetricName;
   /** Kendall's tau on each side that trends: above 0 rising with run order, below 0 falling. */
   readonly tau: Readonly<Partial<Record<Side, number>>>;
+  /** The machine it happened on, when the pairs were split over several (§13 E11e). */
+  readonly machine?: number;
 }
 
 interface Test {
   readonly flow: string;
   readonly metric: TimingMetricName;
+  readonly machine: number | undefined;
   readonly side: Side;
   readonly tau: number;
   readonly p: number;
@@ -50,19 +53,24 @@ interface Test {
 export function findDrift(runs: readonly SampleRun[]): Drift[] {
   const tests: Test[] = [];
   const flows = [...new Set(runs.map((run) => run.flow))];
+  // Run order only means something on one machine (§13 E11e).
+  const machines = [...new Set(runs.map((run) => run.machine))];
   for (const flow of flows) {
-    for (const metric of DRIFT_METRICS) {
-      for (const side of ['base', 'pr'] as const) {
-        const values = runs
-          .filter((run) => run.flow === flow && run.side === side)
-          .sort((a, b) => order(a) - order(b))
-          .flatMap((run) => {
-            const value = run.metrics[metric.key];
-            return value === undefined ? [] : [value];
-          });
-        const result = trendTest(values);
-        if (result !== undefined)
-          tests.push({ flow, metric: metric.name, side, tau: result.tau, p: result.p });
+    for (const machine of machines) {
+      for (const metric of DRIFT_METRICS) {
+        for (const side of ['base', 'pr'] as const) {
+          const values = runs
+            .filter((run) => run.flow === flow && run.side === side && run.machine === machine)
+            .sort((a, b) => order(a) - order(b))
+            .flatMap((run) => {
+              const value = run.metrics[metric.key];
+              return value === undefined ? [] : [value];
+            });
+          const result = trendTest(values);
+          if (result !== undefined) {
+            tests.push({ flow, machine, metric: metric.name, side, tau: result.tau, p: result.p });
+          }
+        }
       }
     }
   }
@@ -70,12 +78,22 @@ export function findDrift(runs: readonly SampleRun[]): Drift[] {
   const adjusted = holm(tests.map((test) => test.p));
   const drifts = new Map<
     string,
-    { flow: string; metric: TimingMetricName; tau: Partial<Record<Side, number>> }
+    {
+      flow: string;
+      metric: TimingMetricName;
+      tau: Partial<Record<Side, number>>;
+      machine?: number;
+    }
   >();
   tests.forEach((test, index) => {
     if ((adjusted[index] ?? 1) >= ALPHA) return;
-    const key = `${test.flow}\u0000${test.metric}`;
-    const drift = drifts.get(key) ?? { flow: test.flow, metric: test.metric, tau: {} };
+    const key = `${test.flow}\u0000${test.metric}\u0000${String(test.machine ?? '')}`;
+    const drift = drifts.get(key) ?? {
+      flow: test.flow,
+      metric: test.metric,
+      tau: {},
+      ...(test.machine === undefined ? {} : { machine: test.machine }),
+    };
     drift.tau[test.side] = test.tau;
     drifts.set(key, drift);
   });
@@ -90,7 +108,8 @@ function order(run: SampleRun): number {
 /** One plain sentence about a drift, for the comment's notes. */
 export function describeDrift(drift: Drift): string {
   const { base, pr } = drift.tau;
-  const what = `${drift.metric} in "${drift.flow}"`;
+  const on = drift.machine === undefined ? '' : ` (machine ${String(drift.machine)})`;
+  const what = `${drift.metric} in "${drift.flow}"${on}`;
   if (base !== undefined && pr !== undefined && Math.sign(base) !== Math.sign(pr)) {
     return `${what} moved in opposite directions with run order: it ${direction(base)} on base and ${direction(pr)} on PR (τ ${tau(base)} base, ${tau(pr)} PR). The difference between base and PR changed over the run, and pairing doesn't cancel that, so read this metric's result with care.`;
   }

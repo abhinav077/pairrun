@@ -30,6 +30,13 @@ export {
 export { benjaminiHochberg, holm } from './corrections.js';
 export { compareCounts, type CountComparison } from './exact-counts.js';
 export { hodgesLehmann } from './hodges-lehmann.js';
+export {
+  compareMachines,
+  machineSpread,
+  studentP,
+  type MachineSpread,
+  type OddMachineTest,
+} from './machines.js';
 export { createRandom, normalSample, seedFromString, type Random } from './random.js';
 export {
   NOISE_MULTIPLIER,

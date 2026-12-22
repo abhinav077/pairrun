@@ -70,6 +70,8 @@ export interface NoiseRun {
   readonly kind: string;
   readonly pair: number;
   readonly sequence?: number;
+  /** Set when the comparison's pairs were split over several machines (§13 E11). */
+  readonly machine?: number;
   readonly metrics?: RunMetrics;
 }
 
@@ -460,6 +462,7 @@ function verdictCounts(
               side: r.side,
               pair: r.pair,
               ...(r.sequence === undefined ? {} : { sequence: r.sequence }),
+              ...(r.machine === undefined ? {} : { machine: r.machine }),
               metrics: r.metrics,
             },
           ]

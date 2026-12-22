@@ -1,0 +1,67 @@
+# pairrun's results page (spec §13 G10), to call from a short stub in your
+# repository. After each measure run it adds the result to your gh-pages branch
+# and rebuilds a static index: every PR's results and the main-branch trend.
+# It runs from your default branch, never runs the PR's code or publishes a
+# file it made, and writes only pairrun's folder on gh-pages.
+#
+# Stub (.github/workflows/pairrun-pages.yml):
+#
+#   name: pairrun results page
+#   on:
+#     workflow_run:
+#       workflows: [pairrun measure]
+#       types: [completed]
+#     # Rebuilds the page without a new run, for example after a merge.
+#     workflow_dispatch:
+#   permissions:
+#     contents: write
+#     actions: read
+#     pull-requests: read
+#     issues: read
+#   jobs:
+#     pages:
+#       uses: abhinav077/pairrun/.github/workflows/pages.yml@v1
+#
+# Then turn the site on once: Settings → Pages → Deploy from a branch,
+# gh-pages, / (root). No concurrency group: GitHub would drop waiting runs, and
+# two runs that end together retry instead.
+name: pairrun results page (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: pairrun.yml's path, from the repository's top folder. Read from the default branch.
+        type: string
+        default: pairrun.yml
+      folder:
+        description: The folder on gh-pages. Nothing outside it is written.
+        type: string
+        default: pairrun
+      keep:
+        description: How many runs to keep (1 to 1000); older ones are removed.
+        type: number
+        default: 200
+      allow-private:
+        description: "Publish from a private repository too. GitHub Pages sites are public, except on GitHub Enterprise when you've limited access."
+        type: boolean
+        default: false
+      bot-login:
+        description: 'If the report comments with your own token: the user it comments as (the trend reads those comments).'
+        type: string
+        default: ''
+
+jobs:
+  pages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # A reusable workflow can't name its own ref here: this follows pairrun's v1 tag.
+      - uses: abhinav077/pairrun/report@v1
+        with:
+          step: pages
+          config: ${{ inputs.config }}
+          pages-folder: ${{ inputs.folder }}
+          pages-keep: ${{ inputs.keep }}
+          pages-allow-private: ${{ inputs.allow-private }}
+          bot-login: ${{ inputs.bot-login }}

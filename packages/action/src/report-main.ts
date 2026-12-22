@@ -22,6 +22,7 @@ import {
   type ReportOutcome,
   type WorkflowRunEvent,
 } from './report-workflow.js';
+import { publishPages } from './pages.js';
 import { publishTrend } from './trend.js';
 
 export class GithubApiError extends Error {
@@ -323,6 +324,53 @@ async function commandMain(
 }
 
 /** §13 I1b: whose comments are pairrun's, when the token isn't GitHub's own. */
+/**
+ * `node report-main.js pages`: adds the measure run to the results page (§13 G10), or only
+ * rebuilds it when the event isn't a workflow_run. Needs contents: write.
+ */
+export async function pagesMain(
+  env: NodeJS.ProcessEnv,
+  log: (line: string) => void,
+): Promise<number> {
+  const eventPath = env['GITHUB_EVENT_PATH'];
+  const token = env['GITHUB_TOKEN'];
+  if (!eventPath || !token) {
+    log('::error title=pairrun pages::GITHUB_EVENT_PATH and GITHUB_TOKEN are needed.');
+    return 1;
+  }
+  const event = JSON.parse(readFileSync(eventPath, 'utf8')) as Partial<WorkflowRunEvent>;
+  if (event.repository === undefined) {
+    log('::error title=pairrun pages::The event names no repository.');
+    return 1;
+  }
+  const repo = event.repository.full_name;
+  const api = restApi({ apiUrl: env['GITHUB_API_URL'] ?? 'https://api.github.com', token, repo });
+  const folder = nonEmpty(env['PAIRRUN_PAGES_FOLDER']);
+  const keep = nonEmpty(env['PAIRRUN_PAGES_KEEP']);
+  try {
+    const outcome = await publishPages(api, {
+      event: { ...event, repository: event.repository },
+      configPath: nonEmpty(env['PAIRRUN_CONFIG']) ?? 'pairrun.yml',
+      serverUrl: env['GITHUB_SERVER_URL'] ?? 'https://github.com',
+      ...(folder === undefined ? {} : { folder }),
+      ...(keep === undefined ? {} : { keep: Number(keep) }),
+      allowPrivate: env['PAIRRUN_PAGES_ALLOW_PRIVATE'] === 'true',
+      now: new Date(),
+      ...bot(env),
+    });
+    for (const line of outcome.log) log(line);
+    log(`pairrun pages: ${outcome.kind}`);
+    return 0;
+  } catch (error) {
+    const hint =
+      error instanceof GithubApiError && (error.status === 403 || error.status === 404)
+        ? ' Give the workflow contents: write.'
+        : '';
+    log(`::error title=pairrun pages::${oneLine(String(error))}.${hint}`);
+    return 1;
+  }
+}
+
 function bot(env: NodeJS.ProcessEnv): { readonly botLogin?: string } {
   const login = botLogin(env['PAIRRUN_BOT_LOGIN']);
   return login === undefined ? {} : { botLogin: login };

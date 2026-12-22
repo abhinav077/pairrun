@@ -64,20 +64,26 @@ export function htmlReport(input: HtmlReportInput): string {
     )
     .join('');
   const comment = marked.parse(safeMarkdown(input.comment), { async: false });
+  const body = `<article class="comment">${comment}</article>
+${charts === '' ? '' : `<h1>Every run</h1><p class="legend"><span class="base">● base</span> <span class="pr">● PR</span> · one dot per timing run, lines join each pair</p>${charts}`}
+${shots === '' ? '' : `<h1>Screenshots</h1><div class="shots">${shots}</div>`}`;
+  return page(input.title, body);
+}
+
+/** A page of pairrun's: its style, and a policy that allows no scripts and nothing from elsewhere. */
+export function page(title: string, body: string, style = ''): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${text(input.title)}</title>
-<style>${STYLE}</style>
+<title>${text(title)}</title>
+<style>${STYLE}${style}</style>
 </head>
 <body>
 <main>
-<article class="comment">${comment}</article>
-${charts === '' ? '' : `<h1>Every run</h1><p class="legend"><span class="base">● base</span> <span class="pr">● PR</span> · one dot per timing run, lines join each pair</p>${charts}`}
-${shots === '' ? '' : `<h1>Screenshots</h1><div class="shots">${shots}</div>`}
+${body}
 </main>
 </body>
 </html>
@@ -159,17 +165,17 @@ function format(value: number, unit: string): string {
 
 const n = (value: number): string => value.toFixed(1);
 
-function text(value: string): string {
+export function text(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function attr(value: string): string {
+export function attr(value: string): string {
   return text(value).replace(/"/g, '&quot;');
 }
 
 const STYLE = `
-:root { color-scheme: light dark; --fg: #1f2328; --muted: #656d76; --line: #d0d7de; --bg: #fff; }
-@media (prefers-color-scheme: dark) { :root { --fg: #e6edf3; --muted: #8d96a0; --line: #30363d; --bg: #0d1117; } }
+:root { color-scheme: light dark; --fg: #1f2328; --muted: #656d76; --line: #d0d7de; --bg: #fff; --link: #0969da; --accent: #2a6fdb; }
+@media (prefers-color-scheme: dark) { :root { --fg: #e6edf3; --muted: #8d96a0; --line: #30363d; --bg: #0d1117; --link: #4493f8; --accent: #4a8bf0; } }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
 main { max-width: 1040px; margin: 0 auto; padding: 24px; }
 h1 { font-size: 20px; margin: 40px 0 8px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }

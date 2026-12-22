@@ -113,6 +113,7 @@ export {
   relativeSpanPath,
   spanSystem,
   spansToRun,
+  type HandlerTime,
   type SpanRun,
   type SpanRunOptions,
   type SpanSource,

@@ -1257,6 +1257,7 @@ export async function runOnce(args: RunOnceArgs): Promise<RunRecord> {
         ...(serverCpu === undefined ? {} : { serverCpu }),
         ...(queries === undefined ? {} : { queries }),
         ...(spanRun?.calls === undefined ? {} : { serverCalls: spanRun.calls }),
+        ...(spanRun?.handlers === undefined ? {} : { handlers: spanRun.handlers }),
         ...(spanRun === undefined ? {} : { spans: spanSummary(spanRun) }),
       };
     }

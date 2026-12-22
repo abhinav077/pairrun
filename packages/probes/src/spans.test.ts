@@ -189,6 +189,51 @@ describe('spansToRun: queries', () => {
   });
 });
 
+describe('spansToRun: request handlers (D6g)', () => {
+  const request = (start: number, ms: number, attributes: Record<string, SpanValue>): Span =>
+    span(
+      start,
+      { 'http.request.method': 'GET', ...attributes },
+      { kind: SPAN_KIND.server, end: start + ms },
+    );
+
+  it("adds up each route's requests, with the handler's place", () => {
+    const { handlers } = spansToRun(
+      [
+        request(900, 50, { 'http.route': '/notes/{id}' }), // before the run
+        request(1100, 10, { 'http.route': '/notes/{id}' }),
+        request(1200, 30, {
+          'http.route': 'notes/{id}', // Django's, without the first slash
+          'code.file.path': '/home/me/app/store/views.py',
+          'code.line.number': 7,
+          'code.function.name': 'note',
+        }),
+        // Django names no route for the home page.
+        request(1300, 5, { 'http.url': 'http://localhost/?page=2' }),
+        request(1400, 5, { 'url.path': '/files/123' }),
+        request(1500, 5, {}),
+        request(1600, 5, { 'http.route': '/mine' }),
+        { ...request(1700, 5, { 'http.route': '/pairrun' }), scope: PAIRRUN_SCOPE },
+        span(1800, { 'http.route': '/client' }),
+      ],
+      options,
+    );
+    expect(handlers).toEqual([
+      { route: 'GET /', count: 1, ms: 5 },
+      { route: 'GET /files/:id', count: 1, ms: 5 },
+      { route: 'GET /mine', count: 1, ms: 5 },
+      {
+        route: 'GET /notes/{id}',
+        count: 2,
+        ms: 40,
+        source: { file: 'store/views.py', line: 7 },
+        fn: 'note',
+      },
+    ]);
+    expect(spansToRun([], options)).not.toHaveProperty('handlers');
+  });
+});
+
 describe('spansToRun: calls', () => {
   const call = (start: number, url: string, more: Partial<Span> = {}): Span =>
     span(start, { 'http.request.method': 'GET', 'url.full': url }, more);
@@ -233,6 +278,14 @@ describe('spansToRun: calls', () => {
 });
 
 describe('queryShape', () => {
+  it("reads Python drivers' placeholders as values", () => {
+    const shape = (sql: string): string | undefined =>
+      queryShape(span(1, { 'db.statement': sql }), 'postgresql');
+    expect(shape('SELECT a FROM t WHERE b = %s AND c = %(who)s LIMIT 5')).toBe(
+      shape('SELECT a FROM t WHERE b = $1 AND c = $2 LIMIT 5'),
+    );
+  });
+
   it('shapes SQL and other databases', () => {
     const s = (attributes: Record<string, SpanValue>): Span => span(1, attributes);
     expect(queryShape(s({ 'db.statement': "SELECT * FROM t WHERE a = 'x'" }), 'mysql')).toBe(

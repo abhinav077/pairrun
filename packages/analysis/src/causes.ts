@@ -26,6 +26,7 @@ import type {
   CpuProfileSummary,
   ErrorKind,
   FunctionRef,
+  HandlerTime,
   LcpElement,
   LineRanges,
   RunEvidence,
@@ -37,6 +38,7 @@ import type {
 import type { ComparisonAnalysis, TimingResult } from './analyze-comparison.js';
 import { isManifest, type Bump } from './bumps.js';
 import { baseLineOf, type ChangedFile, type PrDiff } from './diff.js';
+import { slowerHandlers } from './handlers.js';
 import type { MemoryResult } from './memory.js';
 import type { Finding } from './network-findings.js';
 import { compareCpu, type ToBase } from './profiles.js';
@@ -61,7 +63,8 @@ export interface Cause {
   readonly line: number;
   readonly label: CauseLabel;
   /** How it was found. */
-  readonly how: 'stack' | 'url' | 'ran' | 'words' | 'package' | 'index' | 'allocation' | 'profile';
+  readonly how:
+    'stack' | 'url' | 'ran' | 'words' | 'package' | 'index' | 'allocation' | 'profile' | 'handler';
   /** The dependency bump it is (F10): the line is the one the bump is tied to. */
   readonly package?: CausePackage;
   /** Where the browser saw it, when that's another line: the frame that sent or threw. */
@@ -102,6 +105,11 @@ export interface FlowEvidence {
     readonly base: readonly CpuProfileSummary[];
     readonly pr: readonly CpuProfileSummary[];
   };
+  /** Each run's request handlers, from the app's own spans (§13 D6g). */
+  readonly handlers?: {
+    readonly base: readonly (readonly HandlerTime[])[];
+    readonly pr: readonly (readonly HandlerTime[])[];
+  };
 }
 
 /** F9 for one flow: what got slower, seen side by side. */
@@ -137,7 +145,7 @@ export interface CauseInput {
 export function attachCauses(given: ComparisonAnalysis, input: CauseInput): ComparisonAnalysis {
   const diagnostics = input.evidence.map(flowDiagnostics);
   const { diff } = input;
-  const analysis = withProfiles(given, input);
+  const analysis = withHandlers(withProfiles(given, input), input);
   if (diff === undefined) return { ...analysis, diagnostics };
   const finder = new CauseFinder(diff, input.appDir ?? '');
   const bumps = new BumpCauses(input.bumps ?? [], diff, input.ignored);
@@ -172,7 +180,7 @@ export function attachCauses(given: ComparisonAnalysis, input: CauseInput): Comp
     );
     return cause === undefined ? finding : { ...finding, cause };
   });
-  const results = analysis.results.map((result) => {
+  const timed = analysis.results.map((result) => {
     if (result.kind !== 'timing') return result;
     if (result.verdict !== 'regression' && result.verdict !== 'warning') return result;
     const cause = decide(
@@ -182,6 +190,18 @@ export function attachCauses(given: ComparisonAnalysis, input: CauseInput): Comp
       undefined,
     );
     return cause === undefined ? result : { ...result, cause };
+  });
+  // A slower page with no line of its own gets the line that made the server slower in its flow.
+  const results = timed.map((result) => {
+    if (result.kind !== 'timing' || result.cause !== undefined) return result;
+    if (!PAGE_METRICS.includes(result.metric)) return result;
+    if (result.verdict !== 'regression' && result.verdict !== 'warning') return result;
+    const server = timed.find(
+      (other) =>
+        other.kind === 'timing' && other.flow === result.flow && other.metric === 'Server CPU',
+    );
+    if (server?.kind !== 'timing' || server.cause?.how !== 'profile') return result;
+    return { ...result, cause: { ...server.cause, label: 'likely' as const } };
   });
   let memory: MemoryResult | undefined = analysis.memory;
   if (memory?.verdict === 'warning') {
@@ -224,11 +244,33 @@ export function attachCauses(given: ComparisonAnalysis, input: CauseInput): Comp
   };
 }
 
-/** The CPU results that are worse in any way: regressions, warnings, unclear but slower. */
-function cpuWorse(result: TimingResult): boolean {
-  if (result.metric !== 'Main-thread CPU' && result.metric !== 'Server CPU') return false;
+const CPU_METRICS: readonly string[] = ['Main-thread CPU', 'Server CPU'];
+/** What the user waits for: a slower server shows in all of them. */
+const PAGE_METRICS: readonly string[] = ['LCP', 'FCP', 'TTFB'];
+/** What a slower request handler shows in (D6g). */
+const HANDLER_METRICS: readonly string[] = [...PAGE_METRICS, 'Server CPU'];
+
+/** Worse in any way: a regression, a warning, or unclear but slower. */
+function worse(result: TimingResult): boolean {
   if (result.verdict === 'regression' || result.verdict === 'warning') return true;
   return result.verdict === 'inconclusive' && result.shift > 0;
+}
+
+/** §13 D6g: each worse page or server time gets the request handlers that got slower. */
+function withHandlers(analysis: ComparisonAnalysis, input: CauseInput): ComparisonAnalysis {
+  const slower = new Map(
+    input.evidence.flatMap(({ flow, handlers }) =>
+      handlers === undefined ? [] : [[flow, slowerHandlers(handlers.base, handlers.pr)] as const],
+    ),
+  );
+  const results = analysis.results.map((result) => {
+    if (result.kind !== 'timing' || !HANDLER_METRICS.includes(result.metric) || !worse(result)) {
+      return result;
+    }
+    const handlers = slower.get(result.flow) ?? [];
+    return handlers.length === 0 ? result : { ...result, handlers };
+  });
+  return { ...analysis, results };
 }
 
 /** §13 F3: each worse CPU result gets the functions that got slower in its flow. */
@@ -243,7 +285,9 @@ function withProfiles(analysis: ComparisonAnalysis, input: CauseInput): Comparis
           return { file, line: changed === undefined ? line : baseLineOf(changed, line) };
         };
   const results = analysis.results.map((result) => {
-    if (result.kind !== 'timing' || !cpuWorse(result)) return result;
+    if (result.kind !== 'timing' || !CPU_METRICS.includes(result.metric) || !worse(result)) {
+      return result;
+    }
     const evidence = byFlow.get(result.flow);
     if (evidence === undefined) return result;
     const profile =
@@ -598,6 +642,14 @@ class CauseFinder {
       );
       if (cause !== undefined) return cause;
     }
+    // §13 D6g: the slower request handlers the app's own spans name.
+    const handlers = (result.handlers ?? []).flatMap(({ file, line, fn }) =>
+      file === undefined || line === undefined ? [] : [[{ file, line, fn: fn ?? '' }]],
+    );
+    if (handlers.length > 0) {
+      const cause = this.fromFunctions(handlers, 'handler');
+      if (cause !== undefined) return cause;
+    }
     if (result.metric === 'TTFB' || result.metric === 'Server CPU') return undefined;
     return this.fromRan(runs, undefined);
   }
@@ -610,7 +662,7 @@ class CauseFinder {
    */
   fromFunctions(
     stacks: readonly (readonly FunctionRef[])[],
-    how: 'allocation' | 'profile',
+    how: 'allocation' | 'profile' | 'handler',
   ): Cause | undefined {
     let calledFrom: Cause | undefined;
     for (const stack of stacks) {
@@ -882,7 +934,9 @@ export function resolveFile(diff: PrDiff, source: string, appDir: string): Chang
 /** The changed line nearest `line`, within `window` lines; a deletion's place if no changed line is. */
 export function changeNear(file: ChangedFile, line: number, window: number): number | undefined {
   let best: number | undefined;
-  for (const candidates of [file.added.map((l) => l.line), file.deletedAt]) {
+  // A blank line says nothing, so it's named only when nothing else was added nearby.
+  const written = file.added.filter((l) => l.text.trim() !== '').map((l) => l.line);
+  for (const candidates of [written, file.added.map((l) => l.line), file.deletedAt]) {
     for (const candidate of candidates) {
       const distance = Math.abs(candidate - line);
       if (distance > window) continue;

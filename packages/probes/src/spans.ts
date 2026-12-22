@@ -77,6 +77,55 @@ export interface SpanRunOptions {
 /** Where a kind of spans came from. */
 export type SpanSource = 'app' | 'pairrun';
 
+/** One route's requests in a run, from the app's SERVER spans (spec §13 D6g). */
+export interface HandlerTime {
+  /** `GET /projects/{id}`. */
+  readonly route: string;
+  readonly count: number;
+  /** All its requests' time together, ms. */
+  readonly ms: number;
+  /** The handler's first line, when the span's code attributes name it. */
+  readonly source?: { readonly file: string; readonly line: number };
+  readonly fn?: string;
+}
+
+/**
+ * A SERVER span's method and path with the ids taken out, for one that names no route: Django
+ * leaves out the home page's, whose route is an empty string.
+ */
+function requestPath(span: Span): string | undefined {
+  const method = first(span.attributes, 'http.request.method', 'http.method') ?? 'GET';
+  const target =
+    first(span.attributes, 'url.path', 'http.target') ??
+    URL.parse(first(span.attributes, 'url.full', 'http.url') ?? '')?.pathname;
+  const key = target?.startsWith('/') === true ? callKey(method, `http://app${target}`) : undefined;
+  return key?.replace(' app/', ' /').slice(0, 200);
+}
+
+/** At most this many routes are kept per run: a route is a template, so an app has few. */
+const MAX_HANDLERS = 200;
+
+function handlersOf(spans: readonly Span[], options: SpanRunOptions): HandlerTime[] {
+  const byRoute = new Map<string, HandlerTime>();
+  for (const span of spans) {
+    if (span.scope === PAIRRUN_SCOPE || span.kind !== SPAN_KIND.server) continue;
+    const route = serverRoute(span, new Map()) ?? requestPath(span);
+    if (route === undefined) continue;
+    const sofar = byRoute.get(route);
+    if (sofar === undefined && byRoute.size >= MAX_HANDLERS) continue;
+    const source = sofar?.source ?? spanSource(span, options)?.frames[0];
+    const fn = sofar?.fn ?? first(span.attributes, 'code.function.name', 'code.function');
+    byRoute.set(route, {
+      route,
+      count: (sofar?.count ?? 0) + 1,
+      ms: (sofar?.ms ?? 0) + Math.max(0, span.end - span.start),
+      ...(source === undefined ? {} : { source: { file: source.file, line: source.line } }),
+      ...(fn === undefined ? {} : { fn: fn.slice(0, 200) }),
+    });
+  }
+  return [...byRoute.values()].sort((a, b) => (a.route < b.route ? -1 : 1));
+}
+
 export interface SpanRun {
   /** The queries from spans, per step; undefined when no database span was in the run. */
   readonly queries?: RunQueries;
@@ -86,6 +135,8 @@ export interface SpanRun {
   readonly systems: Readonly<Record<string, SpanSource>>;
   /** Whose call spans were kept, when there were any. */
   readonly callsFrom?: SpanSource;
+  /** The app's own request handlers (§13 D6g), when it sent spans for its requests. */
+  readonly handlers?: readonly HandlerTime[];
   /** How many spans were in the run's window. */
   readonly spans: number;
 }
@@ -123,7 +174,8 @@ function cleanWord(word: string): string {
 export function queryShape(span: Span, system: string): string | undefined {
   const raw = first(span.attributes, 'db.query.text', 'db.statement');
   if (raw !== undefined && SQL_SYSTEMS.has(system)) {
-    const sql = normalizeSql(raw);
+    // Python drivers' placeholders (`%s`, `%(id)s`) are values, like `?` and `$1`.
+    const sql = normalizeSql(raw.replace(/(?<=[\s(,=<>])%(?:\(\w+\))?s\b/g, '?'));
     return sql === '' || isSessionStatement(sql) ? undefined : sql;
   }
   const operation = first(span.attributes, 'db.operation.name', 'db.operation');
@@ -210,7 +262,8 @@ function serverRoute(span: Span, byId: ReadonlyMap<string, Span>): string | unde
       if (route === undefined) return undefined;
       const method = first(current.attributes, 'http.request.method', 'http.method');
       // A route is a template already (`/notes/{id}`, `/notes/:id`): only a query string goes.
-      const path = route.split('?')[0]?.slice(0, 200) ?? route;
+      // Django's routes have no first slash (`projects/<int:id>`).
+      const path = `/${(route.split('?')[0] ?? route).replace(/^\//, '')}`.slice(0, 200);
       return method === undefined ? path : `${method.toUpperCase()} ${path}`;
     }
     current = current.parentSpanId === undefined ? undefined : byId.get(current.parentSpanId);
@@ -375,6 +428,7 @@ export function spansToRun(spans: readonly Span[], options: SpanRunOptions): Spa
 
   const hasQueries =
     queriesPerMark.some((list) => list.length > 0) || Object.keys(systems).length > 0;
+  const handlers = handlersOf(inRun, options);
   const hasCalls = callsFrom !== undefined;
   const queries: RunQueries | undefined = hasQueries
     ? { steps: perStep(queriesPerMark).map(({ step, list }) => stepQueries(step, list)) }
@@ -405,6 +459,7 @@ export function spansToRun(spans: readonly Span[], options: SpanRunOptions): Spa
     ...(queries === undefined ? {} : { queries }),
     ...(calls === undefined ? {} : { calls }),
     systems,
+    ...(handlers.length === 0 ? {} : { handlers }),
     ...(callsFrom === undefined ? {} : { callsFrom }),
     spans: inRun.length,
   };

@@ -40,7 +40,17 @@ const cause = z.object({
   file: text(),
   line: z.number().int().positive(),
   label: z.enum(['in-diff', 'called-from-diff', 'likely']),
-  how: z.enum(['stack', 'url', 'ran', 'words', 'package', 'index', 'allocation', 'profile']),
+  how: z.enum([
+    'stack',
+    'url',
+    'ran',
+    'words',
+    'package',
+    'index',
+    'allocation',
+    'profile',
+    'handler',
+  ]),
   seen: optional(z.object({ file: text(), line: z.number().int().positive() })),
   package: optional(
     z.object({
@@ -124,6 +134,19 @@ const timingResult = z.object({
   pBetter: z.number(),
   cause: optional(cause),
   profile: optional(cpuProfile),
+  handlers: optional(
+    list(
+      z.object({
+        route: text(300),
+        fn: optional(text(300)),
+        file: optional(text()),
+        line: optional(z.number().int().positive()),
+        base: z.number(),
+        pr: z.number(),
+      }),
+      10,
+    ),
+  ),
 });
 
 const range = z.tuple([z.number(), z.number()]);

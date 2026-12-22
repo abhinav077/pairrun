@@ -359,6 +359,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     ...lcpLines(analysis),
     ...leakLines(analysis),
     ...slowerLines(analysis),
+    ...handlerLines(analysis),
     ...loadLines(analysis),
     ...analysis.links.map(linkLine),
     ...(nothingMeasured(analysis)
@@ -498,15 +499,25 @@ const MAX_CAUSES = 10;
  */
 function causeLines(analysis: ComparisonAnalysis): string[] {
   const entries: { order: number; where: string; what: string; cause: Cause }[] = [];
+  // A slow server shows in several of a flow's times: they share one line when their cause is the same.
+  const timed = new Map<string, { order: number; where: string; what: string; cause: Cause }>();
   for (const result of analysis.results) {
     if (result.kind !== 'timing' || result.cause === undefined) continue;
-    entries.push({
-      order: result.verdict === 'regression' ? 0 : 1,
-      where: result.flow,
-      what: `${result.metric} ${formatChange(result)}`,
-      cause: result.cause,
-    });
+    const { cause } = result;
+    const order = result.verdict === 'regression' ? 0 : 1;
+    const key = [result.flow, cause.file, cause.line, cause.package?.name ?? ''].join('\u0000');
+    const sofar = timed.get(key);
+    if (sofar === undefined) {
+      const what = `${result.metric} ${formatChange(result)}`;
+      timed.set(key, { order, where: result.flow, what, cause });
+    } else {
+      sofar.order = Math.min(sofar.order, order);
+      sofar.what += `, ${result.metric}`;
+      // The most certain of them speaks for all.
+      if (sofar.cause.label === 'likely' && cause.label !== 'likely') sofar.cause = cause;
+    }
   }
+  entries.push(...timed.values());
   for (const finding of analysis.findings) {
     if (finding.cause === undefined) continue;
     const [, label] = FINDING_WORDS[finding.type];
@@ -1063,6 +1074,21 @@ function slowerLines(analysis: ComparisonAnalysis): string[] {
           `🐢 **${escape(result.flow)}** · ${result.metric}: slower: ${functionWords(fn)} ${msWords(fn.base)} → ${msWords(fn.pr)}`,
       );
   });
+}
+
+/** The request handlers that got slower (§13 D6g), each once per flow, however many metrics show it. */
+function handlerLines(analysis: ComparisonAnalysis): string[] {
+  const lines = analysis.results.flatMap((result) => {
+    if (result.kind !== 'timing' || result.handlers === undefined) return [];
+    return result.handlers.map(({ route, fn, file, line, base, pr }) => {
+      const place =
+        file === undefined || line === undefined
+          ? ''
+          : ` (${fn === undefined ? '' : `\`${escapeCode(fn)}\`, `}\`${escapeCode(file)}:${String(line)}\`)`;
+      return `🐢 **${escape(result.flow)}** · slower on the server: \`${escapeCode(route)}\`${place} ${msWords(base)} → ${msWords(pr)}`;
+    });
+  });
+  return [...new Set(lines)];
 }
 
 /** At most this many slower functions are shown under a CPU result. */

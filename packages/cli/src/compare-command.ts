@@ -44,7 +44,7 @@ import {
   type NoiseMetric,
   type ThresholdFloors,
 } from '@pairrun/config';
-import type { CpuProfileSummary, RunQueries, RunServerCalls } from '@pairrun/probes';
+import type { CpuProfileSummary, RunQueries, HandlerTime, RunServerCalls } from '@pairrun/probes';
 import {
   formatComment,
   htmlReport,
@@ -1278,6 +1278,7 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
     readonly queries: { readonly base: RunQueries[]; readonly pr: RunQueries[] };
     readonly calls: { readonly base: RunQueries[]; readonly pr: RunQueries[] };
     readonly serverCpu: { readonly base: CpuProfileSummary[]; readonly pr: CpuProfileSummary[] };
+    readonly handlers: { readonly base: HandlerTime[][]; readonly pr: HandlerTime[][] };
     readonly serverRan: NonNullable<RunRecord['serverCoverage']>['ran'][];
     readonly serverLoaded: Set<string>;
   }
@@ -1285,6 +1286,7 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
   for (const run of runs) {
     const queries = run.failure === undefined ? run.metrics?.queries : undefined;
     const calls = run.failure === undefined ? run.metrics?.serverCalls : undefined;
+    const handlers = run.failure === undefined ? run.metrics?.handlers : undefined;
     const serverProfile = run.failure === undefined ? run.serverProfile : undefined;
     const serverRan =
       run.failure === undefined && run.side === 'pr' ? run.serverCoverage?.ran : undefined;
@@ -1293,6 +1295,7 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
       run.evidence === undefined &&
       queries === undefined &&
       calls === undefined &&
+      handlers === undefined &&
       serverProfile === undefined
     )
       continue;
@@ -1304,6 +1307,7 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
         queries: { base: [], pr: [] },
         calls: { base: [], pr: [] },
         serverCpu: { base: [], pr: [] },
+        handlers: { base: [], pr: [] },
         serverRan: [],
         serverLoaded: new Set(),
       };
@@ -1317,15 +1321,18 @@ export function evidenceByFlow(runs: readonly RunRecord[]): FlowEvidence[] {
     }
     if (queries !== undefined) entry.queries[run.side].push(queries);
     if (calls !== undefined) entry.calls[run.side].push(callsAsQueries(calls));
+    // Not the warm-ups: a first request compiles and connects.
+    if (handlers !== undefined && run.pair >= 0) entry.handlers[run.side].push([...handlers]);
   }
   return [...flows].map(
-    ([flow, { base, pr, queries, calls, serverCpu, serverRan, serverLoaded }]) => ({
+    ([flow, { base, pr, queries, calls, serverCpu, handlers, serverRan, serverLoaded }]) => ({
       flow,
       base,
       pr,
       ...(queries.pr.length === 0 ? {} : { queries }),
       ...(calls.pr.length === 0 ? {} : { calls }),
       ...(serverCpu.pr.length === 0 || serverCpu.base.length === 0 ? {} : { serverCpu }),
+      ...(handlers.pr.length === 0 || handlers.base.length === 0 ? {} : { handlers }),
       ...(serverRan.length === 0 ? {} : { serverRan }),
       ...(serverLoaded.size === 0 ? {} : { serverLoaded: [...serverLoaded].sort() }),
     }),

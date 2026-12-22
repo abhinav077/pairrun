@@ -46,6 +46,7 @@ import {
   type MemorySamples,
 } from './memory.js';
 import { analyzeLoad, type LoadResult, type LoadSamples } from './load.js';
+import type { SlowerHandler } from './handlers.js';
 import { compareLeaks, type CpuComparison } from './profiles.js';
 import { networkFindings, unsettledSteps, type Finding } from './network-findings.js';
 import { callFindings, queryFindings, totalCalls, totalQueries } from './query-findings.js';
@@ -147,6 +148,8 @@ export interface TimingResult {
   readonly cause?: Cause;
   /** Main-thread or Server CPU, worse: the functions that got slower (§13 F3). */
   readonly profile?: CpuComparison;
+  /** The request handlers that got slower, on a worse server or page time (§13 D6g). */
+  readonly handlers?: readonly SlowerHandler[];
 }
 
 /**

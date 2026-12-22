@@ -43,7 +43,7 @@ Fix each line listed, or run `npx pairrun init` to write a new file. Editors tha
 
 **app.start runs a dev server** (warning). `next dev`, `vite`, `nodemon`, `react-scripts start`, `manage.py runserver` and the like serve an unoptimised development build with hot reload running. pairrun would measure something your users never get, and with more noise.
 
-`php artisan serve` counts too: it puts PHP's workers in a process group of their own, so pairrun can't measure their CPU time or pause them ([what to use for Laravel](laravel.md)). So do `bin/dev`, and `rails server` without `RAILS_ENV=production` or `-e production` ([Rails](rails.md)).
+`php artisan serve` counts too: it puts PHP's workers in a process group of their own, so pairrun can't measure their CPU time or pause them ([what to use for Laravel](laravel.md)). So do `bin/dev`, and `rails server` without `RAILS_ENV=production` or `-e production` ([Rails](rails.md)), and `spring-boot:run` and `bootRun` ([Spring Boot](spring.md)).
 
 Start the production build instead: `next start`, `vite preview --port $PORT`, `node server.js`, `gunicorn app.wsgi --bind 0.0.0.0:$PORT`. doctor looks behind `npm start` at the script it runs.
 

@@ -451,6 +451,7 @@ pnpm pairrun compare --base main --pr slow-page --config examples/django-tasks/p
 - [Error codes and exit codes](guide/errors.md)
 - [AI coding agents (MCP)](guide/agents.md)
 - [pairrun, Lighthouse CI and perfgate](guide/comparison.md)
+- [A page with all your results](guide/results-page.md)
 - [Dependabot and Renovate](guide/dependabot.md)
 
 ## Development

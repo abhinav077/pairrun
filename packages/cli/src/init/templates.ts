@@ -19,6 +19,8 @@ export const WARM_STUB_PATH = '.github/workflows/pairrun-warm.yml';
 export const COMMAND_STUB_PATH = '.github/workflows/pairrun-command.yml';
 /** §13 J3b: the stub of the weekly last-release-vs-main check. */
 export const TREND_STUB_PATH = '.github/workflows/pairrun-trend.yml';
+/** Opt-in (§13 G10): the guide has the stub, init doesn't write it, uninstall removes it. */
+export const PAGES_STUB_PATH = '.github/workflows/pairrun-pages.yml';
 /** G17: the badge file the calibration PR updates. */
 export const BADGE_PATH = '.github/pairrun-badge.json';
 

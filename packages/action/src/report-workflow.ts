@@ -148,8 +148,9 @@ export interface CommitStatus {
   readonly description: string;
 }
 
-interface PullRequest {
+export interface PullRequest {
   readonly number: number;
+  readonly title?: string;
   readonly head: { readonly sha: string };
   readonly base: { readonly repo: { readonly full_name: string } };
   readonly labels?: readonly { readonly name?: string }[];
@@ -507,9 +508,10 @@ export async function reportFirstPr(
  * is empty for fork PRs, and `commits/{sha}/pulls` finds nothing for them, so
  * the PR is looked up by its head branch, then its head commit is compared.
  */
-async function findPullRequest(
+export async function findPullRequest(
   api: GithubApi,
   event: WorkflowRunEvent,
+  state: 'open' | 'all' = 'open',
 ): Promise<PullRequest | undefined> {
   const run = event.workflow_run;
   const owner = run.head_repository?.owner.login;
@@ -518,7 +520,7 @@ async function findPullRequest(
   const head = encodeURIComponent(`${owner}:${run.head_branch}`);
   const { json } = await api.request(
     'GET',
-    `/repos/${repo}/pulls?state=open&head=${head}&per_page=100`,
+    `/repos/${repo}/pulls?state=${state}&head=${head}&per_page=100`,
   );
   const pulls = Array.isArray(json) ? (json as PullRequest[]) : [];
   return pulls.find((pr) => pr.head.sha === run.head_sha && pr.base.repo.full_name === repo);

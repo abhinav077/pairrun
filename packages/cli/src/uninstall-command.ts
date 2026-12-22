@@ -16,6 +16,7 @@ import {
   CALIBRATE_STUB_PATH,
   COMMAND_STUB_PATH,
   MEASURE_STUB_PATH,
+  PAGES_STUB_PATH,
   REPORT_STUB_PATH,
   TREND_STUB_PATH,
   WARM_STUB_PATH,
@@ -83,6 +84,7 @@ export async function runUninstall(args: UninstallArgs, io: UninstallIo): Promis
     join(root, WARM_STUB_PATH),
     join(root, COMMAND_STUB_PATH),
     join(root, TREND_STUB_PATH),
+    join(root, PAGES_STUB_PATH),
     join(root, BADGE_PATH),
     resolve(cwd, args.configFile),
   ];

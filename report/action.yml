@@ -42,7 +42,7 @@ inputs:
     description: "The user github-token comments as, when it isn't GitHub's own token: a bot account's name, or my-app[bot] for a GitHub App. pairrun finds its own comment by it."
     default: ''
   step:
-    description: "Empty for the PR report; trend for the weekly release check's tracking issue (§13 J3c), with report-file, base and base-sha."
+    description: "Empty for the PR report; trend for the weekly release check's tracking issue (§13 J3c), with report-file, base and base-sha; pages for the results page on gh-pages (§13 G10), with contents: write."
     default: ''
   report-file:
     description: 'Step trend: report.json from the measure job; empty or missing when it left none.'
@@ -53,6 +53,16 @@ inputs:
   base-sha:
     description: "Step trend: the release's commit."
     default: ''
+
+  pages-folder:
+    description: 'Step pages: the folder on gh-pages. Nothing outside it is written.'
+    default: pairrun
+  pages-keep:
+    description: 'Step pages: how many runs to keep (1 to 1000); older ones are removed.'
+    default: '200'
+  pages-allow-private:
+    description: "Step pages: true to publish from a private repository. GitHub Pages sites are public, except on GitHub Enterprise when you've limited access."
+    default: 'false'
 
 runs:
   using: composite
@@ -118,3 +128,16 @@ runs:
         PAIRRUN_BOT_LOGIN: ${{ inputs.bot-login }}
         PAIRRUN_REPORT_MAIN: ${{ steps.install.outputs.report-main }}
       run: node "$PAIRRUN_REPORT_MAIN" trend
+
+    - name: 'pairrun report: results page'
+      if: inputs.step == 'pages'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PAIRRUN_CONFIG: ${{ inputs.config }}
+        PAIRRUN_PAGES_FOLDER: ${{ inputs.pages-folder }}
+        PAIRRUN_PAGES_KEEP: ${{ inputs.pages-keep }}
+        PAIRRUN_PAGES_ALLOW_PRIVATE: ${{ inputs.pages-allow-private }}
+        PAIRRUN_BOT_LOGIN: ${{ inputs.bot-login }}
+        PAIRRUN_REPORT_MAIN: ${{ steps.install.outputs.report-main }}
+      run: node "$PAIRRUN_REPORT_MAIN" pages

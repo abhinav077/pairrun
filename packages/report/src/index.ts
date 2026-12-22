@@ -59,3 +59,10 @@ export {
   type ReleaseCheck,
   type TimingEntry,
 } from './history.js';
+export {
+  resultsPage,
+  trendSeries,
+  type PageEntry,
+  type ResultsPageInput,
+  type TrendSeries,
+} from './results-page.js';

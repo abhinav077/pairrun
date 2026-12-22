@@ -22,6 +22,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
   addWorktree,
+  branchCommits,
+  exportCommit,
   findRepo,
   git,
   GitError,
@@ -129,6 +131,32 @@ describe('git', () => {
       vi.stubEnv('GIT_DIR', undefined);
       vi.stubEnv('GIT_INDEX_FILE', undefined);
     }
+  });
+});
+
+describe('branchCommits and exportCommit (spec §13 F7)', () => {
+  it("lists a branch's own commits oldest first, a merge as one", async () => {
+    const before = await git(['rev-parse', '--abbrev-ref', 'HEAD'], repo);
+    await git(['switch', '--quiet', '--create', 'long', commits.a], repo);
+    const first = await commit({ 'one.txt': '1\n' }, 'One | with \u00e9 and "quotes"');
+    await git(['merge', '--quiet', '--no-edit', commits.d], repo);
+    const merge = await git(['rev-parse', 'HEAD'], repo);
+    const last = await commit({ 'two.txt': '2\n' }, 'Two');
+    await git(['switch', '--quiet', before], repo);
+    const listed = await branchCommits(repo, commits.d, last);
+    expect(listed.map((c) => c.sha)).toEqual([first, merge, last]);
+    expect(listed[0]?.subject).toBe('One | with \u00e9 and "quotes"');
+    expect(listed[1]?.parents).toEqual([first, commits.d]);
+    await git(['branch', '--quiet', '-D', 'long'], repo);
+  });
+
+  it("writes a commit's files without touching the index or the checkout", async () => {
+    const dir = join(base, 'exported');
+    await exportCommit(repo, commits.c, dir);
+    expect(readFileSync(join(dir, 'feature.txt'), 'utf8')).toBe('C\n');
+    expect(readFileSync(join(dir, 'sub/dir/flow.ts'), 'utf8')).toBe('flow at A\n');
+    expect(existsSync(join(dir, '.git'))).toBe(false);
+    expect(await git(['status', '--porcelain'], repo)).toBe('');
   });
 });
 

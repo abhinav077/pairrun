@@ -134,7 +134,7 @@ function answerText(answer: BisectAnswer, bisection: Bisection): string {
     text += ` Earlier commits had already added ${share(answer, answer.before)}.`;
   }
   if (answer.after !== undefined) {
-    text += ` Later commits added another ${share(answer, answer.after, true)}.`;
+    text += ` Later commits added the rest: ${share(answer, answer.after, true)}.`;
   }
   return text;
 }

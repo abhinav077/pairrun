@@ -154,6 +154,11 @@ describe('parseCommands (G8)', () => {
     ]);
   });
 
+  it('reads bisect, alone on its line', () => {
+    expect(parseCommands('/pairrun bisect')).toEqual([{ name: 'bisect' }]);
+    expect(parseCommands('/pairrun bisect now')[0]?.name).toBe('unknown');
+  });
+
   it('drops a dash or colon before the reason, and cuts a long one', () => {
     expect(parseCommands('/pairrun dismiss lcp — on purpose')).toEqual([
       { name: 'dismiss', target: 'lcp', reason: 'on purpose' },

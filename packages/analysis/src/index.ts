@@ -4,6 +4,7 @@ export {
   analyzeComparison,
   appFailureAnalysis,
   notRunAnalysis,
+  pairedDifferences,
   commonLoadStep,
   crossProbeLink,
   systemName,
@@ -174,3 +175,19 @@ export {
   type LoadSide,
   type SlowerEndpoint,
 } from './load.js';
+export {
+  BISECT_ALPHA,
+  BISECT_CHECKPOINTS,
+  BisectSearch,
+  judgeShift,
+  MAX_BISECT_COMMITS,
+  MAX_UNCLEAR,
+  type BisectAnswer,
+  type BisectCommit,
+  type Bisection,
+  type BisectStep,
+  type BisectTarget,
+  type NothingToBisect,
+  type SkipReason,
+  type StepVerdict,
+} from './bisect.js';

@@ -132,7 +132,7 @@ describe('parseConfig: valid files', () => {
       network: { allow: [], thirdParty: 'block' },
       thresholds: {},
       noise: {},
-      run: { mode: 'full', drafts: false, profile: 'none' },
+      run: { mode: 'full', drafts: false, profile: 'none', bisect: 'on-request' },
       comment: 'changes',
       blocking: false,
       commands: 'write',
@@ -200,7 +200,7 @@ describe('parseConfig: valid files', () => {
       network: { allow: ['fonts.googleapis.com', '*.example.com'], thirdParty: 'block' },
       thresholds: { lcp: 5, cls: 0.05 },
       noise: {},
-      run: { mode: 'full', drafts: false, profile: 'none' },
+      run: { mode: 'full', drafts: false, profile: 'none', bisect: 'on-request' },
       comment: 'changes',
       blocking: true,
       commands: 'write',
@@ -235,7 +235,7 @@ describe('parseConfig: valid files', () => {
       network: { allow: ['fonts.googleapis.com'], thirdParty: 'block' },
       thresholds: { lcp: 5 },
       noise: {},
-      run: { mode: 'full', drafts: false, profile: 'none' },
+      run: { mode: 'full', drafts: false, profile: 'none', bisect: 'on-request' },
       comment: 'changes',
       blocking: false,
       commands: 'write',
@@ -255,7 +255,7 @@ describe('parseConfig: valid files', () => {
       network: { allow: [], thirdParty: 'block' },
       thresholds: {},
       noise: {},
-      run: { mode: 'full', drafts: false, profile: 'none' },
+      run: { mode: 'full', drafts: false, profile: 'none', bisect: 'on-request' },
       comment: 'changes',
       blocking: false,
       commands: 'write',
@@ -298,7 +298,19 @@ describe('parseConfig: valid files', () => {
     expect(config.ignore).toStrictEqual([]);
     expect(config.comment).toBe('never');
     expect(config.artifacts).toStrictEqual({ retentionDays: 7 });
-    expect(config.run).toStrictEqual({ mode: 'full', drafts: true, profile: 'none' });
+    expect(config.run).toStrictEqual({
+      mode: 'full',
+      drafts: true,
+      profile: 'none',
+      bisect: 'on-request',
+    });
+  });
+
+  it('takes run.bisect, and refuses anything but on-request and auto', () => {
+    expect(parseConfig(file(...MINIMAL, 'run: { bisect: auto }')).run.bisect).toBe('auto');
+    expect(() => parseConfig(file(...MINIMAL, 'run: { bisect: always }'))).toThrow(
+      /run\.bisect must be on-request or auto/,
+    );
   });
 });
 

@@ -37,6 +37,15 @@ class Machine {
       );
     }
     this.env['JAVA_HOME'] = join(this.root, `jvm/${String(installed.at(-1))}`);
+    this.env['PAIRRUN_JVM_DIR'] = join(this.root, 'jvm');
+  }
+
+  /** What actions/setup-java does: JAVA_HOME, and JAVA_HOME_23_X64 like the machine's own. */
+  setupJava(version: number): void {
+    const home = this.java(`toolcache/Java_Temurin-Hotspot_jdk/${String(version)}/x64`, version);
+    this.env['RUNNER_TOOL_CACHE'] = join(this.root, 'toolcache');
+    this.env['JAVA_HOME'] = home;
+    this.env[`JAVA_HOME_${String(version)}_${ARCH}`] = home;
   }
 
   /** A Java as far as the script looks. */
@@ -112,7 +121,65 @@ describe('scripts/action-java.sh: the version an app asks for (§13 M35)', () =>
       pom('<java.version>17</java.version><maven.compiler.release>21</maven.compiler.release>'),
       '21',
     ],
-    [pom('<java.version>${jdk}</java.version>'), ''],
+    [pom('<java.version>${jdk}</java.version><jdk>21</jdk>'), '21'],
+    [
+      {
+        'build.gradle.kts':
+          'java { toolchain { languageVersion.set(JavaLanguageVersion.of(libs.versions.java.get().toInt())) } }\n',
+        '../../gradle/libs.versions.toml': '[versions]\njava = "21"\nspring = "4.2.1"\n',
+      },
+      '21',
+    ],
+    [
+      {
+        'build.gradle.kts': 'kotlin { jvmToolchain(libs.versions.jvm.target.get().toInt()) }\n',
+        'gradle/libs.versions.toml': '[versions]\njvm-target = { strictly = "25" }\n',
+      },
+      '25',
+    ],
+    [
+      {
+        'build.gradle':
+          'toolchain { languageVersion = JavaLanguageVersion.of(project.property("java.version")) }\n',
+        'gradle.properties': 'version=3\njava.version = 21\n',
+      },
+      '21',
+    ],
+    [
+      {
+        'build.gradle': 'sourceCompatibility = javaVersion\n',
+        'gradle.properties': 'javaVersion=11\n',
+      },
+      '11',
+    ],
+    [
+      {
+        'build.gradle':
+          'ext {\n  jdk = 21\n}\njava.toolchain.languageVersion = JavaLanguageVersion.of(jdk)\n',
+      },
+      '21',
+    ],
+    [
+      {
+        'build.gradle.kts':
+          'val jdk = JavaVersion.VERSION_21\njava {\n  sourceCompatibility = jdk\n}\n',
+      },
+      '21',
+    ],
+    // A script of the build's own.
+    [
+      {
+        'build.gradle': "plugins { id 'shop.java' }\n",
+        '../../buildSrc/src/main/groovy/shop.java.gradle':
+          'java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }\n',
+      },
+      '21',
+    ],
+    // Named, but not in a file this reads.
+    [pom('<java.version>${jdk}</java.version>'), '?'],
+    [{ 'build.gradle': 'sourceCompatibility = versions.java\n' }, '?'],
+    [{ 'build.gradle.kts': 'jvmToolchain(libs.versions.java.get().toInt())\n' }, '?'],
+    [{ 'build.gradle': 'sourceCompatibility = JavaVersion.current()\n' }, ''],
     [{ 'build.gradle': 'toolchain { languageVersion = JavaLanguageVersion.of(21) }\n' }, '21'],
     [{ 'build.gradle.kts': 'kotlin {\n  jvmToolchain(17)\n}\n' }, '17'],
     [{ 'build.gradle': "sourceCompatibility = '11'\n" }, '11'],
@@ -162,6 +229,27 @@ describe('scripts/action-java.sh: the Java an app gets (§13 M35)', () => {
     expect(said).toContain('the Java 23 that is set up already');
   });
 
+  it.each([
+    ['17', 25],
+    ['17', 21],
+    ['25', 17],
+    ['${jdk}', 21],
+  ])('keeps the one of actions/setup-java: %s with %i', (wanted, version) => {
+    const machine = new Machine(asks(wanted));
+    machine.setupJava(version);
+    const { picked, said, key } = machine.run();
+    expect(picked).toBe('');
+    expect(key).toBe(`key=-java-${String(version)}`);
+    expect(said).toContain(`the Java ${String(version)} that is set up already`);
+  });
+
+  it("keeps the machine's own, and says so, when a version is named that it can't read", () => {
+    const { picked, said, key } = new Machine(asks('${jdk}')).run();
+    expect(picked).toBe('');
+    expect(key).toBe('key=-java-25');
+    expect(said).toContain("names a Java version in a way pairrun can't read");
+  });
+
   it('does nothing for other apps, so their cache keys stay', () => {
     const quiet = (files: Record<string, string>): void => {
       expect(new Machine(files).run()).toEqual({ picked: '', said: '', key: '' });
@@ -172,6 +260,17 @@ describe('scripts/action-java.sh: the Java an app gets (§13 M35)', () => {
       ...asks('21'),
       'pairrun.yml': 'app:\n  start: node java-docs.js # not java -jar\n',
     });
+    // A flow, a folder or a page with the name isn't a command.
+    quiet({
+      ...asks('21'),
+      'pairrun.yml':
+        'app:\n  build: npm ci\n  start: npm start\n  ready: /java\nflows:\n  - url: /docs/java\n  - java.flow.ts\n',
+    });
+    const lines = {
+      'pairrun.yml':
+        'app:\n  build: |\n    npm ci\n    ./gradlew bootJar\n  start: node x.js\nflows:\n  - url: /\n',
+    };
+    expect(new Machine(lines).run().picked).toBe('17');
     const jar = { 'pairrun.yml': 'app:\n  start: PORT=$PORT java -jar app.jar\n' };
     expect(new Machine(jar).run().picked).toBe('17');
   });

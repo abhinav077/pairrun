@@ -115,7 +115,14 @@ export function springApp(
   const foreign = reason !== undefined;
 
   buildNotes(build, dir, hasPackageJson, has, notes);
-  if (!foreign) databaseNotes(database, build, effective, has, notes);
+  if (!foreign) {
+    databaseNotes(database, build, effective, has, notes);
+    if (database.kind !== 'none') {
+      notes.push(
+        "Spring Boot: look at app.start before the first run. pairrun found no other database in the settings, the build or the code, but code can open a connection in a way it doesn't know (guide/spring.md)",
+      );
+    }
+  }
   pageNotes(build, notes);
   if (!tracing) {
     notes.push(

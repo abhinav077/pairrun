@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>My trails</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <nav><a href="/">Trails</a> <a href="/my/trails">My trails</a></nav>
+    <main>
+      <h1>My trails</h1>
+      <ul>
+        <li th:each="trail : ${trails}" th:text="${trail.name}"></li>
+      </ul>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Log in</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <nav><a href="/">Trails</a> <a href="/my/trails">My trails</a></nav>
+    <main>
+      <h1>Log in</h1>
+      <p th:if="${param.error}" role="alert">Wrong email or password.</p>
+      <form th:action="@{/login}" method="post">
+        <p>
+          <label for="username">Email</label>
+          <input id="username" name="username" type="email" autocomplete="username" required />
+        </p>
+        <p>
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required />
+        </p>
+        <button>Log in</button>
+      </form>
+    </main>
+  </body>
+</html>

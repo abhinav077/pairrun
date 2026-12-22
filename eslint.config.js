@@ -10,6 +10,7 @@ export default defineConfig(
       '**/dist/',
       '**/.venv/',
       '**/vendor/',
+      '**/target/',
       '.npm-package/',
       '**/coverage/',
       '**/*.tsbuildinfo',

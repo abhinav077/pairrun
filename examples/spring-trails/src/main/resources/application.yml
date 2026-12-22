@@ -1,0 +1,12 @@
+spring:
+  application:
+    name: trails
+  # The database of docker-compose.db.yml. SPRING_DATASOURCE_URL gives another address.
+  datasource:
+    url: jdbc:postgresql://127.0.0.1:5438/trails
+    username: trails
+    password: trails
+  # Flyway makes the tables when the app starts (db/migration).
+  jpa:
+    hibernate:
+      ddl-auto: validate

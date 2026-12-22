@@ -256,6 +256,19 @@ runs:
       with:
         node-version: 24
 
+    # §13 M34: GitHub's machines have no Bundler on PATH. A Ruby app started with plain commands gets
+    # the Ruby its files name, unless a step of the workflow set one up. Other apps get nothing.
+    - name: 'pairrun: Ruby, for a Ruby app'
+      id: ruby
+      if: steps.refs.outputs.urls != 'true' && inputs.mode != 'combine'
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        MERGE_BASE: ${{ steps.refs.outputs.merge-base }}
+      run: |
+        source "$GITHUB_ACTION_PATH/scripts/action-ruby.sh"
+        pairrun_ruby "$GITHUB_WORKSPACE/$(dirname "$CONFIG")" "$GITHUB_WORKSPACE/$CONFIG" "$MERGE_BASE" >> "$GITHUB_PATH"
+
     # C1: package downloads (pairrun's and the app's), keyed on the lockfiles, and Playwright's browser.
     - if: inputs.cache == 'true' && inputs.mode != 'combine'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -270,12 +283,13 @@ runs:
         restore-keys: |
           pairrun-deps-${{ runner.os }}-
     # C1: base's build, reused while the merge base stays the same (plain commands only).
+    # A Ruby app's key also has its Ruby: the gems in the build only work with the one that installed them.
     - if: inputs.cache == 'true' && steps.refs.outputs.urls != 'true' && inputs.mode != 'combine'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         # Not the commit builds of a bisection: they have an entry of their own (F7h, below).
         path: ~/.cache/pairrun-action/builds/base-*.tar
-        key: pairrun-base-build-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}-${{ hashFiles(inputs.config) }}
+        key: pairrun-base-build-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}-${{ hashFiles(inputs.config) }}${{ steps.ruby.outputs.key }}
     # B6: which files each flow loads, per commit. The merge base's own, or else the newest
     # (pairrun uses it only if its commit is an ancestor of the merge base).
     - if: inputs.cache == 'true' && steps.refs.outputs.urls != 'true' && inputs.mode != 'combine'

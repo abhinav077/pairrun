@@ -22,6 +22,12 @@ describe('missingVariables (§13 A7b)', () => {
     ],
     ['  → at APP_SECRET', ['APP_SECRET']],
     ['MissingAppKeyException: No application encryption key has been specified.', ['APP_KEY']],
+    ["Missing `secret_key_base` for 'production' environment, set this", ['SECRET_KEY_BASE']],
+    [
+      'Missing encryption key to decrypt file with. Ask your team for your master key and write it to config/master.key',
+      ['RAILS_MASTER_KEY'],
+    ],
+    ['KeyError: key not found: "APP_SECRET"', ['APP_SECRET']],
     ['ImproperlyConfigured: Set the SECRET_KEY environment variable', ['SECRET_KEY']],
     ['ZodError: [{ "path": ["APP_SECRET"], "message": "Required" }]', ['APP_SECRET']],
     ['\u001b[31mAPP_SECRET is required\u001b[0m', ['APP_SECRET']],

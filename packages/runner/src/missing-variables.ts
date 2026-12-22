@@ -50,6 +50,13 @@ const LIST_HEADING =
   /(?:env(?:ironment)?\s+)?(?:var(?:iable)?s?|secrets?)\b.*\b(?:missing|not (?:set|defined|provided|found)|required|undefined)\b.*:\s*$|\bmissing\b.*\b(?:env(?:ironment)?\s+)?(?:var(?:iable)?s?|secrets?)\b.*:\s*$/i;
 const LIST_ITEM = new RegExp(`^\\s*(?:[-*•❌✗]\\s*)?["'\`]?(${NAME})["'\`]?\\s*(?:[:(,-].*)?$`);
 
+/** Frameworks' words for a missing key, which name no variable: Laravel's, and Rails' two. */
+const FRAMEWORKS: readonly (readonly [RegExp, string])[] = [
+  [/No application encryption key has been specified/, 'APP_KEY'],
+  [/Missing `secret_key_base` for/, 'SECRET_KEY_BASE'],
+  [/Missing encryption key to decrypt file with/, 'RAILS_MASTER_KEY'],
+];
+
 /** Words in capitals that are never an app's missing setting. */
 const NOT_SETTINGS = new Set([
   'PORT', // pairrun sets it.
@@ -116,9 +123,8 @@ export function missingVariables(
       for (const match of line.matchAll(pattern)) add(match[1]);
     }
   }
-  // Laravel's words for a missing APP_KEY, which name no variable.
-  if (lines.some((text) => text.includes('No application encryption key has been specified'))) {
-    add('APP_KEY');
+  for (const [words, name] of FRAMEWORKS) {
+    if (lines.some((text) => words.test(text))) add(name);
   }
   const text = lines
     .join('\n')

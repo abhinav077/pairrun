@@ -1,0 +1,7 @@
+/.bundle
+/vendor/bundle
+/public/assets
+/log
+/tmp
+/storage
+/config/initializers/zz_pairrun.rb

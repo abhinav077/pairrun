@@ -178,6 +178,19 @@ const UP_TIMEOUT_SEC = 300;
 /** Postgres's port inside its container, unless the service sets PGPORT. */
 const POSTGRES_PORT = 5432;
 
+/**
+ * The app's environment with the address of its database. Rails takes PRIMARY_DATABASE_URL before
+ * DATABASE_URL: one in a developer's shell would lead the app to a real database.
+ */
+export function withDatabase(
+  env: NodeJS.ProcessEnv,
+  urlEnv: string,
+  url: string,
+): NodeJS.ProcessEnv {
+  const primary = 'PRIMARY_DATABASE_URL' in env ? { PRIMARY_DATABASE_URL: url } : {};
+  return { ...env, ...primary, [urlEnv]: url };
+}
+
 export class AppSide {
   readonly side: Side;
   readonly #options: AppSideOptions;
@@ -1073,7 +1086,7 @@ export class AppSide {
   #appEnv(): NodeJS.ProcessEnv {
     const database = this.#options.app.database;
     if (database === undefined || this.#databaseUrl === undefined) return this.#options.env;
-    return { ...this.#options.env, [database.urlEnv]: this.#databaseUrl };
+    return withDatabase(this.#options.env, database.urlEnv, this.#databaseUrl);
   }
 
   #signal(): { readonly signal?: AbortSignal } {

@@ -160,7 +160,7 @@ export function laravelApp(
 // ---------------------------------------------------------------------------
 
 interface Database {
-  /** Laravel's driver name: `pgsql`, `mysql`, `mariadb`, `sqlite`, `sqlsrv`. */
+  /** Laravel's driver name: `pgsql`, `mysql`, `mariadb`, `sqlite`, `sqlsrv`; `unknown` if no file says. */
   readonly kind: string;
   readonly urlEnv: string;
   /** The app's default connection is another one: DB_CONNECTION has to say pgsql. */
@@ -176,12 +176,12 @@ function findDatabase(
   compose: readonly ComposeInfo[],
 ): Database {
   // Laravel 11 and later work without this file: its own has the same connections, and DB_URL.
-  const config = withoutComments(readText(join(dir, 'config/database.php')));
+  const config = readConfig(dir, 'database');
   const fallback =
     /['"]default['"]\s*=>\s*(?:env\(\s*['"]DB_CONNECTION['"]\s*,\s*)?['"](\w+)['"]/.exec(
       config,
     )?.[1];
-  const named = env.get('DB_CONNECTION') ?? fallback ?? 'sqlite';
+  const named = env.get('DB_CONNECTION') ?? fallback ?? 'unknown';
   const block = connectionBlock(config, named);
   const driver = /['"]driver['"]\s*=>\s*['"](\w+)['"]/.exec(block)?.[1] ?? named;
   // The skeleton's .env.example says sqlite, also in apps that run on Postgres.
@@ -189,7 +189,7 @@ function findDatabase(
     compose.some((file) => file.postgres.length > 0) ||
     'ext-pdo_pgsql' in required ||
     'ext-pgsql' in required;
-  const kind = driver === 'sqlite' && postgresAround ? 'pgsql' : driver;
+  const kind = (driver === 'sqlite' || driver === 'unknown') && postgresAround ? 'pgsql' : driver;
   const used = kind === driver ? block : connectionBlock(config, 'pgsql');
   const urlEnv = /['"]url['"]\s*=>\s*env\(\s*['"](\w+)['"]/.exec(used)?.[1];
   return {
@@ -198,6 +198,14 @@ function findDatabase(
     setConnection: kind !== driver,
     noUrl: config !== '' && urlEnv === undefined,
   };
+}
+
+/** A settings file without its comments. Some older apps keep them in app/Config (BookStack does). */
+function readConfig(dir: string, name: string): string {
+  const file = ['config', 'app/Config']
+    .map((folder) => join(dir, folder, `${name}.php`))
+    .find((path) => existsSync(path));
+  return file === undefined ? '' : withoutComments(readText(file));
 }
 
 /** One connection's settings in config/database.php: from its name to the bracket that ends it. */
@@ -215,12 +223,16 @@ function databaseNotes(database: Database, notes: string[]): void {
     }
     if (database.setConnection) {
       notes.push(
-        'Laravel: .env.example says SQLite, but the app has Postgres next to it, so pairrun.yml sets DB_CONNECTION=pgsql. Take that out if the app runs on SQLite',
+        "Laravel: .env.example doesn't say Postgres, but the app has it next to it, so pairrun.yml sets DB_CONNECTION=pgsql. Take that out if the app runs on another database",
       );
     }
   } else if (database.kind === 'sqlite') {
     notes.push(
       "Laravel: the app uses SQLite. pairrun can't put a SQLite file back between runs, so what a flow writes stays for the next run. It counts SQLite queries only from spans (guide/laravel.md)",
+    );
+  } else if (database.kind === 'unknown') {
+    notes.push(
+      "Laravel: pairrun couldn't tell which database the app uses: neither .env.example (DB_CONNECTION) nor config/database.php says. With Postgres, add app.database to pairrun.yml; with MySQL, run the app and its database with Docker Compose (app.compose); SQLite, Laravel's own default, needs nothing (guide/laravel.md)",
     );
   } else {
     notes.push(
@@ -377,9 +389,12 @@ export function allowsPhp(constraint: string | undefined, [major, minor]: Versio
 function tracingProvider(dir: string): 'used' | 'unused' | 'missing' {
   const file = findPhp(dir, 'app').find((path) => readText(path).includes("'code.stacktrace'"));
   if (file === undefined) return 'missing';
-  const loaded = ['bootstrap/providers.php', 'config/app.php', 'bootstrap/app.php']
-    .map((path) => withoutComments(readText(join(dir, path))))
-    .join('\n');
+  const loaded = [
+    ...['bootstrap/providers.php', 'bootstrap/app.php'].map((path) =>
+      withoutComments(readText(join(dir, path))),
+    ),
+    readConfig(dir, 'app'),
+  ].join('\n');
   return loaded.includes(`${basename(file, '.php')}::class`) ? 'used' : 'unused';
 }
 
@@ -395,11 +410,10 @@ function healthRoute(dir: string, env: ReadonlyMap<string, string>): string | un
   const apiPrefix = /\bapiPrefix:\s*['"]\/?([^'"]*)['"]/.exec(bootstrap)?.[1] ?? 'api';
   // Routes in web.php start a session. With sessions in the database (the default since Laravel 11)
   // they fail until the tables are there, and pairrun makes those once the app is ready.
-  const sessions = readText(join(dir, 'config/session.php'));
   const driver =
     env.get('SESSION_DRIVER') ??
     /['"]driver['"]\s*=>\s*(?:env\(\s*['"]SESSION_DRIVER['"]\s*,\s*)?['"](\w+)['"]/.exec(
-      withoutComments(sessions),
+      readConfig(dir, 'session'),
     )?.[1] ??
     'database';
   const paths = [

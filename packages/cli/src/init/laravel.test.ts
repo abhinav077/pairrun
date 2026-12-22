@@ -201,6 +201,28 @@ describe('Laravel (§13 M33)', () => {
     expect(notes(mysql)).not.toContain('counts Postgres queries');
   });
 
+  it('reads settings in app/Config, and says when no file names the database', () => {
+    const host = 'APP_KEY=\nDB_HOST=localhost\n';
+    const bookstack = app({
+      '.env.example': host,
+      'app/Config/database.php': "<?php return ['default' => env('DB_CONNECTION', 'mysql')];",
+    });
+    expect(bookstack).not.toHaveProperty('postgres');
+    expect(notes(bookstack)).toContain('the app uses MySQL');
+    for (const example of [host, 'APP_KEY=\n', undefined]) {
+      const unknown = app({ '.env.example': example });
+      expect(unknown).not.toHaveProperty('postgres');
+      expect(notes(unknown)).toContain("couldn't tell which database");
+      expect(notes(unknown)).not.toContain('the app uses SQLite');
+    }
+    const postgres = app({
+      '.env.example': host,
+      'docker-compose.yml': 'services:\n  db:\n    image: postgres:17\n',
+    });
+    expect(postgres.postgres).toEqual({ urlEnv: 'DB_URL' });
+    expect(postgres.start).toContain('DB_CONNECTION=pgsql');
+  });
+
   it('says when the app also needs Redis', () => {
     const redis = app({ '.env.example': 'SESSION_DRIVER=redis\nCACHE_STORE=redis\n' });
     expect(notes(redis)).toContain('SESSION_DRIVER, CACHE_STORE in .env.example say redis');

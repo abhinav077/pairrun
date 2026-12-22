@@ -85,11 +85,10 @@ jobs:
   # bisection need one. The PR's labels are read here once, so the machines can't disagree.
   plan:
     if: inputs.machines != 1 && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
-    name: plan the machines
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 5
     outputs:
-      machines: ${{ steps.plan.outputs.machines }}
+      strategy: ${{ steps.plan.outputs.strategy }}
       split: ${{ steps.plan.outputs.split }}
     steps:
       - id: plan
@@ -113,21 +112,21 @@ jobs:
           if grep -qxF 'pairrun: bisect' <<< "$labels"; then split=false
           elif [ "$MODE" = quick ] && ! grep -qxF 'pairrun: full' <<< "$labels"; then split=false
           fi
-          if [ "$split" = true ]; then list=$(seq -s, 1 "$MACHINES"); else list=1; fi
           echo "split=$split" >> "$GITHUB_OUTPUT"
-          echo "machines=[$list]" >> "$GITHUB_OUTPUT"
-          echo "pairrun: machines [$list]"
+          if [ "$split" = true ]; then
+            echo "strategy={\"fail-fast\":false,\"matrix\":{\"machine\":[$(seq -s, 1 "$MACHINES")]}}" >> "$GITHUB_OUTPUT"
+            echo "pairrun: $MACHINES machines"
+          else
+            echo 'pairrun: one machine is enough for this run'
+          fi
 
   measure:
     needs: plan
     # Drafts aren't measured; marking one ready is (G1 then says "skipped" until then).
     if: ${{ !cancelled() && needs.plan.result != 'failure' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    # A required check is called "measure": with several machines that's the job that has the result.
-    name: ${{ needs.plan.outputs.split == 'true' && format('machine {0} of {1}', matrix.machine, inputs.machines) || 'measure' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        machine: ${{ fromJSON(needs.plan.outputs.machines || '[1]') }}
+    # One machine: no matrix, and the check is called "measure" as before. Several: "measure (1)"…
+    # (A computed name would show as its raw expression whenever the job is skipped.)
+    strategy: ${{ fromJSON(needs.plan.outputs.strategy || '{"fail-fast":false}') }}
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
@@ -181,7 +180,6 @@ jobs:
   combine:
     needs: [plan, measure]
     if: ${{ !cancelled() && needs.plan.outputs.split == 'true' }}
-    name: ${{ needs.plan.outputs.split == 'true' && 'measure' || 'combine the machines' }}
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 10
     steps:

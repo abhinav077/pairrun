@@ -297,7 +297,7 @@ jobs:
     secrets: inherit
 ```
 
-Each machine builds base and the PR and runs its own pairs, and a last job puts them together, so it's still one comment and one check called `measure`. It's faster, not more accurate, and it costs more: every machine builds the app twice, and the run can't stop early. That's free on public repositories; on a private one, expect up to 4 times the minutes. [How the machines are put together](guide/how-it-measures.md#several-machines).
+Each machine builds base and the PR and runs its own pairs, and a last job puts them together, so it's still one comment and one `pairrun` status. It's faster, not more accurate, and it costs more: every machine builds the app twice, and the run can't stop early. That's free on public repositories; on a private one, expect up to 4 times the minutes. [How the machines are put together](guide/how-it-measures.md#several-machines).
 
 On your laptop: `pairrun warm` does the same for a commit (`--ref main`), and `pairrun compare --all-flows` runs every flow.
 

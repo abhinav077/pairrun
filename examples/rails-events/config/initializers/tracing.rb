@@ -3,9 +3,9 @@
 #
 # It needs no gem. OpenTelemetry's own gems say *what* ran, not *where*; this adds the where, in
 # OpenTelemetry's own attributes (code.stacktrace, code.file.path, code.line.number,
-# code.function.name). pairrun reads them to name the line behind a finding. Where the spans go comes
-# from the environment (OTEL_EXPORTER_OTLP_ENDPOINT): pairrun sets it, and without it this file does
-# nothing.
+# code.function.name). pairrun reads them to name the line behind a finding. It sends them to
+# PAIRRUN_OTEL_URL, a variable only pairrun sets: anywhere else, production too, this file does
+# nothing. With OTEL_SDK_DISABLED=true it does nothing either.
 #
 # For Rails 6.1 and Ruby 3.1 or later, and any database Active Record talks to.
 require "json"
@@ -15,6 +15,8 @@ class Tracing
   # At most this many queries are kept per request, and this many lines per query.
   MAX_QUERIES = 2000
   MAX_LINES = 8
+  # At most this many requests wait to be sent; what comes on top is dropped.
+  MAX_WAITING = 200
   SYSTEMS = {
     "PostgreSQL" => "postgresql", "PostGIS" => "postgresql", "Mysql2" => "mysql", "Trilogy" => "mysql", "SQLite" => "sqlite"
   }.freeze
@@ -24,15 +26,21 @@ class Tracing
 
   class << self
     def endpoint
-      ENV["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"].presence ||
-        ENV["OTEL_EXPORTER_OTLP_ENDPOINT"].presence&.then { |url| "#{url.chomp("/")}/v1/traces" }
+      return if ENV["OTEL_SDK_DISABLED"].to_s.downcase == "true"
+
+      ENV["PAIRRUN_OTEL_URL"].presence&.then { |url| "#{url.chomp("/")}/v1/traces" }
     end
 
-    # The request this thread is answering; nil in a job, a console or a rake task.
-    def current = Thread.current[:tracing_request]
+    # The request being answered; nil in a job, a console or a rake task. Kept where Rails keeps its
+    # own state: `Thread.current[]` would lose it inside an Enumerator, which has a fiber of its own.
+    def current
+      STATE ? STATE[:tracing_request] : Thread.current.thread_variable_get(:tracing_request)
+    end
 
     def current=(request)
-      Thread.current[:tracing_request] = request
+      return STATE[:tracing_request] = request if STATE
+
+      Thread.current.thread_variable_set(:tracing_request, request)
     end
 
     def record(event)
@@ -130,11 +138,16 @@ class Tracing
       # `/events/:id(.:format)`, from Rails 7.1 on. Without it pairrun takes the ids out of the path.
       pattern = http.route_uri_pattern if http.respond_to?(:route_uri_pattern)
       route = "#{http.script_name}#{pattern.delete_suffix("(.:format)")}" if pattern
-      sender << [ {
+      spans = [ {
         "http.request.method" => http.request_method, "url.path" => http.path,
         "http.response.status_code" => status, "http.route" => route,
         **(controller ? handler(controller) : {})
       }.compact, start, now, status, request.queries ]
+      begin
+        sender.push(spans, true)
+      rescue ThreadError
+        nil # Full: whoever receives the spans is too slow or gone.
+      end
     rescue StandardError => error
       failed(error)
     end
@@ -145,7 +158,7 @@ class Tracing
       LOCK.synchronize do
         if @pid != Process.pid
           @pid = Process.pid
-          queue = @queue = Queue.new
+          queue = @queue = SizedQueue.new(MAX_WAITING)
           Thread.new { loop { send_spans(*queue.pop) } }
         end
         @queue
@@ -164,7 +177,7 @@ class Tracing
       spans = queries.map do |query|
         {
           traceId: trace, spanId: SecureRandom.hex(8), parentSpanId: root, kind: 3, # CLIENT
-          name: query.sql[/\w+/] || "query",
+          name: utf8(query.sql)[/\w+/] || "query",
           startTimeUnixNano: query.start.to_s, endTimeUnixNano: query.end.to_s,
           attributes: attributes({
             "db.system.name" => query.system, "db.query.text" => query.sql,
@@ -194,15 +207,20 @@ class Tracing
 
     def attributes(values)
       values.map do |key, value|
-        { key: key, value: value.is_a?(Integer) ? { intValue: value.to_s } : { stringValue: value.to_s.scrub } }
+        { key: key, value: value.is_a?(Integer) ? { intValue: value.to_s } : { stringValue: utf8(value.to_s) } }
       end
     end
+
+    # JSON takes only valid UTF-8, and a query can hold any bytes.
+    def utf8(text) = text.dup.force_encoding(Encoding::UTF_8).scrub
 
     # Nanoseconds since 1970.
     def now = Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)
   end
 
   LOCK = Mutex.new
+  # From Rails 7.0 on.
+  STATE = defined?(ActiveSupport::IsolatedExecutionState) ? ActiveSupport::IsolatedExecutionState : nil
   ROOT = "#{Rails.root}/".freeze
   VIEWS = [ "#{ROOT}app/views/", "#{ROOT}app/components/" ].freeze
   NOT_OURS = %w[vendor/ node_modules/ bin/ tmp/ config.ru].map { |path| "#{ROOT}#{path}" }.freeze

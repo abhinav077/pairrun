@@ -5,18 +5,13 @@
  * and a Lighthouse CI config. Reads files only; runs nothing.
  */
 
-import {
-  closeSync,
-  existsSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readSync,
-  statSync,
-} from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { dirname, join, posix, relative } from 'node:path';
 
 import { parse } from 'yaml';
+
+import { isDirectory, isRecord, listDirs, listFiles, readText } from './files.js';
+import { isLaravel, laravelApp } from './laravel.js';
 
 export type PackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun';
 
@@ -89,9 +84,14 @@ interface PackageJson {
 export function detectProject(dir: string): Detection {
   const notes: string[] = [];
   const json = readJson(join(dir, 'package.json'));
+  const allCompose = findCompose(dir);
+  // A Laravel app's package.json only builds its CSS and scripts (spec §13 M33).
+  const laravel = isLaravel(dir)
+    ? laravelApp(dir, allCompose, json && assetsBuild(dir, json), notes)
+    : undefined;
   // A Django app often has a package.json too, only to build its CSS or scripts.
   const assetsOnly = json !== undefined && isDjangoWithAssets(dir, json);
-  const pkg = assetsOnly ? undefined : json;
+  const pkg = assetsOnly || laravel !== undefined ? undefined : json;
   if (assetsOnly) {
     notes.push(
       'Django: package.json looks like it only builds CSS or scripts. If your pages need them, add its install and build commands to app.build',
@@ -103,13 +103,15 @@ export function detectProject(dir: string): Detection {
     pkg === undefined || packageManager === undefined
       ? {}
       : nodeCommands(dir, pkg, packageManager, framework, notes);
-  const other = pkg === undefined ? otherStacks(dir, notes) : {};
-  const compose = findCompose(dir);
+  const other = laravel?.stack ?? (pkg === undefined ? otherStacks(dir, notes) : {});
+  const compose = laravel?.compose ?? allCompose;
   const playwright = findPlaywright(dir);
   const lhci = findLhci(dir);
-  const health = other.health ?? findHealthPath(dir);
+  const health = laravel === undefined ? (other.health ?? findHealthPath(dir)) : other.health;
   const postgres = pkg === undefined ? other.postgres : findPostgres(dir, pkg);
-  const envExample = exampleVariables(dir).filter((name) => name !== postgres?.urlEnv);
+  const envExample = (laravel?.envExample ?? exampleVariables(dir)).filter(
+    (name) => name !== postgres?.urlEnv,
+  );
   return {
     ...(packageManager === undefined ? {} : { packageManager }),
     ...(framework === undefined ? {} : { framework: framework.name }),
@@ -240,6 +242,29 @@ function installCommand(pm: PackageManager, pkg: PackageJson, lock?: string): st
   return `npx --yes ${pinned(pm, pkg, lock)} install --frozen-lockfile`;
 }
 
+/** Installs and builds a server app's CSS and scripts (Vite, or Laravel Mix); undefined with no build. */
+function assetsBuild(dir: string, pkg: PackageJson): string | undefined {
+  const script = ['build', 'production', 'prod'].find((name) => pkg.scripts?.[name] !== undefined);
+  if (script === undefined) return undefined;
+  const pm = findPackageManager(dir, pkg);
+  const lock = pm === 'pnpm' ? pnpmLockVersion(dir) : undefined;
+  // `npm ci` and `--frozen-lockfile` stop without a lock file, and Laravel's skeleton has none.
+  const install = hasLockFile(dir)
+    ? installCommand(pm, pkg, lock)
+    : installCommand(pm, pkg, lock)
+        .replace('npm ci', 'npm install')
+        .replace(' --frozen-lockfile', '');
+  return `${install} && ${runner(pm, pkg, lock)} ${script}`;
+}
+
+function hasLockFile(dir: string): boolean {
+  const names = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
+  for (let at = dir; ; at = dirname(at)) {
+    if (names.some((name) => existsSync(join(at, name)))) return true;
+    if (existsSync(join(at, '.git')) || dirname(at) === at) return false;
+  }
+}
+
 function pinned(pm: 'pnpm' | 'bun', pkg: PackageJson, lockVersion?: string): string {
   const version = new RegExp(`^${pm}@([\\w.-]+)`).exec(pkg.packageManager ?? '')?.[1];
   if (version !== undefined) return `${pm}@${version}`;
@@ -288,6 +313,8 @@ const DEV_SERVERS: readonly RegExp[] = [
   /\breact-scripts\s+start\b/,
   /\bng\s+serve\b/,
   /\bmanage\.py\s+runserver\b/,
+  // It watches .env, and PHP then gets only some of the environment.
+  /\bartisan\s+serve\b(?!.*--no-reload)|\bartisan\s+dev\b|\boctane:start\b.*--watch\b/,
   /\bflask\s+run\b.*--debug|\bFLASK_DEBUG=1\b/,
 ];
 
@@ -295,7 +322,7 @@ const DEV_SERVERS: readonly RegExp[] = [
 // Other stacks: just enough to suggest a start command
 // ---------------------------------------------------------------------------
 
-type OtherStack = Pick<
+export type OtherStack = Pick<
   Detection,
   'framework' | 'build' | 'start' | 'startFrom' | 'migrate' | 'seed' | 'postgres' | 'health'
 >;
@@ -502,12 +529,6 @@ function seedCommand(dir: string): string | undefined {
     .toSorted()[0];
 }
 
-function listDirs(dir: string): string[] {
-  return readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-    .map((entry) => entry.name);
-}
-
 // ---------------------------------------------------------------------------
 // Docker Compose
 // ---------------------------------------------------------------------------
@@ -649,7 +670,7 @@ function exampleVariables(dir: string): string[] {
 // A health route: the best ready path, since pairrun seeds only after the app answers
 // ---------------------------------------------------------------------------
 
-const HEALTH_PATHS = [
+export const HEALTH_PATHS = [
   '/healthz',
   '/health',
   '/api/health',
@@ -728,14 +749,6 @@ function readStart(path: string): string {
     } finally {
       closeSync(fd);
     }
-  } catch {
-    return '';
-  }
-}
-
-function readText(path: string): string {
-  try {
-    return statSync(path).size > 200_000 ? '' : readFileSync(path, 'utf8');
   } catch {
     return '';
   }
@@ -850,24 +863,4 @@ function readJson(path: string): PackageJson | undefined {
   } catch {
     return undefined;
   }
-}
-
-function listFiles(dir: string): string[] {
-  try {
-    return readdirSync(dir);
-  } catch {
-    return [];
-  }
-}
-
-function isDirectory(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

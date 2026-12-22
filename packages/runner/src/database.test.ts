@@ -278,6 +278,7 @@ describe('jdbcUrl', () => {
     expect(jdbcUrl('postgres://a:b@[::1]:1/d?sslmode=disable')).toBe(
       'jdbc:postgresql://[::1]:1/d?sslmode=disable&user=a&password=b',
     );
+    expect(jdbcUrl(postgresUrl({ ...ACCESS, database: 'a+b' }))).toContain('/a%2Bb?user=');
   });
 });
 

@@ -137,7 +137,9 @@ export function jdbcUrl(url: string): string {
   const [, user = '', password, rest = ''] =
     /^postgres(?:ql)?:\/\/([^:@/]*)(?::([^@/]*))?@(.*)$/.exec(url) ?? [];
   const login = `user=${user}${password === undefined ? '' : `&password=${password}`}`;
-  return `jdbc:postgresql://${rest}${rest.includes('?') ? '&' : '?'}${login}`;
+  // Java's driver reads a `+` in the database's name as a space.
+  const at = rest.replace(/^[^?]*/, (path) => path.replaceAll('+', '%2B'));
+  return `jdbc:postgresql://${at}${rest.includes('?') ? '&' : '?'}${login}`;
 }
 
 /** Whether a variable holds a JDBC address, going by its name. */

@@ -218,6 +218,7 @@ runs:
         {
           echo "base=$base"
           echo "pr=$pr"
+          echo "pr-sha=$(git rev-parse --verify "$pr^{commit}")"
           echo "merge-base=$merge_base"
           echo "mode=$mode"
           echo "self-post=$self_post"
@@ -272,9 +273,9 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/pairrun-action/result/${{ steps.refs.outputs.config-key }}
-        key: pairrun-result-${{ steps.refs.outputs.pr }}-${{ steps.refs.outputs.merge-base }}-${{ steps.refs.outputs.config-key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: pairrun-result-${{ steps.refs.outputs.pr-sha }}-${{ steps.refs.outputs.merge-base }}-${{ steps.refs.outputs.config-key }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
-          pairrun-result-${{ steps.refs.outputs.pr }}-${{ steps.refs.outputs.merge-base }}-${{ steps.refs.outputs.config-key }}-
+          pairrun-result-${{ steps.refs.outputs.pr-sha }}-${{ steps.refs.outputs.merge-base }}-${{ steps.refs.outputs.config-key }}-
     # F7h: the builds of the commits a bisection of this PR measured before.
     - if: inputs.cache == 'true' && inputs.bisect == 'true' && steps.refs.outputs.urls != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -397,7 +398,7 @@ runs:
         echo "pairrun exited with $code"
         # I2b: a result with a regression is kept, in case someone asks to bisect it.
         if [ "$CACHE" = true ] && [ "${URLS:-}" != true ]; then
-          if [ "$code" = 1 ] && [ -f "$RUNNER_TEMP/pairrun-report/report.json" ]; then
+          if [ "$code" = 1 ] && [ "${args[0]}" = compare ] && [ -f "$RUNNER_TEMP/pairrun-report/report.json" ]; then
             mkdir -p "$(dirname "$saved")"
             cp "$RUNNER_TEMP/pairrun-report/report.json" "$saved"
             echo "keep-result=true" >> "$GITHUB_OUTPUT"
@@ -412,7 +413,7 @@ runs:
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/pairrun-action/result/${{ steps.refs.outputs.config-key }}
-        key: pairrun-result-${{ steps.refs.outputs.pr }}-${{ steps.refs.outputs.merge-base }}-${{ steps.refs.outputs.config-key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: pairrun-result-${{ steps.refs.outputs.pr-sha }}-${{ steps.refs.outputs.merge-base }}-${{ steps.refs.outputs.config-key }}-${{ github.run_id }}-${{ github.run_attempt }}
     - if: ${{ !cancelled() && steps.compare.outputs.keep-builds == 'true' }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:

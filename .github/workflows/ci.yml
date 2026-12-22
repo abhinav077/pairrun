@@ -1787,7 +1787,8 @@ jobs:
           jq '.bisection' "$DIR/result.json"
           [ "$OUTCOME" = regression ]
           # The first comment offers it, on a pull request; here only the number of commits is kept.
-          jq --exit-status '.prCommits == 4 and .bisection == null' "$BEFORE/result.json"
+          jq --exit-status '.context.prCommits == 4 and .context.bisection == null' "$BEFORE/report.json"
+          jq --exit-status '.context.bisection.commits == 4' "$DIR/report.json"
           jq --exit-status --arg slow "$SLOW" '
             .mode == "bisect" and .bisection.commits == 4 and (.bisection.steps | length) <= 3
             and (.bisection.answers | length) >= 1

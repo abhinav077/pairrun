@@ -35,6 +35,13 @@ export {
 } from './flow-api.js';
 export { changedLockfiles, changedPaths, prDiff } from './git.js';
 export { matchesAny } from './glob.js';
+export {
+  machineDuties,
+  MAX_MACHINES,
+  pairsPerMachine,
+  parseMachineShare,
+  type MachineShare,
+} from './machine-share.js';
 export { ignorePatterns } from './plan-flows.js';
 export { bisectPlan, type BisectPlan } from './bisect-plan.js';
 export { warm, WARM_RUNS, type WarmOptions, type WarmResult } from './warm.js';

@@ -1889,6 +1889,8 @@ jobs:
             and .stop == null and .memory != null
             and ([.runs[] | select(.kind == "timing") | .pair] | unique | length) == 16
             and ([.runs[] | select(.kind == "diagnostic") | .machine] | unique) == [1]
+            and (reduce (.runs[] | select(.kind == "timing" and .pair % 8 == 0)) as $r
+              ({}; .[$r.machine | tostring] //= $r.side)) == {"1": "base", "2": "pr"}
             and any(.results[]; .metric == "LCP" and .verdict == "regression" and (.cause.file != null))
           ' "$DIR/result.json"
           grep -F '2 machines at once, both runs of a pair always on the same one (8 pairs each' "$DIR/comment.md"

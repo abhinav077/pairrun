@@ -24,6 +24,12 @@ describe('pairOrder', () => {
     const sequence = [0, 1, 2, 3].flatMap((pair) => pairOrder(pair));
     expect(sequence).toEqual(['base', 'pr', 'pr', 'base', 'base', 'pr', 'pr', 'base']);
   });
+
+  it('swaps every pair on a machine that starts with the PR (E11k)', () => {
+    for (const pair of [0, 1, 2, 3]) {
+      expect(pairOrder(pair, 'pr')).toEqual([...pairOrder(pair)].reverse());
+    }
+  });
 });
 
 describe('flowStatus (spec B)', () => {

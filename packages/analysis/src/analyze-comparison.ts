@@ -137,6 +137,11 @@ export interface TimingResult {
   readonly interval: Interval;
   /** Δ on the difference scale: "smallest change this run could catch". */
   readonly delta: number;
+  /**
+   * What the interval had to stay below for a pass, when that's more than Δ: with several
+   * machines, this run's own noise when it's larger than the calibration's (§13 E11l).
+   */
+  readonly passDelta?: number;
   /** Δ's floor on the difference scale: Δ is the larger of it and the noise term (E3). */
   readonly floor?: number;
   /** Set when Δ's noise term came from the repo's calibration (pairrun.yml `noise`), not this run. */
@@ -516,7 +521,10 @@ export function analyzeComparison(
                 (Number.isFinite(analysis.widen) ? analysis.widen : 1),
             }),
       });
-      if (spec.blocking && machines.length === usable.length) {
+      const pooled = machines.length === usable.length;
+      const ownDelta = threshold({ floor, runStandardError: analysis.standardError }).delta;
+      const passDelta = pooled && ownDelta > delta ? { passDelta: ownDelta } : {};
+      if (spec.blocking && pooled) {
         machineTests.push(
           ...compareMachines(pairDifferences(base, pr, spec.scale), machines).map((test) => ({
             ...test,
@@ -524,6 +532,7 @@ export function analyzeComparison(
             metric: spec.name,
             scale: spec.scale,
             floor,
+            widened: analysis.widen > 1,
           })),
         );
       }
@@ -537,6 +546,7 @@ export function analyzeComparison(
           shift: analysis.shift,
           interval: analysis.interval,
           delta,
+          ...passDelta,
         },
         partial: {
           kind: 'timing',
@@ -551,6 +561,7 @@ export function analyzeComparison(
           shift: analysis.shift,
           interval: analysis.interval,
           delta,
+          ...passDelta,
           floor,
           ...(noiseSource === 'calibration' ? { deltaFrom: 'calibration' as const } : {}),
         },

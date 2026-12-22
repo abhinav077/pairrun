@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { machineDuties, pairsPerMachine, parseMachineShare } from './machine-share.js';
+import { firstSide, machineDuties, pairsPerMachine, parseMachineShare } from './machine-share.js';
 
 describe('a machine’s share (E11b)', () => {
   it('reads 2/4', () => {
@@ -15,6 +15,16 @@ describe('a machine’s share (E11b)', () => {
     expect([2, 3, 4].map((of) => pairsPerMachine(24, of))).toEqual([12, 8, 6]);
     expect(pairsPerMachine(2, 4)).toBe(2);
     expect(pairsPerMachine(25, 2)).toBe(14);
+  });
+
+  it('starts every second machine with the PR, and one machine alone with base (E11k)', () => {
+    expect([1, 2, 3, 4].map((index) => firstSide({ index, of: 4 }))).toEqual([
+      'base',
+      'pr',
+      'base',
+      'pr',
+    ]);
+    expect(firstSide(undefined)).toBe('base');
   });
 
   it('gives each duty to exactly one machine', () => {

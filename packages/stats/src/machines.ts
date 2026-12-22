@@ -3,19 +3,23 @@
  * machine, so what a machine does to both sides still cancels. What's left is the chance that
  * the machines disagree about the difference itself. The machine is a block: a one-way
  * analysis of variance splits the pairs' spread into the part within machines and the part
- * between them, and the larger of the two is the noise.
+ * between them. When the part between is larger than chance explains, the machines disagree and
+ * it is the noise; otherwise the pairs count as one machine's.
  */
 
+import { fTestP } from './f-test.js';
 import { normalCdf } from './normal.js';
+import { ALPHA } from './verdict.js';
 
 export interface MachineSpread {
-  /** Standard error of the mean difference, from the larger of the two mean squares. */
+  /** Standard error of the mean difference: from between the machines when they disagree. */
   readonly standardError: number;
   /** Variance of the pairs around their own machine's mean. */
   readonly within: number;
   /**
-   * How much wider the machines' disagreement makes the uncertainty: 1 when they agree,
-   * √(between / within) when they differ by more than their own pairs explain.
+   * How much wider the machines' disagreement makes the uncertainty: √(between / within) when
+   * they differ by more than chance explains (F-test, p < 0.05), otherwise 1. Without the test,
+   * luck alone would widen 4 in 10 results and hide real slowdowns.
    */
   readonly widen: number;
 }
@@ -47,11 +51,10 @@ export function machineSpread(
   }
   const within = inside / freedom;
   const between = across / (groups.size - 1);
-  return {
-    standardError: Math.sqrt(Math.max(within, between) / n),
-    within,
-    widen: between <= within ? 1 : Math.sqrt(between / within),
-  };
+  const disagree = between > within && fTestP(between / within, groups.size - 1, freedom) < ALPHA;
+  return disagree
+    ? { standardError: Math.sqrt(between / n), within, widen: Math.sqrt(between / within) }
+    : { standardError: Math.sqrt((inside + across) / (n - 1) / n), within, widen: 1 };
 }
 
 export interface OddMachineTest {

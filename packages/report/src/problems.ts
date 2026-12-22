@@ -4,7 +4,13 @@
  * (G12) both read them.
  */
 
-import { systemName, type Cause, type ComparisonAnalysis, type Finding } from '@pairrun/analysis';
+import {
+  systemName,
+  type Cause,
+  type ComparisonAnalysis,
+  type Finding,
+  type TimingResult,
+} from '@pairrun/analysis';
 import { logShiftToPercent } from '@pairrun/stats';
 
 export interface Problem {
@@ -200,13 +206,22 @@ export function summaryLine(analysis: ComparisonAnalysis): string {
   }
   const catches = analysis.results.flatMap((r) =>
     r.kind === 'timing' && r.metric === 'LCP'
-      ? [`LCP ${logShiftToPercent(r.delta).toFixed(1)}% in "${r.flow}"`]
+      ? [`LCP ${logShiftToPercent(shownDelta(r)).toFixed(1)}% in "${r.flow}"`]
       : [],
   );
   return [
     ...lines,
     `✅ Pass. Smallest change this run could catch: ${catches.join(', ') || 'see the table above'}.`,
   ].join('\n');
+}
+
+/**
+ * The smallest change the verdict answers for: Δ, or on a ✅ or ❔ the wider margin a pass had
+ * to stay below, when there is one (§13 E11l).
+ */
+export function shownDelta(result: TimingResult): number {
+  const passing = result.verdict === 'pass' || result.verdict === 'inconclusive';
+  return passing ? (result.passDelta ?? result.delta) : result.delta;
 }
 
 /** `+1.0 MB`, `−0.2 MB`, `±0.0 MB`, as the comment writes them. */

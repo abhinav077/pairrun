@@ -28,6 +28,16 @@ export function pairsPerMachine(total: number, of: number): number {
 }
 
 /**
+ * The side that starts a machine's pairs (E11k): base on machines 1 and 3, the PR on 2 and 4.
+ * The run that starts a pair can be a little slower, by an amount that depends on how long the
+ * machine has been running. With the same order everywhere that would add up as if it were the
+ * PR's; half the machines starting with the other side cancels it.
+ */
+export function firstSide(share: MachineShare | undefined): 'base' | 'pr' {
+  return share !== undefined && share.index % 2 === 0 ? 'pr' : 'base';
+}
+
+/**
  * What a machine does besides its pairs (E11b). Machine 1 has the diagnostic runs, and so the
  * coverage file and the load run, which loads the API calls those runs saw. Machine 2 has the
  * memory runs. Without a share, one machine does it all.

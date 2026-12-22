@@ -12,6 +12,8 @@ export interface MachineTest extends OddMachineTest {
   readonly scale: Scale;
   /** The metric's floor, on the difference scale: a smaller disagreement isn't worth a note. */
   readonly floor: number;
+  /** The machines' disagreement widened this metric's interval and Δ (E11d). */
+  readonly widened: boolean;
 }
 
 /**
@@ -38,7 +40,7 @@ export function oddMachineNotes(tests: readonly MachineTest[]): string[] {
       others.length === 2
         ? `The two machines disagree on ${where}: ${words(test.mean)} on machine ${String(test.machine)}, ${words(test.others)} on the other.`
         : `Machine ${String(test.machine)} disagrees with the others on ${where}: ${words(test.mean)} there (${String(test.pairs)} pairs), ${words(test.others)} on the rest.`;
-    return `${what} All pairs are kept, and this metric needed a clearer difference because of it.`;
+    return `${what} All pairs are kept${test.widened ? ', and this metric needed a clearer difference because of it' : ''}.`;
   });
 }
 

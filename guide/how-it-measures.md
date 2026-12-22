@@ -25,7 +25,9 @@ The comment says how many pairs ran and why it stopped ("30 pairs (checked at 20
 With `machines: 2` to `4` in the measure workflow, that many GitHub machines each build both sides and run a share of the pairs (40 in all, 24 on private repositories) at the same time. Both runs of a pair are always on the same machine, so a slow machine slows both sides alike. Then one job puts the pairs together:
 
 - **All pairs are judged once.** The machines can't see each other's results while they run, so there's no early stop.
-- **Machines that disagree make pairrun more careful.** If one machine says "20% slower" and three say "no change", that's a sign the difference comes from the machine. The margin of error and the smallest change pairrun reports both get wider by as much as the machines disagree, so one odd machine can't fail your PR, and can't be quietly averaged into a pass. The comment names it.
+- **Every second machine starts with the PR.** The run that starts a pair can be a little slower, whatever the code. Half the machines start with base and half with the PR, so that cancels out.
+- **Machines that disagree make pairrun more careful.** If one machine says "20% slower" and three say "no change", that's a sign the difference comes from the machine. When the machines differ by more than chance explains, the margin of error and the smallest change pairrun reports both get wider by as much as they disagree, so one odd machine can't fail your PR, and can't be quietly averaged into a pass. The comment names it.
+- **A pass is judged by this run's own noise** when that's larger than your calibration's, because there's no second look with more pairs. The comment shows the change it could have caught. What it takes to fail a PR doesn't change.
 - **A machine that's lost** (GitHub stopped it, or the app didn't start there) is named too, and the others' pairs are used. If the PR's app failed on one machine and ran on the others, the result is inconclusive.
 - Machine 1 also takes the traces and screenshots, and machine 2 runs the memory check.
 

@@ -116,6 +116,25 @@ describe('several machines (E11)', () => {
     );
   });
 
+  it('judges a pass against the run’s own noise when the calibration is quieter (E11l)', () => {
+    const noise = { home: { LCP: 0.001 } };
+    const runs = simulate({ pairs: 40 });
+    const pooled = timing(
+      analyzeComparison(split(runs), { seed: 'test', noise, floors: { LCP: 0.1 } }).results,
+      'LCP',
+    );
+    const own = timing(
+      analyzeComparison(split(runs), { seed: 'test', floors: { LCP: 0.1 } }).results,
+      'LCP',
+    );
+    expect(pooled.passDelta).toBeCloseTo(own.delta, 12);
+    expect(pooled.passDelta).toBeGreaterThan(pooled.delta);
+    // Without a calibration Δ is the run's own noise already, and one machine keeps E3.
+    expect(own).not.toHaveProperty('passDelta');
+    const alone = analyzeComparison(runs, { seed: 'test', noise, floors: { LCP: 0.1 } });
+    expect(timing(alone.results, 'LCP')).not.toHaveProperty('passDelta');
+  });
+
   it('looks for drift on each machine by itself', () => {
     // Machines of different speeds: over all runs in a row that looks like a trend.
     const speeds = split(simulate({ pairs: 40 })).map((run, sequence) => ({

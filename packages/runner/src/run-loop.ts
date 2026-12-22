@@ -238,6 +238,8 @@ export interface ComparisonOptions {
   readonly mode?: RunMode;
   /** Diagnostic runs per side and flow (C11). Default 2, and 0 in quick mode. */
   readonly diagnosticRuns?: number;
+  /** The side that starts the warm-ups and the first pair. Default base (§13 E11k). */
+  readonly firstSide?: Side;
   /** The settle wait that ends every step (spec D2). Tests shorten it. */
   readonly settle?: SettleOptions;
   /** Hosts never blocked, from `network.allow` (C12). */
@@ -419,10 +421,11 @@ const MAX_SCREENSHOTS = 3;
 
 /**
  * The side order for each pair: base first on even pairs, PR first on odd ones,
- * which gives the ABBA sequence base, PR, PR, base, base, PR… (spec C3).
+ * which gives the ABBA sequence base, PR, PR, base, base, PR… (spec C3). With `first` 'pr'
+ * it's the other way round: PR, base, base, PR…
  */
-export function pairOrder(pair: number): readonly [Side, Side] {
-  return pair % 2 === 0 ? ['base', 'pr'] : ['pr', 'base'];
+export function pairOrder(pair: number, first: Side = 'base'): readonly [Side, Side] {
+  return (pair % 2 === 0) === (first === 'base') ? ['base', 'pr'] : ['pr', 'base'];
 }
 
 /** Mutable bookkeeping for one flow while the comparison runs. */
@@ -555,9 +558,9 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
       if ((await run(flow, side, 'warm-up', -1)).failure === undefined) return true;
       return (await run(flow, side, 'warm-up', -1)).failure === undefined;
     };
-    const base = await warmUp('base');
-    const pr = await warmUp('pr');
-    stateOf(flow).status = flowStatus(base, pr);
+    const ran = { base: false, pr: false };
+    for (const side of pairOrder(0, options.firstSide)) ran[side] = await warmUp(side);
+    stateOf(flow).status = flowStatus(ran.base, ran.pr);
   }
   options.replay?.setRecording(false);
 
@@ -593,7 +596,7 @@ async function compare(options: ComparisonOptions, strays: StrayErrors): Promise
         const state = stateOf(flow);
         if (state.status !== 'measured') continue;
         speedChecks.push({ flow: flow.name, pair, ms: speedCheck.run() });
-        for (const side of pairOrder(pair)) {
+        for (const side of pairOrder(pair, options.firstSide)) {
           state.runs[side]++;
           const began = Date.now();
           const record = await run(flow, side, 'timing', pair);

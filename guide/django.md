@@ -1,0 +1,56 @@
+# Django apps
+
+pairrun works with Django, and any other Python server, the same way as with Node: it builds and starts base and the PR, runs your flows on both, and compares. This page is what's different.
+
+`npx pairrun init` recognises a Django app (`manage.py`) and fills in `pairrun.yml`: a `.venv` from your `requirements.txt`, `uv.lock` or `poetry.lock`, gunicorn on `$PORT`, `migrate`, and your seed command if you have one. A complete example is in [`examples/django-tasks`](../examples/django-tasks).
+
+```yaml
+app:
+  build: python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
+  start: .venv/bin/python -m gunicorn config.wsgi --bind 127.0.0.1:$PORT
+  ready: /healthz
+  services: docker-compose.db.yml
+  seed: .venv/bin/python manage.py migrate --noinput && .venv/bin/python manage.py seed
+  database:
+    service: db
+    url_env: DATABASE_URL
+    queries: false # count them from the app's spans, which know the line (below)
+```
+
+- **Start a real server.** `manage.py runserver` is a development server; pairrun would measure something your users never get.
+- **Write `.venv/bin/python -m gunicorn`**, not `.venv/bin/gunicorn`: the scripts in `.venv/bin` hold the folder they were made in, and pairrun may reuse a build in another one.
+- **`ALLOWED_HOSTS`** needs `localhost` and `127.0.0.1`.
+- **`ready`** should be a route that doesn't touch the database, because pairrun seeds after the app answers.
+
+## The line behind a finding
+
+Without any setup, pairrun counts the queries in Postgres's log and finds an N+1. It can't tell which Python line sent them, so the cause is a guess from the words a query shares with your diff.
+
+For the exact line, let the app send OpenTelemetry spans. Add these packages:
+
+```
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+opentelemetry-instrumentation-django
+opentelemetry-instrumentation-psycopg
+```
+
+Copy [`config/tracing.py`](../examples/django-tasks/config/tracing.py) into your app, then:
+
+1. in `wsgi.py`, call `start_tracing()` before `get_wsgi_application()`;
+2. in the settings, add `"config.tracing.ViewLineMiddleware"` at the end of `MIDDLEWARE`;
+3. in `pairrun.yml`, set `app.database.queries: false`, so the queries are counted from the spans.
+
+It does nothing when `OTEL_EXPORTER_OTLP_ENDPOINT` isn't set; pairrun sets it for its own runs. With it:
+
+- an **N+1 query** names the line that sent it;
+- a **slower page** names the view that got slower: "🐢 **list** · slower on the server: `GET /` (`project_list`, `tasks/views.py:7`) 9 ms → 74 ms", and the changed line nearest to it.
+
+Query plans and slower queries (`EXPLAIN`) come from Postgres's log, so they're off with `queries: false`.
+
+## Other frameworks and languages
+
+pairrun reads OpenTelemetry's standard attributes, so the same works elsewhere:
+
+- on a query's span: `code.stacktrace` (your own frames, innermost first), or `code.file.path` and `code.line.number`;
+- on the request's span: `http.route`, and the handler's `code.file.path`, `code.line.number` and `code.function.name`.

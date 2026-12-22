@@ -24,7 +24,7 @@ Commit the new files and open a pull request. The first PR gets a quick result a
 - **Database queries** (Postgres): more queries, N+1 queries and slower queries per step, with the line of your code that sent them (Node apps on `pg`); a query that lost its index shows as a full scan in Postgres's plan.
 - **Server spans** (OpenTelemetry): N+1 queries in other databases (MySQL, SQLite, MongoDB, Redis…) and N+1 calls from your server to other services. Node apps need no setup; apps in other languages send their usual OpenTelemetry traces.
 - **Memory** that grows each time a flow repeats, in the browser and on a Node server, with the function that allocated what stayed and what holds it.
-- **The function that got slower** when CPU time grows, from V8's CPU profiles in the browser and on a Node server.
+- **The function that got slower** when CPU time grows, from V8's CPU profiles in the browser and on a Node server; in other languages, the request handler that got slower, from the app's own OpenTelemetry spans.
 - **Under load** (optional, `load: on`): the API calls your flows' pages made, sent by 8 connections at once, base and PR taking turns. It warns when the PR is slower under load or fails more requests, the kind of problem one user never sees.
 - **The cause:** the changed line behind each problem, from stack traces, source maps and coverage, or the package a dependency update bumped.
 - **The commit** (when you ask): `/pairrun bisect` finds which commit of the PR introduced each regression, by measuring a few of them.
@@ -414,7 +414,7 @@ If every PR already gets a preview deploy, the Action can compare two running co
 
 `allow` lists third-party hosts not to block. For dependency-update PRs, see [Dependabot and Renovate](guide/dependabot.md).
 
-## Example app
+## Example apps
 
 [`examples/shop`](examples/shop) is a small Next.js and Postgres shop with nine performance bugs planted in it, each switched on with an environment variable: a slow image, a layout shift, a slow click, a duplicate request, N+1 queries, a console error, an uncaught error, a memory leak and a third-party script. pairrun's tests and demos run against it; [its README](examples/shop/README.md) explains how to run it and how to see each bug in DevTools.
 
@@ -432,12 +432,22 @@ pnpm pairrun compare --base-url http://localhost:3011 --pr-url http://localhost:
 
 It prints `⛔ LCP regression in "browse"`, and lists the swapped image requests.
 
+Two smaller ones show other back ends, each with an N+1 and a slow page you can plant: [`examples/express-library`](examples/express-library) (Express and Postgres) and [`examples/django-tasks`](examples/django-tasks) (Django and Postgres). With Docker running:
+
+```bash
+git switch -c slow-page
+(cd examples/django-tasks && python3 plant.py slow-handler)
+git commit -am "Rank the projects"
+pnpm pairrun compare --base main --pr slow-page --config examples/django-tasks/pairrun.yml
+```
+
 ## More
 
 - [Getting started](guide/getting-started.md)
 - [How pairrun measures](guide/how-it-measures.md)
 - [Flows: using your Playwright tests](guide/flows.md)
 - [Settings for real apps](guide/real-apps.md)
+- [Django apps](guide/django.md)
 - [Error codes and exit codes](guide/errors.md)
 - [AI coding agents (MCP)](guide/agents.md)
 - [pairrun, Lighthouse CI and perfgate](guide/comparison.md)

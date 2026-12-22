@@ -9,13 +9,14 @@
  */
 
 import {
+  flooredEntries,
   formatComment,
   htmlReport,
   problems,
   resultsPage,
   type PageEntry,
   type ReleaseCheck,
-  type MergedResult,
+  type TimingEntry,
 } from '@pairrun/report';
 
 import { mergedResults, releaseCheck } from './history.js';
@@ -38,6 +39,7 @@ export const PAGES_KEEP = 200;
 const TREND_PRS = 50;
 const MAX_PROBLEMS = 3;
 const MAX_TITLE = 200;
+const MAX_PROBLEM_TEXT = 300;
 const ATTEMPTS = 6;
 
 export interface PagesSettings {
@@ -87,10 +89,10 @@ export async function publishPages(api: GithubApi, settings: PagesSettings): Pro
   }
   const repo = event.repository.full_name;
   const bot = settings.botLogin ?? ACTIONS_BOT;
-  let merged: readonly MergedResult[] = [];
+  let merged: readonly number[] = [];
   let release: ReleaseCheck | undefined;
   try {
-    ({ merged } = await mergedResults(
+    ({ numbers: merged } = await mergedResults(
       api,
       { repo, defaultBranch: event.repository.default_branch, prs: TREND_PRS, bot },
       log,
@@ -111,13 +113,16 @@ export async function publishPages(api: GithubApi, settings: PagesSettings): Pro
       ...(run === undefined ? [] : [run.entry]),
       ...before.filter((e) => e.run !== run?.entry.run),
     ].sort((a, b) => b.date.localeCompare(a.date));
-    const entries = all.slice(0, keep);
+    const entries = withNewestTiming(all.slice(0, keep));
     const files: Record<string, string | null> = {
       [`${folder}/index.html`]: resultsPage({
         repo,
         serverUrl: settings.serverUrl,
         entries,
-        merged,
+        merged: merged.flatMap((pr) => {
+          const timing = entries.find((e) => e.pr === pr && e.timing !== undefined)?.timing;
+          return timing === undefined ? [] : [{ pr, timing }];
+        }),
         ...(release === undefined ? {} : { release }),
       }),
       [path]: `${JSON.stringify({ schema: 1, entries }, null, 1)}\n`,
@@ -129,7 +134,7 @@ export async function publishPages(api: GithubApi, settings: PagesSettings): Pro
         if (head !== undefined && (await api.file(file, head)) !== undefined) files[file] = null;
       }
     }
-    if (run !== undefined && entries.includes(run.entry)) {
+    if (run !== undefined && entries.some((e) => e.run === run.entry.run)) {
       for (const [name, content] of Object.entries(run.files)) {
         files[`${folder}/runs/${String(run.entry.run)}/${name}`] = content;
       }
@@ -144,6 +149,25 @@ export async function publishPages(api: GithubApi, settings: PagesSettings): Pro
     };
   });
   return { kind: run === undefined ? 'rebuilt' : 'added', log };
+}
+
+/**
+ * The trend adds up each merged PR's newest measured run, from this list and not from the PR
+ * comments: a PR with nothing to report has no comment by default, and a sum of only the others
+ * would lean towards "slower" (G10d). Older runs' timings are dropped, to keep the file small.
+ */
+function withNewestTiming(entries: readonly PageEntry[]): PageEntry[] {
+  const seen = new Set<number>();
+  return entries.map((entry) => {
+    if (entry.timing === undefined) return entry;
+    if (!seen.has(entry.pr)) {
+      seen.add(entry.pr);
+      return entry;
+    }
+    const older = { ...entry };
+    delete older.timing;
+    return older;
+  });
 }
 
 /** The run's entry and its two files, or undefined when it doesn't belong on the page. */
@@ -184,6 +208,7 @@ async function newRun(
     return undefined;
   }
   const { analysis } = loaded;
+  const timing = flooredEntries(analysis);
   const config = await readConfig(api, settings.configPath, event.repository.default_branch, log);
   const comment = formatComment(analysis, {
     ...loaded.context,
@@ -212,16 +237,19 @@ async function newRun(
     entry: {
       run: run.id,
       pr: pr.number,
-      title: (pr.title ?? '').slice(0, MAX_TITLE),
+      title: cut(pr.title ?? '', MAX_TITLE),
       sha: run.head_sha,
       date: settings.now.toISOString(),
       outcome: analysis.notRun === undefined ? analysis.outcome : 'not-run',
       regressions: found.filter((p) => p.verdict === 'regression').length,
       warnings: found.filter((p) => p.verdict === 'warning').length,
       problems: [
-        ...found.slice(0, MAX_PROBLEMS).map((p) => p.text),
+        ...found
+          .slice(0, MAX_PROBLEMS)
+          .map((p) => cut(p.text.trim().split('\n')[0] ?? '', MAX_PROBLEM_TEXT)),
         ...(found.length > MAX_PROBLEMS ? [`and ${String(found.length - MAX_PROBLEMS)} more`] : []),
       ],
+      ...(timing.length === 0 ? {} : { timing }),
     },
     files: {
       'index.html': htmlReport({
@@ -233,6 +261,12 @@ async function newRun(
       'report.json': `${JSON.stringify(report)}\n`,
     },
   };
+}
+
+/** The first `max` characters, never half of an emoji. */
+function cut(text: string, max: number): string {
+  const characters = Array.from(text);
+  return characters.length <= max ? text : `${characters.slice(0, max - 1).join('')}…`;
 }
 
 /** A folder below the site's top: other files on the branch are never written. */
@@ -256,7 +290,7 @@ export function parseEntries(json: string | undefined, path: string): PageEntry[
   }
   if (!Array.isArray(entries) || !entries.every(isEntry)) {
     throw new Error(
-      `${path} on ${PAGES_BRANCH} isn't one pairrun wrote. Fix it, or delete it to start over`,
+      `${path} on ${PAGES_BRANCH} isn't one pairrun wrote. Fix it, or delete its whole folder to start over`,
     );
   }
   return entries;
@@ -271,7 +305,18 @@ function isEntry(value: unknown): value is PageEntry {
     [e['title'], e['sha'], e['date']].every((x) => typeof x === 'string') &&
     ['pass', 'regression', 'inconclusive', 'not-run'].includes(e['outcome'] as string) &&
     Array.isArray(e['problems']) &&
-    e['problems'].every((x) => typeof x === 'string')
+    e['problems'].every((x) => typeof x === 'string') &&
+    (e['timing'] === undefined || (Array.isArray(e['timing']) && e['timing'].every(isTiming)))
+  );
+}
+
+function isTiming(value: unknown): value is TimingEntry {
+  if (typeof value !== 'object' || value === null) return false;
+  const t = value as Record<string, unknown>;
+  return (
+    typeof t['f'] === 'string' &&
+    typeof t['m'] === 'string' &&
+    [t['s'], t['lo'], t['hi'], t['fl'] ?? 0].every(Number.isFinite)
   );
 }
 

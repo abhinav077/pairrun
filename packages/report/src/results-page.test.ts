@@ -68,6 +68,18 @@ describe('the results page (§13 G10d)', () => {
     expect(html).toContain("default-src 'none'");
   });
 
+  it("calls it creep only when the sum also reaches the metric's floor (H3)", () => {
+    const small = (pr: number, fl?: number): MergedResult => ({
+      pr,
+      timing: [{ f: 'browse', m: 'LCP', s: 0.02, lo: 0.015, hi: 0.025, ...(fl && { fl }) }],
+    });
+    const html = (fl?: number): string =>
+      resultsPage({ ...site, merged: [3, 2, 1].map((pr) => small(pr, fl)) });
+    expect(html(0.1)).not.toContain('📈 <strong>');
+    expect(html(0.05)).toContain('📈 <strong>');
+    expect(html(0.05)).toContain('probably got slower');
+  });
+
   it('adds the merged PRs up, oldest first, from 3 on', () => {
     const history = [merged(12, 0.03), merged(11, 0.02), merged(10, 0.01)];
     expect(trendSeries(history.slice(1))).toEqual([]);

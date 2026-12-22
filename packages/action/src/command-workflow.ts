@@ -10,16 +10,32 @@
  *   comment and the status change at once (the report reads every command);
  * - `run full`: adds the label `pairrun: full`, which the measure workflow
  *   reads, and re-runs the newest measure run (cancelling a running one first);
+ * - `bisect`: when the newest result has a ⛔ to look for, adds the label
+ *   `pairrun: bisect`, which the measure workflow reads, and re-runs that run
+ *   (§13 G8e); otherwise says why not, and starts nothing;
  * - `help`: the list of commands.
  */
 
-import { commandHelp, parseCommands, targets, type Command } from '@pairrun/report';
+import type { NothingToBisect } from '@pairrun/analysis';
+import {
+  bisectTargets,
+  commandHelp,
+  nothingToBisect,
+  parseCommands,
+  targets,
+  type Command,
+} from '@pairrun/report';
 
 import { REPORT_ARTIFACT } from './report-file.js';
 import {
+  BISECT_LABEL,
   hasAccess,
   isBot,
+  listFiles,
+  loadReport,
+  pairrunFilesChanged,
   readConfig,
+  removeLabel,
   runReport,
   type GithubApi,
   type IssueComment,
@@ -136,6 +152,7 @@ export async function runCommands(
       c.name === 'dismiss' || c.name === 'undismiss',
   );
   const runFull = commands.some((c) => c.name === 'run-full');
+  const bisect = commands.some((c) => c.name === 'bisect');
   if (wantsHelp) {
     const what =
       unknown.length === 0
@@ -181,9 +198,14 @@ export async function runCommands(
   if (runFull) {
     await react('rocket');
     replies.push(await rerunFull(api, repo, event.issue.number, runs, settings, log));
+    if (bisect) replies.push('Ask for `/pairrun bisect` again when that result is there.');
+  } else if (bisect) {
+    const answer = await startBisect(api, repo, event.issue.number, runs, settings, log);
+    await react(answer.started ? 'rocket' : 'confused');
+    replies.push(`@${login} ${answer.reply}`);
   }
   if (unknown.length > 0) await react('confused');
-  else if (wantsHelp && dismissals.length === 0 && !runFull) await react('+1');
+  else if (wantsHelp && dismissals.length === 0 && !runFull && !bisect) await react('+1');
   return finish('done');
 }
 
@@ -271,4 +293,73 @@ async function rerunFull(
   }
   const url = newest.html_url ?? `${settings.serverUrl}/${repo}/actions/runs/${String(newest.id)}`;
   return `Measuring again with every flow, in full mode: [the run](${url}). pairrun's comment updates when it's done. ${keep}`;
+}
+
+/**
+ * `/pairrun bisect` (§13 G8e): nothing is started unless there's a ⛔ to look for in the newest
+ * result, so a command that can't answer never costs a private repository minutes.
+ */
+async function startBisect(
+  api: GithubApi,
+  repo: string,
+  pr: number,
+  runs: readonly MeasureRun[],
+  settings: CommandSettings,
+  log: string[],
+): Promise<{ readonly started: boolean; readonly reply: string }> {
+  const no = (reply: string) => ({ started: false, reply });
+  const newest = runs[0];
+  if (newest === undefined) {
+    return no('pairrun has no result for this commit yet, so there is nothing to bisect.');
+  }
+  if (newest.status !== 'completed') {
+    return no('pairrun is still measuring this commit. Ask again when its result is there.');
+  }
+  const { run } = newest;
+  const touched = pairrunFilesChanged(
+    await listFiles(api, repo, pr),
+    run.path,
+    settings.configPath,
+  );
+  if (touched.length > 0) {
+    return no("this PR changes pairrun's own workflow or settings, so it isn't bisected.");
+  }
+  const loaded = await loadReport(api, repo, run.id, log);
+  if (!loaded.ok) return no("pairrun's newest run has no result to bisect.");
+  const { analysis, context, configFrom } = loaded;
+  let nothing: NothingToBisect | undefined;
+  if (analysis.appFailure !== undefined) nothing = 'app-failed';
+  else if (bisectTargets(analysis).length === 0) nothing = 'no-regression';
+  else if (configFrom === 'pr' || context.guess !== undefined) nothing = 'setup';
+  else if (context.prCommits === 1) nothing = 'one-commit';
+  if (nothing !== undefined) return no(`nothing to bisect: ${nothingToBisect(nothing)}.`);
+
+  await api.request('POST', `/repos/${repo}/issues/${String(pr)}/labels`, {
+    labels: [BISECT_LABEL],
+  });
+  try {
+    await api.request('POST', `/repos/${repo}/actions/runs/${String(run.id)}/rerun`);
+  } catch (error) {
+    log.push(`Re-run failed: ${String(error).replace(/[\r\n]+/g, ' ')}`);
+    // Left on, the label would bisect the next push instead.
+    await removeLabel(api, repo, pr, BISECT_LABEL).catch((e: unknown) => {
+      log.push(`Couldn't take the label off: ${String(e)}`);
+    });
+    return no(
+      "pairrun couldn't start the bisection (GitHub said no; runs older than 30 days can't be re-run). Push a commit, then ask again.",
+    );
+  }
+  const url = run.html_url ?? `${settings.serverUrl}/${repo}/actions/runs/${String(run.id)}`;
+  const commits = context.prCommits;
+  const many =
+    commits === undefined
+      ? "a few of this PR's commits"
+      : `about ${String(Math.ceil(Math.log2(commits)))} of this PR's ${String(commits)} commits`;
+  const cost = settings.event.repository.private
+    ? ' This repository is private, so the minutes count towards its plan.'
+    : '';
+  return {
+    started: true,
+    reply: `looking for the commit: measuring ${many} in [the run](${url}). pairrun's comment names it when it's done.${cost}`,
+  };
 }

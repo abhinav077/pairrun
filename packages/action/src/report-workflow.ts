@@ -61,6 +61,11 @@ export function botLogin(text: string | undefined): string | undefined {
   }
   return login;
 }
+/**
+ * The label `/pairrun bisect` adds and the measure workflow reads (§13 G8e). The report takes it
+ * off again once the bisection is there, so later pushes aren't bisected.
+ */
+export const BISECT_LABEL = 'pairrun: bisect';
 /** At most this many pages of a PR's files (100 each): GitHub lists at most 3,000. */
 const MAX_FILE_PAGES = 30;
 
@@ -104,7 +109,11 @@ export interface ApiResponse {
 
 /** GitHub's REST API, as the report uses it. Paths start with `/repos/…`. */
 export interface GithubApi {
-  request(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<ApiResponse>;
+  request(
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    path: string,
+    body?: unknown,
+  ): Promise<ApiResponse>;
   /** The file at `path` on `ref`, or undefined if there's none. */
   file(path: string, ref: string): Promise<string | undefined>;
   /** An artifact's zip, refused above `maxBytes`. */
@@ -143,6 +152,7 @@ interface PullRequest {
   readonly number: number;
   readonly head: { readonly sha: string };
   readonly base: { readonly repo: { readonly full_name: string } };
+  readonly labels?: readonly { readonly name?: string }[];
 }
 
 // --- the report --------------------------------------------------------------
@@ -177,6 +187,15 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
   };
   const config = await readConfig(api, settings.configPath, event.repository.default_branch, log);
   const comments = new Comments(api, repo, pr.number, settings.botLogin ?? ACTIONS_BOT);
+  const bisectDone = async (): Promise<void> => {
+    if (pr.labels?.some((l) => l.name === BISECT_LABEL) !== true) return;
+    try {
+      await removeLabel(api, repo, pr.number, BISECT_LABEL);
+      log.push(`Took the label "${BISECT_LABEL}" off.`);
+    } catch (error) {
+      log.push(`Couldn't take the label "${BISECT_LABEL}" off: ${String(error)}`);
+    }
+  };
   const done = (
     kind: ReportOutcome['kind'],
     status: CommitStatus,
@@ -205,6 +224,7 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
   if (addsConfig) log.push(`The PR adds ${settings.configPath}: reported as a setup PR.`);
   if (touched.length > 0 && !addsConfig) {
     log.push(`Not trusted: the PR changes ${touched.join(', ')}.`);
+    await bisectDone();
     const comment =
       config.comment === 'never'
         ? 'none'
@@ -217,6 +237,8 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
   }
 
   const loaded = await loadReport(api, repo, run.id, log);
+  // A result without a bisection was measured before the label: the next run still needs it.
+  if (!loaded.ok || loaded.context.bisection !== undefined) await bisectDone();
   if (!loaded.ok) {
     // §13 A7b: an error whoever set pairrun up can fix is worth a comment of its own.
     const comment =
@@ -308,6 +330,19 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
       .filter((p) => p.key !== 'app')
       .map((p) => ({ key: p.key, kind: p.kind })),
   };
+}
+
+/** Takes a label off a PR. */
+export async function removeLabel(
+  api: GithubApi,
+  repo: string,
+  pr: number,
+  label: string,
+): Promise<void> {
+  await api.request(
+    'DELETE',
+    `/repos/${repo}/issues/${String(pr)}/labels/${encodeURIComponent(label)}`,
+  );
 }
 
 // --- comment commands (§13 G7b, G8b) ------------------------------------------------
@@ -498,7 +533,7 @@ async function stillAt(api: GithubApi, repo: string, pr: number, sha: string): P
 // --- the trust check (G14) ---------------------------------------------------
 
 /** The PR's changed files, with their patches (G9). */
-async function listFiles(api: GithubApi, repo: string, pr: number): Promise<PrFile[]> {
+export async function listFiles(api: GithubApi, repo: string, pr: number): Promise<PrFile[]> {
   const all: PrFile[] = [];
   for (let page = 1; page <= MAX_FILE_PAGES; page++) {
     const { json } = await api.request(
@@ -524,7 +559,7 @@ async function listFiles(api: GithubApi, repo: string, pr: number): Promise<PrFi
 }
 
 /** pairrun's files the PR changes: its workflows, the measure workflow, and pairrun.yml. */
-function pairrunFilesChanged(
+export function pairrunFilesChanged(
   files: readonly PrFile[],
   measureWorkflow: string,
   configPath: string,
@@ -599,7 +634,12 @@ export async function readConfig(
 // --- report.json (I6, I11) -----------------------------------------------------
 
 type LoadedReport =
-  | { readonly ok: true; readonly analysis: ComparisonAnalysis; readonly context: CommentContext }
+  | {
+      readonly ok: true;
+      readonly analysis: ComparisonAnalysis;
+      readonly context: CommentContext;
+      readonly configFrom?: 'base' | 'pr';
+    }
   | {
       readonly ok: false;
       readonly kind: 'refused' | 'error';
@@ -607,7 +647,7 @@ type LoadedReport =
       readonly setup?: SetupHelp;
     };
 
-async function loadReport(
+export async function loadReport(
   api: GithubApi,
   repo: string,
   runId: number,
@@ -661,7 +701,8 @@ async function loadReport(
       ...(parsed.report.setup === undefined ? {} : { setup: parsed.report.setup }),
     };
   }
-  return { ok: true, analysis: parsed.report.analysis, context: parsed.report.context };
+  const { analysis, context, configFrom } = parsed.report;
+  return { ok: true, analysis, context, ...(configFrom === undefined ? {} : { configFrom }) };
 }
 
 /** An artifact bigger than the report reads. */

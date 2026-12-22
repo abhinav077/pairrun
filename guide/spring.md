@@ -38,15 +38,15 @@ Many apps change their tables as soon as they start: Flyway and Liquibase do, `d
 What it looks at:
 
 - **settings:** every `application*` and `bootstrap*` file, the files these import (with their `-profile` variants), and those your code names with `@PropertySource`;
-- **the build:** dependencies, plugins, version catalogs and scripts in the repository. It doesn't run Maven or Gradle, and it stops at a dependency or plugin it can't look up;
-- **the code:** a `DataSource` or connection of its own, Flyway or Liquibase set up in code, default settings (`setDefaultProperties`), and starting `psql` and the like.
+- **the build:** dependencies, plugins, version catalogs and scripts in the repository. It doesn't run Maven or Gradle, and it stops at a dependency whose name it can't work out. It can't see what a library does: it stops at libraries with your app's own group, and at public ones known to bring settings or connections. **A library it doesn't know passes**, so check those yourself;
+- **the code:** a `DataSource` or connection of its own, Flyway or Liquibase set up in code, default settings (`setDefaultProperties`), a prefix for its variables (`setEnvironmentPrefix`), and starting `psql` and the like.
 
 What it finds, and what to do:
 
 - **A second database, or a `DataSource` your code makes itself.** Give each address a variable, and set it in `app.start` to a database that pairrun starts, for example the same one: `REPORTS_URL="${SPRING_DATASOURCE_URL:?}"`.
 - **Settings from a config server, a secrets service or a file outside the repository.** Turn that off in `app.start`, for example with `SPRING_CLOUD_CONFIG_ENABLED=false`, and check that nothing else names an address.
 - **Redis, MongoDB, Kafka and others.** Add them to the Compose file in `services`, and set their addresses in `app.start`.
-- **A library, Gradle plugin or parent `pom.xml` of your company's, or one pairrun doesn't know.** It isn't in the repository, so pairrun can't read it. If it sets up no database, nothing has to change.
+- **A library or parent `pom.xml` of your company's, or a Gradle plugin pairrun doesn't know.** It isn't in the repository, so pairrun can't read it. If it sets up no database, nothing has to change.
 - **MySQL, MariaDB, SQL Server, Oracle.** With plain commands pairrun starts only Postgres. Use Docker Compose (below).
 
 Then write `app.start` yourself; the message has the command to begin with. Keep the `:?` and `unset`.

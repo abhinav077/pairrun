@@ -514,6 +514,35 @@ describe('a Spring Boot app stays away from other databases (§13 M35)', () => {
         'class C { void a() { new SpringApplicationBuilder(C.class).properties("spring.flyway.url=${LIVE}").run(); } }',
       ),
     ],
+    // The app then reads TRAILS_SPRING_DATASOURCE_URL, and none of the variables pairrun gives it.
+    [
+      'a prefix for its variables',
+      java(
+        'class C { static void main(String[] a) { app.setEnvironmentPrefix("trails"); app.run(a); } }',
+      ),
+    ],
+    [
+      'a prefix for its variables, in a builder',
+      java('class C { Object a() { return builder.environmentPrefix("trails").run(); } }'),
+    ],
+    [
+      'a prefix for its variables, in Kotlin',
+      {
+        'src/main/kotlin/C.kt': 'fun main() { runApplication<A> { environmentPrefix = "trails" } }',
+      },
+    ],
+    [
+      'a pool made from other settings',
+      java('class C { Object a() { return binder.bind("two", HikariDataSource.class).get(); } }'),
+    ],
+    [
+      "a database's driver used directly",
+      java('class C { void a(java.sql.Driver d) { d.connect(System.getenv("LIVE"), null); } }'),
+    ],
+    [
+      'a database change that runs a program',
+      { 'src/main/resources/db/migration/V2__copy.sql': "COPY trails TO PROGRAM 'psql -h live';" },
+    ],
     [
       "a change to Flyway's settings",
       java(

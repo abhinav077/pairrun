@@ -1,0 +1,8 @@
+{% extends "base.html" %} {% block title %}Projects{% endblock %} {% block main %}
+<h1>Projects</h1>
+<ul>
+  {% for project in projects %}
+  <li><a href="/projects/{{ project.id }}">{{ project.name }}</a>, {{ project.team }}</li>
+  {% endfor %}
+</ul>
+{% endblock %}

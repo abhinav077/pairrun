@@ -1,0 +1,23 @@
+# pairrun's settings for the tasks app (spec §13 M29): Django and Postgres, with plain commands.
+#
+#   pairrun compare --base main --pr my-branch --config examples/django-tasks/pairrun.yml
+#
+# The app sends OpenTelemetry spans (config/tracing.py), and pairrun points them at itself.
+version: 1
+app:
+  build: python3 -m venv .venv && .venv/bin/python -m pip install --quiet --disable-pip-version-check -r requirements.txt
+  start: .venv/bin/python -m gunicorn config.wsgi --bind 127.0.0.1:$PORT --workers 2
+  ready: /healthz
+  services: docker-compose.db.yml
+  seed: .venv/bin/python manage.py migrate --noinput && .venv/bin/python manage.py seed
+  database:
+    service: db
+    url_env: DATABASE_URL
+    # Count the queries from the app's spans, not from Postgres's log: only the spans know
+    # which line of the app sent each one.
+    queries: false
+flows:
+  - list.flow.ts
+  - account.flow.ts
+auth:
+  setup: login.setup.ts

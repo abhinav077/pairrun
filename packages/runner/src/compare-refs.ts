@@ -39,7 +39,7 @@ import {
   type Stage,
 } from './app-side.js';
 import { browserControlScript } from './browser-controls.js';
-import { baseBuildFile, restoreBuild, saveBuild } from './build-cache.js';
+import { baseBuildFile, commitBuildFile, restoreBuild, saveBuild } from './build-cache.js';
 import { launchBrowser } from './browser.js';
 import { Cleanup } from './cleanup.js';
 import { ComposeProject } from './compose.js';
@@ -47,6 +47,7 @@ import { withStepRecorder, type Flow, type StorageState } from './flow-api.js';
 import {
   addWorktree,
   changedLockfiles,
+  exportCommit,
   filesAtCommit,
   findRepo,
   mergeBase,
@@ -217,7 +218,25 @@ export interface CompareRefsOptions {
   readonly guess?: (input: GuessInput) => Promise<GuessedSetup>;
   /** Called with the guess before anything is built, so a failure later can show it. */
   readonly onGuess?: (guess: GuessedSetup) => void;
+  /** This comparison is one step of a bisection: `pr` is one of a PR's commits (spec §13 F7d). */
+  readonly bisect?: BisectStepOptions;
 }
+
+/**
+ * What a bisection's step keeps fixed (F7d): the settings and flows of the result it explains,
+ * whatever the commit measured has. It runs only the named flows, without diagnostic, memory or
+ * load runs, reads no coverage, and saves the commit's build next to base's (F7h).
+ */
+export interface BisectStepOptions {
+  readonly config: PairrunConfig;
+  /** The commit whose flow files and `auth.setup` are used: the PR's head. */
+  readonly flowsFrom: string;
+  /** The names of the flows to run. */
+  readonly flows: readonly string[];
+}
+
+/** Where a step puts the PR head's files, inside the commit's app folder: its flows find the app's packages from there. */
+const BISECT_FLOWS_DIR = '.pairrun-flows';
 
 /** Which flows ran and why (B6f), for the comment and the result. */
 export interface SelectionSummary {
@@ -381,7 +400,11 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     });
     const configPath = posix.normalize(posix.join(repo.prefix, toPosix(options.configFile)));
     const configChoice = options.configFrom ?? 'base';
-    const found = await findConfig(repo.root, configPath, baseSha, prSha, configChoice);
+    const { bisect } = options;
+    const found =
+      bisect === undefined
+        ? await findConfig(repo.root, configPath, baseSha, prSha, configChoice)
+        : { config: bisect.config, from: 'base' as const };
     // A7: no file anywhere. The guess comes from the merge base (G14).
     let guessed: GuessedSetup | undefined;
     let configured = found;
@@ -401,7 +424,11 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const firstPr = configFrom === 'pr' && configChoice === 'base';
     // G6b: a calibration made after the PR branched still counts.
     const { config, note: noiseNote } =
-      guessed === undefined && configFrom === 'base' && configChoice === 'base' && tip !== baseSha
+      bisect === undefined &&
+      guessed === undefined &&
+      configFrom === 'base' &&
+      configChoice === 'base' &&
+      tip !== baseSha
         ? noiseFromTip(
             mergeBaseConfig,
             await readFileAtCommit(repo.root, tip, configPath),
@@ -429,7 +456,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
             `the app starts with ${config.app.mode === 'compose' ? 'Docker Compose' : 'plain commands'}`,
     );
     if (noiseNote !== undefined) log(`pairrun: ${noiseNote}`);
-    for (const note of config.notes) log(`pairrun: note: ${note}`);
+    if (bisect === undefined) for (const note of config.notes) log(`pairrun: note: ${note}`);
     // I5b: with no file to name them, only secrets marked for the app are passed on.
     const marked = guessed === undefined ? undefined : prefixedSecrets(options.secrets ?? {});
     const secrets = withSecrets(
@@ -482,7 +509,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     }
     const study: AppliedStudy = { ...settings, ...(split === undefined ? {} : { cpus: split }) };
     const calibration =
-      configFrom === 'base' && guessed === undefined
+      configFrom === 'base' && guessed === undefined && bisect === undefined
         ? await calibrationStatus(repo.root, baseSha, configPath, config, new Date())
         : undefined;
     const setup = {
@@ -515,7 +542,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       config,
       appPath,
       coverageDir,
-      off: options.allFlows === true || firstPr || guessed !== undefined,
+      off: options.allFlows === true || firstPr || guessed !== undefined || bisect !== undefined,
     });
     if (plan.line !== '') log(`pairrun: ${plan.line}`);
     const { selection } = plan;
@@ -556,6 +583,12 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         ? undefined
         : baseBuildFile(resolve(options.buildCache), baseSha, config.app, appPath);
     let reusedBaseBuild = false;
+    // F7h: the commit's own build, when an earlier bisection measured it.
+    const savedCommitBuild =
+      bisect === undefined || options.buildCache === undefined || config.app.mode !== 'commands'
+        ? undefined
+        : commitBuildFile(resolve(options.buildCache), prSha, config.app, appPath);
+    let reusedCommitBuild = false;
     for (const side of ['base', 'pr'] as const) {
       const worktree = join(workDir, side);
       const project = `pairrun-${id}-${side}`;
@@ -569,6 +602,10 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       if (side === 'base' && savedBuild !== undefined) {
         reusedBaseBuild = await restoreBuild(savedBuild, worktree);
         if (reusedBaseBuild) log(`pairrun: reusing base's build from ${savedBuild}`);
+      }
+      if (side === 'pr' && savedCommitBuild !== undefined) {
+        reusedCommitBuild = await restoreBuild(savedCommitBuild, worktree);
+        if (reusedCommitBuild) log(`pairrun: reusing the build from ${savedCommitBuild}`);
       }
       sides[side] = new AppSide({
         side,
@@ -587,7 +624,9 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
             ? { servicesFallbackDir: join(workDir, 'pr', appPath) }
             : {}),
         // B6h: what base's build runs, for the coverage file full runs write.
-        ...(side === 'base' && mode === 'full' ? { buildCoverage: true } : {}),
+        ...(side === 'base' && mode === 'full' && bisect === undefined
+          ? { buildCoverage: true }
+          : {}),
         study: {
           pause: settings.pause,
           ...(split === undefined ? {} : { cpus: split.apps }),
@@ -633,6 +672,10 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         buildMs[side] = 0;
         continue;
       }
+      if (side === 'pr' && reusedCommitBuild) {
+        buildMs[side] = 0;
+        continue;
+      }
       try {
         await sides[side].build();
       } catch (error) {
@@ -661,6 +704,13 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       );
     }
 
+    if (savedCommitBuild !== undefined && !reusedCommitBuild) {
+      checkAborted();
+      await saveBuild(savedCommitBuild, join(workDir, 'pr')).catch((error: unknown) => {
+        log(`pairrun: note: couldn't save the commit's build: ${errorMessage(error)}`);
+      });
+    }
+
     log('pairrun: starting both apps…');
     const started = await bothSides(sides, (side) => side.start());
     if (started !== undefined) return failed('start', started);
@@ -677,8 +727,17 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     // The flows come from the PR, for both sides (B7). Loaded only now: a flow
     // may import packages that the build installed.
     strays = catchStrayErrors();
-    const loaded = await loadPrFlows(config, configPath, join(workDir, 'pr', appPath), (stage) =>
-      loadFromDir(config, configPath, join(workDir, 'base', appPath), stage),
+    let flowsDir = join(workDir, 'pr', appPath);
+    if (bisect !== undefined) {
+      // F7d: the PR head's flows, on every commit.
+      const head = join(flowsDir, BISECT_FLOWS_DIR);
+      await exportCommit(repo.root, bisect.flowsFrom, head);
+      flowsDir = join(head, appPath);
+    }
+    const loaded = await loadPrFlows(config, configPath, flowsDir, (stage) =>
+      bisect === undefined
+        ? loadFromDir(config, configPath, join(workDir, 'base', appPath), stage)
+        : Promise.resolve([]),
     );
     if (loaded.kind === 'pr-failed') {
       return failed(
@@ -688,7 +747,14 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     }
     const { setupFlows } = loaded;
     const chosen = chooseFlows(selection, loaded.flows);
-    const flows = chosen.run;
+    const flows =
+      bisect === undefined
+        ? chosen.run
+        : chosen.run.filter((flow) => bisect.flows.includes(flow.name));
+    if (bisect !== undefined && flows.length === 0) {
+      const names = bisect.flows.map((name) => `"${name}"`).join(', ');
+      throw new UsageError(`No flow is called ${names}`);
+    }
     const selectionSummary: SelectionSummary = {
       reason: selection.reason,
       ...('coverageFrom' in selection ? { coverageFrom: selection.coverageFrom } : {}),
@@ -705,7 +771,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       );
     }
     const memoryFlow =
-      options.memory === false || mode === 'quick'
+      options.memory === false || mode === 'quick' || bisect !== undefined
         ? undefined
         : pickMemoryFlow(config, join(workDir, 'pr', appPath), flows);
     checkAborted();
@@ -719,7 +785,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const thirdParty = options.thirdParty ?? config.network.thirdParty;
     // The load run (§13 D5): pairrun.yml's, or --load / --no-load. Full mode only.
     const load =
-      mode === 'quick' || options.load === false
+      mode === 'quick' || options.load === false || bisect !== undefined
         ? undefined
         : (config.load ?? (options.load === true ? DEFAULT_LOAD : undefined));
     if (thirdParty === 'replay' && settings.block !== 'dns') {
@@ -784,7 +850,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const quick = mode === 'quick';
     // Per side: a warm-up, the pairs and, in a full run, 2 diagnostic runs.
     const firstPairs = checkpoints?.at[0] ?? pairs;
-    const perFlow = 1 + firstPairs + (quick ? 0 : 2);
+    const perFlow = 1 + firstPairs + (quick || bisect !== undefined ? 0 : 2);
     log(
       `pairrun: ${String(flows.length)} flows × ${String(firstPairs)} ${quick ? 'quick runs per side (counts only)' : 'pairs'}${checkpoints === undefined || checkpoints.at.length < 2 ? '' : ` (${listOr(checkpoints.at.slice(1))} if still unclear)`}, about ${String(flows.length * perFlow * 2)} runs${memoryFlow === undefined ? '' : `, then ${String(MEMORY_RUNS * 2)} memory runs of "${memoryFlow.name}"`}`,
     );
@@ -801,6 +867,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         ...(replay === undefined ? {} : { replay }),
         ...(load === undefined ? {} : { load }),
         outDir: options.outDir,
+        ...(bisect === undefined ? {} : { diagnosticRuns: 0, evidence: false }),
         ...(options.onRun === undefined ? {} : { onRun: options.onRun }),
         ...(checkpoints === undefined
           ? {}
@@ -835,6 +902,19 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       throw error;
     }
     checkAborted();
+    if (bisect !== undefined) {
+      // A step only needs its runs: no plans, causes or coverage.
+      return {
+        ...setup,
+        selection: selectionSummary,
+        buildMs,
+        ...(reusedBaseBuild ? { reusedBaseBuild } : {}),
+        kind: 'compared',
+        browser: description,
+        comparison,
+        appDir: appPath === '.' ? '' : appPath,
+      };
+    }
     // D3.4: the plans of the shapes that may have got slower, on both sides, while they're up.
     if (!quick) comparison = await withQueryPlans(comparison, sides, log);
     checkAborted();

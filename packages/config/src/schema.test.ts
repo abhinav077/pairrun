@@ -95,6 +95,7 @@ app:
   seed: npm run seed
   seed_scale: 50
   secrets: [STRIPE_TEST_KEY]
+  unset: [SPRING*, JAVA_TOOL_OPTIONS]
   database: { service: db, url_env: DATABASE_URL, queries: true, explain: true }
   reset: { redis: redis-cli FLUSHALL }
 flows:
@@ -144,6 +145,7 @@ test_id_attribute: data-test
       MINIMAL.replace('npm start', 'npm start\n  database: { service: db }'),
     ],
     ['a host with https://', `${MINIMAL}network: { allow: ["https://a.com"] }\n`],
+    ['a bad name to unset', MINIMAL.replace('npm start', 'npm start\n  unset: ["*KEY"]')],
     ['a bad secret name', MINIMAL.replace('npm start', 'npm start\n  secrets: [1KEY]')],
     [
       'a reset without services',

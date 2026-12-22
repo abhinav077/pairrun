@@ -26,7 +26,7 @@ import { POSTGRES_LOG_FLAGS } from '@pairrun/probes';
 import pg from 'pg';
 import { afterAll, describe, expect, it } from 'vitest';
 
-import { AppSide, AppStageError, withDatabase } from './app-side.js';
+import { AppSide, AppStageError, withDatabase, withoutVariables } from './app-side.js';
 import { Cleanup } from './cleanup.js';
 import { ComposeProject, composeVersion } from './compose.js';
 import type { Side } from './run-loop.js';
@@ -226,12 +226,42 @@ describe('withDatabase', () => {
     expect(withDatabase({ A: '1' }, 'DATABASE_URL', 'own')).toEqual({
       A: '1',
       DATABASE_URL: 'own',
+      PAIRRUN_DATABASE_URL: 'own',
     });
     const shell = { DATABASE_URL: 'live', PRIMARY_DATABASE_URL: 'live' };
     expect(withDatabase(shell, 'DATABASE_URL', 'own')).toEqual({
       DATABASE_URL: 'own',
       PRIMARY_DATABASE_URL: 'own',
+      PAIRRUN_DATABASE_URL: 'own',
     });
+  });
+
+  it('gives a Java app the address in the form its driver takes', () => {
+    const url = 'postgres://app:p%40ss@127.0.0.1:5000/app';
+    const jdbc = 'jdbc:postgresql://127.0.0.1:5000/app?user=app&password=p%40ss';
+    for (const name of [
+      'SPRING_DATASOURCE_URL',
+      'JDBC_DATABASE_URL',
+      'QUARKUS_DATASOURCE_JDBC_URL',
+    ]) {
+      expect(withDatabase({}, name, url)).toEqual({ [name]: jdbc, PAIRRUN_DATABASE_URL: url });
+    }
+  });
+});
+
+describe('withoutVariables', () => {
+  const env = { spring_datasource_url: 'live', SPRING_API_KEY: 'k', PATH: '/bin', JAVA_OPTS: 'x' };
+
+  it('leaves out what app.unset names, whatever its capitals, and keeps the secrets', () => {
+    expect(
+      withoutVariables(env, { unset: ['SPRING*', 'java_opts'], secrets: ['SPRING_API_KEY'] }),
+    ).toEqual({ SPRING_API_KEY: 'k', PATH: '/bin' });
+    // A name without a * is only that one.
+    expect(withoutVariables(env, { unset: ['SPRING', 'JAVA'], secrets: [] })).toEqual(env);
+  });
+
+  it('changes nothing without it', () => {
+    expect(withoutVariables(env, { secrets: [] })).toBe(env);
   });
 });
 

@@ -130,6 +130,22 @@ function setting(
 }
 
 /**
+ * The same address as Java's drivers take it (spec §13 M35). They don't read a user before the `@`;
+ * as parameters, user and password also win over those an app sets apart from the address.
+ */
+export function jdbcUrl(url: string): string {
+  const [, user = '', password, rest = ''] =
+    /^postgres(?:ql)?:\/\/([^:@/]*)(?::([^@/]*))?@(.*)$/.exec(url) ?? [];
+  const login = `user=${user}${password === undefined ? '' : `&password=${password}`}`;
+  return `jdbc:postgresql://${rest}${rest.includes('?') ? '&' : '?'}${login}`;
+}
+
+/** Whether a variable holds a JDBC address, going by its name. */
+export function isJdbcName(name: string): boolean {
+  return /^SPRING_DATASOURCE_URL$|JDBC/i.test(name);
+}
+
+/**
  * The address the app gets (in `url_env`): postgres://user:password@host:port/database. The
  * user and password are URL-encoded, so a character such as `@`, `:` or `/` in a password
  * can't break the address.

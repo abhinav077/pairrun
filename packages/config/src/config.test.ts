@@ -428,6 +428,11 @@ describe('parseConfig: wrong values', () => {
       'pairrun.yml:4:25: app.secrets[1] must be an environment variable name, like DATABASE_URL (letters, digits and _, not starting with a digit), not "2FA_CODE"',
     ],
     [
+      'name to unset with a * in front',
+      ['version: 1', 'app:', '  start: npm start', '  unset: ["*_URL"]', 'flows: [a.spec.ts]'],
+      'pairrun.yml:4:11: app.unset[0] must be a list of variable names, or their beginnings with a *, like [SPRING*], not "*_URL"',
+    ],
+    [
       'database without a service',
       [
         'version: 1',

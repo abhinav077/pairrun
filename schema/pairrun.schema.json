@@ -68,6 +68,14 @@
             "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
           }
         },
+        "unset": {
+          "description": "Variables of your shell or workflow that the app's commands don't get: names, or their beginnings with a *, like SPRING*. Capitals don't matter. The names under secrets stay.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*\\*?$"
+          }
+        },
         "database": {
           "description": "The Postgres 15+ database, so pairrun can reset it between runs and count its queries.",
           "type": "object",
@@ -80,7 +88,7 @@
               "minLength": 1
             },
             "url_env": {
-              "description": "The environment variable that holds the database's address. Default DATABASE_URL.",
+              "description": "The environment variable that holds the database's address. Default DATABASE_URL. A name with JDBC in it, or SPRING_DATASOURCE_URL, gets the form Java needs: jdbc:postgresql://host:port/database?user=…&password=…. PAIRRUN_DATABASE_URL always has the postgres:// form.",
               "type": "string",
               "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
             },

@@ -126,7 +126,7 @@ export function springApp(
           }
         : {
             start: [
-              ...startVariables(database, settings, effective, has),
+              ...startVariables(app, database, settings, effective, has),
               'java -jar',
               jarPath(build, dir),
             ].join(' '),
@@ -194,6 +194,7 @@ function quoted(text: string): string {
 }
 
 function startVariables(
+  app: string,
   database: Database,
   settings: SpringSettings,
   effective: Effective,
@@ -234,7 +235,7 @@ function startVariables(
     }
   }
   // In an empty database nothing else makes the tables.
-  if (needsTables(database, effective, has)) own.push('SPRING_JPA_HIBERNATE_DDL_AUTO=update');
+  if (needsTables(app, database, effective, has)) own.push('SPRING_JPA_HIBERNATE_DDL_AUTO=update');
   return own;
 }
 
@@ -243,6 +244,7 @@ function effectiveNames(settings: SpringSettings, key: string): boolean {
 }
 
 function needsTables(
+  app: string,
   database: Database,
   effective: Effective,
   has: (pattern: RegExp) => boolean,
@@ -251,7 +253,11 @@ function needsTables(
     database.kind === 'postgres' &&
     has(/data-jpa$|:hibernate-core$/) &&
     !has(/flyway|liquibase/) &&
-    effective.value('spring.sql.init.mode') !== 'always' &&
+    // With `always`, schema.sql makes them, or files that the settings name.
+    !(
+      effective.value('spring.sql.init.mode') === 'always' &&
+      (resourceExists(app, 'schema.sql') || effective.has('spring.sql.init.schemalocations'))
+    ) &&
     !effective.has('spring.jpa.properties.hibernate.hbm2ddl.auto') &&
     ['', 'none', 'validate'].includes(effective.value('spring.jpa.hibernate.ddlauto') ?? '')
   );
@@ -661,7 +667,7 @@ function databaseNotes(
     );
   }
   if (database.kind !== 'postgres') return;
-  if (needsTables(database, effective, has)) {
+  if (needsTables(build.app, database, effective, has)) {
     notes.push(
       "Spring Boot: nothing in the app makes its tables, so app.start sets SPRING_JPA_HIBERNATE_DDL_AUTO=update, which makes them in pairrun's own database",
     );

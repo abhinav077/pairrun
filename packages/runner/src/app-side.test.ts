@@ -26,7 +26,7 @@ import { POSTGRES_LOG_FLAGS } from '@pairrun/probes';
 import pg from 'pg';
 import { afterAll, describe, expect, it } from 'vitest';
 
-import { AppSide, AppStageError } from './app-side.js';
+import { AppSide, AppStageError, withDatabase } from './app-side.js';
 import { Cleanup } from './cleanup.js';
 import { ComposeProject, composeVersion } from './compose.js';
 import type { Side } from './run-loop.js';
@@ -219,6 +219,17 @@ describe('AppSide without Docker', () => {
       expect(existsSync(join(workDir, 'base.compose.json'))).toBe(true);
     },
   );
+});
+
+describe('withDatabase', () => {
+  it("gives the app pairrun's database, whatever the shell has", () => {
+    expect(withDatabase({ A: '1' }, 'DATABASE_URL', 'own')).toEqual({ A: '1', DATABASE_URL: 'own' });
+    const shell = { DATABASE_URL: 'live', PRIMARY_DATABASE_URL: 'live' };
+    expect(withDatabase(shell, 'DATABASE_URL', 'own')).toEqual({
+      DATABASE_URL: 'own',
+      PRIMARY_DATABASE_URL: 'own',
+    });
+  });
 });
 
 describe('AppSide.databaseProbe before anything starts', () => {

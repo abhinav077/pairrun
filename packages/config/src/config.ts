@@ -74,6 +74,11 @@ export interface PairrunConfig {
     readonly drafts: boolean;
     /** Default 'none'. */
     readonly profile: 'none' | 'mid-phone';
+    /**
+     * When to look for the commit behind a ⛔ (spec §13 F7a): `on-request` (`/pairrun bisect`)
+     * or `auto`, after every ⛔ in the same job. Default 'on-request'.
+     */
+    readonly bisect: 'on-request' | 'auto';
   };
   /**
    * From `test_id_attribute` (B1b): the attribute `getByTestId` matches in flows, like the
@@ -342,7 +347,7 @@ const NOISE_METRICS: readonly NoiseMetric[] = [
   'server_cpu',
 ];
 const CALIBRATION_KEYS = ['date', 'comparisons', 'fingerprint'] as const;
-const RUN_KEYS = ['mode', 'drafts', 'profile'] as const;
+const RUN_KEYS = ['mode', 'drafts', 'profile', 'bisect'] as const;
 const ARTIFACTS_KEYS = ['retention_days'] as const;
 
 /** Every key pairrun.yml allows, by section. The JSON Schema's test checks it lists the same ones. */
@@ -363,6 +368,7 @@ export const CONFIG_KEYS = {
 
 const RUN_MODES = ['full', 'quick'] as const;
 const RUN_PROFILES = ['none', 'mid-phone'] as const;
+const RUN_BISECTS = ['on-request', 'auto'] as const;
 const COMMENT_CHOICES = ['changes', 'always', 'never'] as const;
 
 /** Plain-command keys that make no sense next to `app.compose`, and what to say about each. */
@@ -1155,6 +1161,7 @@ function readRun(r: Reader, entry: Entry | undefined): PairrunConfig['run'] {
     mode: r.choice(run?.get('mode'), RUN_MODES) ?? 'full',
     drafts: r.flag(run?.get('drafts')) ?? false,
     profile: r.choice(run?.get('profile'), RUN_PROFILES) ?? 'none',
+    bisect: r.choice(run?.get('bisect'), RUN_BISECTS) ?? 'on-request',
   };
 }
 

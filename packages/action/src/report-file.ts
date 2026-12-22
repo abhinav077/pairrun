@@ -52,9 +52,28 @@ export function reportDir(env: NodeJS.ProcessEnv): string {
   return join(temp === undefined || temp === '' ? tmpdir() : temp, 'pairrun-report');
 }
 
-/** Writes report.json and returns its path. */
+/** Writes report.json into `dir`, for a comparison of two commits that has a result. */
+export function saveReport(
+  dir: string,
+  analysis: ComparisonAnalysis,
+  context: CommentContext,
+  configFrom?: 'base' | 'pr',
+): string {
+  return writeReport(dir, {
+    schema: REPORT_SCHEMA,
+    kind: 'result',
+    ...(configFrom === undefined ? {} : { configFrom }),
+    analysis,
+    context,
+  });
+}
+
+/** Writes report.json where the Action uploads it from, and returns its path. */
 export function writeReportFile(env: NodeJS.ProcessEnv, report: ReportFile): string {
-  const dir = reportDir(env);
+  return writeReport(reportDir(env), report);
+}
+
+function writeReport(dir: string, report: ReportFile): string {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, REPORT_FILE);
   writeFileSync(file, `${JSON.stringify(report)}\n`);

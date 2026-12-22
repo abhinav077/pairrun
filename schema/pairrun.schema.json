@@ -322,6 +322,10 @@
         "profile": {
           "description": "none, or mid-phone (not built yet). Default none.",
           "enum": ["none", "mid-phone"]
+        },
+        "bisect": {
+          "description": "When to search a PR's commits for the one behind a regression: on-request (someone comments /pairrun bisect) or auto (after every regression, in the same job; takes more runner minutes and the comment waits for it). Default on-request.",
+          "enum": ["on-request", "auto"]
         }
       }
     },
@@ -334,7 +338,7 @@
       "enum": ["on", "off", true, false, "true", "false"]
     },
     "commands": {
-      "description": "Who may use /pairrun commands in PR comments (dismiss, run full): people with this access to the repository or more, or off. Read from the default branch. Default write.",
+      "description": "Who may use /pairrun commands in PR comments (dismiss, run full, bisect): people with this access to the repository or more, or off. Read from the default branch. Default write.",
       "enum": ["write", "maintain", "admin", "off", false]
     },
     "review_comments": {

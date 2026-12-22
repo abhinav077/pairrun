@@ -1,7 +1,7 @@
 # pairrun's command workflow, to call from a short stub in your repository
 # (spec §13 G8c). It answers `/pairrun` commands in PR comments: dismiss a
-# problem, measure again with every flow, or list the commands. It runs from
-# your default branch on `issue_comment`, never checks out or runs code, and
+# problem, measure again with every flow, find the commit behind a regression,
+# or list the commands. It runs from your default branch on `issue_comment`, never checks out or runs code, and
 # only acts for people with write access (pairrun.yml's `commands:`).
 #
 # Stub (.github/workflows/pairrun-command.yml):

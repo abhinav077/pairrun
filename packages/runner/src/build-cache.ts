@@ -8,12 +8,15 @@
  * The file's name is a key made from base's commit, pairrun.yml's `app`
  * section and the app's folder, so a different base or different build
  * commands never reuse it. Only the newest file is kept.
+ *
+ * A bisection (spec §13 F7h) saves the builds of the commits it measures the same way, next to
+ * base's, and keeps the newest few.
  */
 
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import type { AppConfig } from '@pairrun/config';
@@ -30,11 +33,22 @@ export function baseBuildFile(
   app: AppConfig,
   appPath: string,
 ): string {
-  const key = createHash('sha256')
+  return join(dir, `base-${buildKey(baseSha, app, appPath)}.tar`);
+}
+
+/** Builds of a PR's commits kept in one folder (F7h): each can be hundreds of MB. */
+export const COMMIT_BUILDS_KEPT = 3;
+
+/** A bisected commit's saved build, e.g. `<dir>/commit-3f9a0c1d2e4b5a6c.tar` (spec §13 F7h). */
+export function commitBuildFile(dir: string, sha: string, app: AppConfig, appPath: string): string {
+  return join(dir, `commit-${buildKey(sha, app, appPath)}.tar`);
+}
+
+function buildKey(baseSha: string, app: AppConfig, appPath: string): string {
+  return createHash('sha256')
     .update(JSON.stringify({ baseSha, app, appPath, node: process.version }))
     .digest('hex')
     .slice(0, 16);
-  return join(dir, `base-${key}.tar`);
 }
 
 /**
@@ -57,7 +71,8 @@ export async function restoreBuild(file: string, worktree: string): Promise<bool
 /**
  * Saves a worktree after its build, without its `.git` link (the next worktree has its own).
  * Written under a temporary name and renamed, so a stopped run never leaves half a file; the
- * older saved builds go.
+ * older saved builds of its kind go: every other `base-` file, all but the newest
+ * COMMIT_BUILDS_KEPT `commit-` files.
  */
 export async function saveBuild(file: string, worktree: string): Promise<void> {
   const dir = join(file, '..');
@@ -73,9 +88,13 @@ export async function saveBuild(file: string, worktree: string): Promise<void> {
   } finally {
     rmSync(draft, { force: true });
   }
-  for (const name of readdirSync(dir)) {
-    if (name.startsWith('base-') && join(dir, name) !== file) {
-      rmSync(join(dir, name), { force: true });
-    }
+  const commit = basename(file).startsWith('commit-');
+  const older = readdirSync(dir)
+    .filter((name) => name.startsWith(commit ? 'commit-' : 'base-') && name.endsWith('.tar'))
+    .map((name) => join(dir, name))
+    .filter((path) => path !== file)
+    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+  for (const path of older.slice(commit ? COMMIT_BUILDS_KEPT - 1 : 0)) {
+    rmSync(path, { force: true });
   }
 }

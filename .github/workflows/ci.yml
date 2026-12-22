@@ -1722,3 +1722,85 @@ jobs:
           { pgrep --list-full --full '[n]ext start|[n]ext-server|[n]eeds-secret' || [ $? -eq 1 ]; } | tee --append leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # M27 (F7): a slow image in the third of four commits. The Action measures the PR, then, as
+  # after `/pairrun bisect`, finds the commit from the result it kept, without measuring again.
+  bisect:
+    name: which commit made it slow (bisection)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Four commits, the slow image in the third
+        id: plant
+        run: |
+          commit() { git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message "$1"; }
+          here=$(git rev-parse HEAD)
+          echo "base=$here" >> "$GITHUB_OUTPUT"
+          git switch --quiet --create four-commits
+          echo '.note { color: #444; }' >> examples/shop/src/app/globals.css
+          commit 'Style the note'
+          echo '.note a { text-decoration: underline; }' >> examples/shop/src/app/globals.css
+          commit 'Underline links in the note'
+          (cd examples/shop && node scripts/plant.ts slow-image)
+          if git diff --quiet; then echo "nothing was planted"; exit 1; fi
+          commit 'Use the original photo in the hero'
+          echo "slow=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo '.note strong { font-weight: 600; }' >> examples/shop/src/app/globals.css
+          commit 'Make strong text in the note lighter'
+          git switch --quiet --detach "$here"
+      - uses: ./
+        id: measure
+        with:
+          pairrun-version: source
+          config: examples/shop/pairrun.yml
+          base: ${{ steps.plant.outputs.base }}
+          pr: four-commits
+          mode: full
+          pairs: '12'
+          memory: 'false'
+      - uses: ./
+        id: bisect
+        with:
+          pairrun-version: source
+          config: examples/shop/pairrun.yml
+          base: ${{ steps.plant.outputs.base }}
+          pr: four-commits
+          bisect: 'true'
+          artifact-suffix: '-found'
+      - name: The third commit is named, from the result that was already there
+        env:
+          SLOW: ${{ steps.plant.outputs.slow }}
+          BEFORE: ${{ steps.measure.outputs.result-dir }}
+          DIR: ${{ steps.bisect.outputs.result-dir }}
+          OUTCOME: ${{ steps.bisect.outputs.outcome }}
+        run: |
+          cat "$DIR/comment.md"
+          jq '.bisection' "$DIR/result.json"
+          [ "$OUTCOME" = regression ]
+          # The first comment offers it, on a pull request; here only the number of commits is kept.
+          jq --exit-status '.context.prCommits == 4 and .context.bisection == null' "$BEFORE/report.json"
+          jq --exit-status '.context.bisection.commits == 4' "$DIR/report.json"
+          jq --exit-status --arg slow "$SLOW" '
+            .mode == "bisect" and .bisection.commits == 4 and (.bisection.steps | length) <= 3
+            and (.bisection.answers | length) >= 1
+            and all(.bisection.answers[]; .found.sha == $slow and .found.index == 3)
+          ' "$DIR/result.json"
+          grep -F "introduced in \`${SLOW:0:7}\` (commit 3 of 4): *Use the original photo in the hero*" "$DIR/comment.md"
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          docker volume ls --quiet --filter name=pairrun- | tee --append leftovers
+          { pgrep --list-full --full '[n]ext start|[n]ext-server' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

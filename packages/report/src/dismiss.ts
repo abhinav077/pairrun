@@ -33,6 +33,7 @@ export type Command =
   | { readonly name: 'dismiss'; readonly target: string; readonly reason?: string }
   | { readonly name: 'undismiss'; readonly target: string }
   | { readonly name: 'run-full' }
+  | { readonly name: 'bisect' }
   | { readonly name: 'help' }
   | { readonly name: 'unknown'; readonly text: string };
 
@@ -79,6 +80,7 @@ function parseCommand(rest: string): Command {
     return { name: 'undismiss', target };
   }
   if (verb === 'run' && target === 'full' && words.length === 2) return { name: 'run-full' };
+  if (verb === 'bisect' && words.length === 1) return { name: 'bisect' };
   if (verb === 'help' && words.length === 1) return { name: 'help' };
   return { name: 'unknown', text: rest.slice(0, 100) };
 }
@@ -98,6 +100,7 @@ export function commandHelp(permission: string): string {
     "- `/pairrun dismiss <id> <why>`: dismiss one problem; the id is in the last column of pairrun's table. A kind dismisses all of that kind (`/pairrun dismiss lcp`), and `all` all of them.",
     '- `/pairrun undismiss <id>`: undo a dismissal.',
     '- `/pairrun run full`: measure again, every flow, in full mode (it adds the label `pairrun: full`, which later pushes keep until it is removed).',
+    '- `/pairrun bisect`: find the commit of this PR that introduced each ⛔, by measuring a few of them.',
     '- `/pairrun help`: this list.',
   ].join('\n');
 }

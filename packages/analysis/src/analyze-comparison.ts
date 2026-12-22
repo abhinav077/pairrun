@@ -473,13 +473,7 @@ export function analyzeComparison(
       );
     }
     for (const spec of quick ? [] : TIMING_METRICS) {
-      const usable = pairs.flatMap(([b, p]) => {
-        const bv = b.metrics[spec.key];
-        const pv = p.metrics[spec.key];
-        if (bv === undefined || pv === undefined) return [];
-        if (spec.scale === 'log' && !(bv > 0 && pv > 0)) return [];
-        return [[bv, pv] as const];
-      });
+      const usable = usableValues(pairs, spec);
       if (usable.length < 2) {
         if (spec.blocking || usable.length > 0) {
           skipped.push(`${flow} · ${spec.name}: ${plural(usable.length, 'usable pair')}`);
@@ -648,6 +642,41 @@ function baseFailureNotes(flows: readonly FlowOutcome[]): string[] {
           `"${flow.name}" failed in ${String(flow.failures.base)} of ${String(flow.runs.base)} base runs; those pairs were left out.${flow.firstTimingFailure.base === undefined ? '' : ` First error: ${flow.firstTimingFailure.base.message}`}`,
         ]
       : [],
+  );
+}
+
+/** One metric's values, base and PR, of the pairs where both runs have it. */
+function usableValues(
+  pairs: readonly (readonly [SampleRun, SampleRun])[],
+  spec: TimingMetricSpec,
+): (readonly [number, number])[] {
+  return pairs.flatMap(([b, p]) => {
+    const bv = b.metrics[spec.key];
+    const pv = p.metrics[spec.key];
+    if (bv === undefined || pv === undefined) return [];
+    if (spec.scale === 'log' && !(bv > 0 && pv > 0)) return [];
+    return [[bv, pv] as const];
+  });
+}
+
+/**
+ * One flow's paired differences of a timing metric, PR − base on the metric's own scale (log
+ * for times), as the verdicts use them. For a bisection's steps (spec §13 F7e).
+ */
+export function pairedDifferences(
+  runs: readonly SampleRun[],
+  flow: string,
+  metric: string,
+  dropPairs: readonly { readonly flow: string; readonly pair: number }[] = [],
+): number[] {
+  const spec = TIMING_METRICS.find((m) => m.name === metric);
+  if (spec === undefined) return [];
+  const dropped = new Set(dropPairs.map((d) => pairKey(d.flow, d.pair)));
+  const pairs = pairUp(
+    runs.filter((r) => r.flow === flow && r.pair >= 0 && !dropped.has(pairKey(r.flow, r.pair))),
+  );
+  return usableValues(pairs, spec).map(([b, p]) =>
+    spec.scale === 'log' ? Math.log(p / b) : p - b,
   );
 }
 

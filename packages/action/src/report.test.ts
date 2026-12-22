@@ -155,7 +155,14 @@ interface Call {
 /** GitHub, as far as the report sees it. */
 class FakeGithub implements GithubApi {
   calls: Call[] = [];
-  pulls = [{ number: 2, head: { sha: SHA }, base: { repo: { full_name: REPO } } }];
+  pulls: {
+    number: number;
+    head: { sha: string };
+    base: { repo: { full_name: string } };
+    labels?: { name: string }[];
+  }[] = [{ number: 2, head: { sha: SHA }, base: { repo: { full_name: REPO } } }];
+  /** GitHub refuses to re-run a run or to take a label off. */
+  refuses: 'rerun' | 'label' | undefined = undefined;
   /** The PR's head when the comment is about to be written. */
   headNow = SHA;
   files: { filename: string; previous_filename?: string; patch?: string }[] = [
@@ -192,7 +199,11 @@ class FakeGithub implements GithubApi {
     return this;
   }
 
-  request(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<ApiResponse> {
+  request(
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    path: string,
+    body?: unknown,
+  ): Promise<ApiResponse> {
     this.calls.push({ method, path, ...(body === undefined ? {} : { body }) });
     const ok = (json: unknown): Promise<ApiResponse> => Promise.resolve({ status: 200, json });
     const [route = ''] = path.split('?');
@@ -212,7 +223,9 @@ class FakeGithub implements GithubApi {
       const run = this.runs.find((r) => r.id === Number(runRoute[1]));
       if (run === undefined) return Promise.reject(new Error('HTTP 404'));
       if (method === 'POST' && runRoute[2] === '/cancel') return ok({});
-      if (method === 'POST' && runRoute[2] === '/rerun') return ok({});
+      if (method === 'POST' && runRoute[2] === '/rerun') {
+        return this.refuses === 'rerun' ? Promise.reject(new Error('HTTP 403')) : ok({});
+      }
       if (method === 'GET' && runRoute[2] === undefined) {
         this.stopsAfter -= 1;
         if (this.stopsAfter <= 0) run.status = 'completed';
@@ -224,6 +237,9 @@ class FakeGithub implements GithubApi {
     }
     if (method === 'POST' && /\/issues\/comments\/\d+\/reactions$/.test(route)) return ok({});
     if (method === 'POST' && route === `/repos/${REPO}/issues/2/labels`) return ok({});
+    if (method === 'DELETE' && route === `/repos/${REPO}/issues/2/labels/pairrun%3A%20bisect`) {
+      return this.refuses === 'label' ? Promise.reject(new Error('HTTP 403')) : ok([]);
+    }
     if (method === 'GET' && route === `/repos/${REPO}/pulls/2/files`) {
       return ok(path.includes('page=1') ? this.files : []);
     }
@@ -1377,5 +1393,167 @@ describe('the command workflow (§13 G8, G8c)', () => {
     await run(stuck, '/pairrun run full');
     expect(stuck.writes().some((w) => w.path.endsWith('/rerun'))).toBe(false);
     expect(replies(stuck)[0]?.body).toContain("didn't stop within 3 minutes");
+  });
+
+  describe('bisect (§13 G8e)', () => {
+    const RED = analysis({ results: [lcp('regression')], outcome: 'regression' });
+    const started = (gh: FakeGithub) => gh.writes().filter((w) => /\/labels|\/rerun$/.test(w.path));
+    const withResult = (a: ComparisonAnalysis, extra: object = {}) => {
+      const gh = new FakeGithub().withReport({
+        ...(resultReport(a, { ...context, prCommits: 6 }) as object),
+        ...extra,
+      });
+      gh.runs = [{ ...finished, ...names }];
+      return gh;
+    };
+
+    it('labels the PR and re-runs the measure run', async () => {
+      const gh = withResult(RED);
+      const outcome = await run(gh, '/pairrun bisect');
+      expect(outcome.reactions).toEqual(['rocket']);
+      expect(started(gh).map((w) => [w.method, w.path, w.body])).toEqual([
+        ['POST', `/repos/${REPO}/issues/2/labels`, { labels: ['pairrun: bisect'] }],
+        ['POST', `/repos/${REPO}/actions/runs/77/rerun`, undefined],
+      ]);
+      expect(replies(gh)[0]?.body).toContain("about 3 of this PR's 6 commits");
+      expect(replies(gh)[0]?.body).not.toContain('private');
+    });
+
+    it('says that minutes count on a private repository', async () => {
+      const gh = withResult(RED);
+      await run(gh, '/pairrun bisect', 'alice', {
+        repository: { full_name: REPO, default_branch: 'main', private: true },
+      });
+      expect(replies(gh)[0]?.body).toContain('minutes count towards its plan');
+    });
+
+    it('starts nothing when there is nothing to find, and says why', async () => {
+      const failed = analysis({
+        outcome: 'regression',
+        appFailure: { stage: 'build', message: 'no' },
+      });
+      const cases: [FakeGithub, RegExp][] = [
+        [withResult(analysis()), /no ⛔/],
+        [withResult(failed), /app failed/],
+        [withResult(RED, { context: { ...context, prCommits: 1 } }), /only one commit/],
+        [withResult(RED, { configFrom: 'pr' }), /sets pairrun up/],
+        [
+          new FakeGithub().withReport({
+            schema: REPORT_SCHEMA,
+            kind: 'error',
+            message: 'x',
+            exitCode: 3,
+          }),
+          /no result to bisect/,
+        ],
+      ];
+      for (const [gh, why] of cases) {
+        gh.runs = [{ ...finished, ...names }];
+        expect((await run(gh, '/pairrun bisect')).reactions).toEqual(['confused']);
+        expect(replies(gh)[0]?.body).toMatch(why);
+        expect(started(gh)).toEqual([]);
+      }
+    });
+
+    it('starts nothing without a result, while measuring, or on an untrusted PR', async () => {
+      const none = withResult(RED);
+      none.runs = [];
+      await run(none, '/pairrun bisect');
+      expect(replies(none)[0]?.body).toContain('no result for this commit yet');
+
+      const busy = withResult(RED);
+      busy.runs.push({
+        ...finished,
+        ...names,
+        id: 78,
+        status: 'in_progress',
+        created_at: '2026-12-20T10:30:00Z',
+      });
+      await run(busy, '/pairrun bisect');
+      expect(replies(busy)[0]?.body).toContain('still measuring');
+
+      const edits = withResult(RED);
+      edits.files = [{ filename: 'pairrun.yml' }];
+      await run(edits, '/pairrun bisect');
+      expect(replies(edits)[0]?.body).toContain("isn't bisected");
+      expect([none, busy, edits].flatMap(started)).toEqual([]);
+    });
+
+    it('takes the label off again when GitHub refuses the re-run', async () => {
+      const gh = withResult(RED);
+      gh.refuses = 'rerun';
+      expect((await run(gh, '/pairrun bisect')).reactions).toEqual(['confused']);
+      expect(gh.writes().some((w) => w.method === 'DELETE')).toBe(true);
+      expect(replies(gh)[0]?.body).toContain("couldn't start the bisection");
+    });
+
+    it('refuses people without write access, and waits for a full run asked for as well', async () => {
+      const gh = withResult(RED);
+      gh.access = {};
+      expect((await run(gh, '/pairrun bisect', 'mallory')).kind).toBe('refused');
+      expect(started(gh)).toEqual([]);
+      const both = withResult(RED);
+      await run(both, '/pairrun run full\n/pairrun bisect');
+      expect(started(both)[0]?.body).toEqual({ labels: ['pairrun: full'] });
+      expect(started(both)).toHaveLength(2);
+      expect(replies(both)[0]?.body).toContain('Ask for `/pairrun bisect` again');
+    });
+  });
+});
+
+describe('the bisect label in the report (§13 G8e)', () => {
+  const RED = analysis({ results: [lcp('regression')], outcome: 'regression' });
+  const bisection = {
+    commits: 6,
+    steps: [
+      { index: 4, sha: 'c'.repeat(40), subject: 'Bigger', pairs: 8, durationMs: 1, results: [] },
+    ],
+    answers: [
+      {
+        key: 'timing|browse|LCP',
+        id: 'lcp-123456',
+        name: 'LCP in "browse"',
+        found: { index: 4, sha: 'c'.repeat(40), subject: 'Bigger <img src=x> @octo' },
+      },
+    ],
+    durationMs: 60_000,
+  };
+  const labelled = (report: unknown) => {
+    const gh = new FakeGithub().withReport(report);
+    gh.pulls = gh.pulls.map((p) => ({ ...p, labels: [{ name: 'pairrun: bisect' }] }));
+    return gh;
+  };
+  const removed = (gh: FakeGithub) => gh.writes().filter((w) => w.method === 'DELETE').length;
+
+  it('names the commit, escaped, and takes the label off', async () => {
+    const gh = labelled(resultReport(RED, { ...context, prCommits: 6, bisection }));
+    await runReport(gh, settings());
+    const body = gh.comments[0]?.body ?? '';
+    expect(body).toContain('introduced in `ccccccc` (commit 4 of 6)');
+    expect(body).not.toContain('<img');
+    expect(body).not.toContain('/pairrun bisect');
+    expect(removed(gh)).toBe(1);
+  });
+
+  it('keeps the label for a result from before it, and drops it when the run failed', async () => {
+    const before = labelled(resultReport(RED, { ...context, prCommits: 6 }));
+    await runReport(before, settings());
+    expect(before.comments[0]?.body).toContain('comment `/pairrun bisect`');
+    expect(removed(before)).toBe(0);
+    const failed = labelled({ schema: REPORT_SCHEMA, kind: 'error', message: 'x', exitCode: 3 });
+    await runReport(failed, settings());
+    expect(removed(failed)).toBe(1);
+  });
+
+  it('still reports when the label cannot be taken off, and never tries without one', async () => {
+    const report = resultReport(RED, { ...context, bisection });
+    const stuck = labelled(report);
+    stuck.refuses = 'label';
+    const outcome = await runReport(stuck, settings());
+    expect(outcome.kind).toBe('reported');
+    expect(outcome.log.join()).toContain("Couldn't take the label");
+    const plain = new FakeGithub().withReport(report);
+    await runReport(plain, settings());
+    expect(removed(plain)).toBe(0);
   });
 });

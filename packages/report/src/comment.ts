@@ -12,6 +12,7 @@ import {
   SLOW_QUERY_RATIO,
   systemName,
   type AppFailure,
+  type Bisection,
   type Cause,
   type ComparisonAnalysis,
   type CountResult,
@@ -28,6 +29,7 @@ import {
 } from '@pairrun/analysis';
 import { logShiftToPercent } from '@pairrun/stats';
 
+import { bisectDetails, bisectLines } from './bisect.js';
 import { problemId, type Dismissal } from './dismiss.js';
 import { escape, escapeCode } from './escape.js';
 import { historyLines, timingEntries, type HistorySignal } from './history.js';
@@ -87,6 +89,10 @@ export interface CommentContext {
   readonly queryPlans?: { readonly shapes: number };
   /** The setup pairrun worked out, when the repository has no pairrun.yml (spec §13 A7). */
   readonly guess?: GuessContext;
+  /** How many commits the PR has along its own history, on a ⛔ (spec §13 F7a: offers to bisect). */
+  readonly prCommits?: number;
+  /** Which commit introduced each ⛔, when someone asked (spec §13 F7). */
+  readonly bisection?: Bisection;
   /** Added by the report workflow (G1, G6, I3): how the result is used on the PR. */
   readonly github?: GithubContext;
   /** Problems dismissed with `/pairrun dismiss` (spec §13 G7b), already out of the analysis. */
@@ -320,6 +326,21 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   // Where each regression and warning came from (F2, F6), most serious first.
   const causes = causeLines(analysis);
   if (causes.length > 0) lines.push(...causes, '');
+  // F7g: which commit it came with, or how to ask.
+  if (context.bisection !== undefined) {
+    const ids = new Set(dismissed.map((d) => d.id));
+    for (const line of bisectLines(context.bisection, ids)) lines.push(line, '');
+  } else if (
+    commands !== undefined &&
+    (context.prCommits ?? 0) > 1 &&
+    analysis.appFailure === undefined &&
+    problems(analysis).some((p) => p.verdict === 'regression')
+  ) {
+    lines.push(
+      `This PR has ${String(context.prCommits)} commits: comment \`/pairrun bisect\` to find the one that did it.`,
+      '',
+    );
+  }
   // H4: a second signal from the merged PRs' results and the last release check.
   if (context.history !== undefined) lines.push(...historyLines(context.history, escape));
   const remarks = [
@@ -374,6 +395,10 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   }
 
   if (context.guess !== undefined) lines.push(...guessDetails(context.guess), '');
+  if (context.bisection !== undefined) {
+    const details = bisectDetails(context.bisection);
+    if (details.length > 0) lines.push(...details, '');
+  }
 
   lines.push(
     '<details><summary>How this was measured</summary>',

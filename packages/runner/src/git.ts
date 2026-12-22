@@ -14,8 +14,9 @@
 
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
-import { dirname, resolve, sep } from 'node:path';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 import { isLockfile } from '@pairrun/probes';
@@ -116,8 +117,15 @@ export function prDiff(root: string, base: string, pr: string): Promise<string> 
 }
 
 /** The paths `prDiff` changes, as they are in `pr` (renames at their new path). */
-export async function changedPaths(root: string, base: string, pr: string): Promise<string[]> {
-  const out = await runGit(['diff', '--name-only', '-z', '-M', base, pr], root);
+export async function changedPaths(
+  root: string,
+  base: string,
+  pr: string,
+  options: { readonly renames?: boolean } = {},
+): Promise<string[]> {
+  // Without renames, a moved file is two paths: the old one and the new one.
+  const moved = options.renames === false ? '--no-renames' : '-M';
+  const out = await runGit(['diff', '--name-only', '-z', moved, base, pr], root);
   return out.split('\0').filter((path) => path !== '');
 }
 
@@ -236,17 +244,80 @@ export async function removeWorktree(root: string, dir: string): Promise<void> {
   await rm(folder, { recursive: true, force: true });
 }
 
+/** One commit of a branch, for bisection (spec §13 F7c). */
+export interface BranchCommit {
+  readonly sha: string;
+  /** The first line of its message. */
+  readonly subject: string;
+  readonly parents: readonly string[];
+}
+
+/**
+ * The commits `head` has and `base` doesn't, oldest first, along the branch's own line of
+ * history (first parents): what a merge brought in is one commit, the merge.
+ */
+export async function branchCommits(
+  root: string,
+  base: string,
+  head: string,
+): Promise<BranchCommit[]> {
+  const out = await runGit(
+    [
+      'log',
+      '--first-parent',
+      '--reverse',
+      '--no-color',
+      '--no-show-signature',
+      '--format=%H%x1f%P%x1f%s',
+      `${await resolveCommit(root, base)}..${await resolveCommit(root, head)}`,
+      '--',
+    ],
+    root,
+  );
+  return out
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => {
+      const [sha = '', parents = '', ...subject] = line.split('\x1f');
+      return {
+        sha,
+        parents: parents.split(' ').filter((p) => p !== ''),
+        subject: subject.join(' '),
+      };
+    });
+}
+
+/**
+ * Writes every file of a commit into `dir`, a plain folder: no worktree, no `.git`, and the
+ * repository's own index is left alone.
+ */
+export async function exportCommit(root: string, sha: string, dir: string): Promise<void> {
+  const scratch = await mkdtemp(join(tmpdir(), 'pairrun-index-'));
+  const env = { GIT_INDEX_FILE: join(scratch, 'index') };
+  try {
+    await runGit(['read-tree', await resolveCommit(root, sha)], root, env);
+    await mkdir(dir, { recursive: true });
+    await runGit(['checkout-index', '--all', '--force', `--prefix=${resolve(dir)}/`], root, env);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 /** The first 7 characters of a SHA, as git shows them, for messages. */
 export function shortSha(sha: string): string {
   return sha.slice(0, 7);
 }
 
 /** Runs git and returns its output untouched (a file's text must keep every character). */
-async function runGit(args: readonly string[], cwd: string): Promise<string> {
+async function runGit(
+  args: readonly string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv = {},
+): Promise<string> {
   try {
     const { stdout } = await execFileAsync('git', args, {
       cwd,
-      env: gitEnvironment(),
+      env: { ...gitEnvironment(), ...env },
       encoding: 'utf8',
       maxBuffer: MAX_OUTPUT_BYTES,
     });

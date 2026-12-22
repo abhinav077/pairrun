@@ -371,6 +371,14 @@ describe('a Spring Boot app stays away from other databases (§13 M35)', () => {
     ],
     ['its own settings', java('class C implements EnvironmentPostProcessor {}')],
     [
+      'settings as arguments',
+      java('class C { void a() { run(C.class, "--spring.datasource.url=" + url); } }'),
+    ],
+    [
+      'a persistence unit of its own',
+      java('class C { Object a() { return Persistence.createEntityManagerFactory("b", map); } }'),
+    ],
+    [
       'a database program',
       java('class C { void a() { new ProcessBuilder("psql", url).start(); } }'),
     ],

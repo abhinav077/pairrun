@@ -94,13 +94,13 @@ const OWN_CONNECTION = new RegExp(
     String.raw`\b\w*DataSource(Properties)?\s+\w+\s*\([^;{]*\)\s*(throws[\w\s,.]+)?\{`,
     String.raw`\bfun\s+\w+\s*\([^{=]*\)\s*:\s*\w*DataSource(Properties)?\b`,
     String.raw`\bDriver\s*\(\s*\)|\bdriver\.connect\s*\(|\bClass\.forName\s*\(\s*"[\w.]*(Driver|jdbc)`,
-    String.raw`\bFlyway\s*\.\s*configure\b|\bJdbi\s*\.\s*create\b|\bSql\s*\.\s*(newInstance|withInstance)\b|\bDatabase\s*\.\s*connect\s*\(|\bDSL\s*\.\s*using\s*\(\s*["\w.]*url`,
+    String.raw`\bFlyway\s*\.\s*configure\b|\bJdbi\s*\.\s*create\b|\bPersistence\s*\.\s*createEntityManagerFactory\b|\bSql\s*\.\s*(newInstance|withInstance)\b|\bDatabase\s*\.\s*connect\s*\(|\bDSL\s*\.\s*using\s*\(\s*["\w.]*url`,
   ].join('|'),
   'i',
 );
 /** Code that changes the settings before the app reads them. */
 const OWN_SETTINGS =
-  /\b(EnvironmentPostProcessor|ApplicationContextInitializer|PropertySourceLoader|PropertySourceLocator|ConfigDataLoader|ApplicationEnvironmentPreparedEvent|Dotenv\w*)\b|\bSystem\s*\.\s*(setProperty|setProperties|getProperties)\b|\.\s*(addFirst|addBefore|setEnvironment|setAddCommandLineProperties)\s*\(|\bgetPropertySources\b|@PropertySource\s*\([^)]*(?:file:|\$\{|https?:)|\bDataSourceProperties\b[\s\S]*\.\s*setUrl\s*\(|\.\s*(setJdbcUrl|setDataSourceUrl)\s*\(/;
+  /\b(EnvironmentPostProcessor|ApplicationContextInitializer|PropertySourceLoader|PropertySourceLocator|ConfigDataLoader|ApplicationEnvironmentPreparedEvent|Dotenv\w*)\b|\bSystem\s*\.\s*(setProperty|setProperties|getProperties)\b|\.\s*(addFirst|addBefore|setEnvironment|setAddCommandLineProperties)\s*\(|\bgetPropertySources\b|["']--spring\.|@PropertySource\s*\([^)]*(?:file:|\$\{|https?:)|\bDataSourceProperties\b[\s\S]*\.\s*setUrl\s*\(|\.\s*(setJdbcUrl|setDataSourceUrl)\s*\(/;
 /** A program that works on databases, started by the app or its build. */
 const DATABASE_PROGRAM =
   /["'\s/](psql|pg_restore|pg_dump|createdb|dropdb|mysql|mysqladmin|mongosh?|redis-cli|sqlplus|flyway|liquibase)["'\s]/;

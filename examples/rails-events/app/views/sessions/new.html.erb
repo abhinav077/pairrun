@@ -1,0 +1,8 @@
+<% content_for :title, "Log in" %>
+<h1>Log in</h1>
+<% if flash[:alert] %><p role="alert"><%= flash[:alert] %></p><% end %>
+<%= form_with url: session_path do |form| %>
+  <p><%= form.label :email %> <%= form.email_field :email, required: true, autocomplete: "username" %></p>
+  <p><%= form.label :password %> <%= form.password_field :password, required: true, autocomplete: "current-password" %></p>
+  <%= form.button "Log in" %>
+<% end %>

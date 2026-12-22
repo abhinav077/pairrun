@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title><%= content_for(:title) || "Events" %></title>
+    <%= csrf_meta_tags %>
+    <link rel="icon" href="data:,">
+    <%= stylesheet_link_tag "application" %>
+  </head>
+  <body>
+    <nav><%= link_to "Events", root_path %> <%= link_to "My events", my_events_path %></nav>
+    <main><%= yield %></main>
+  </body>
+</html>

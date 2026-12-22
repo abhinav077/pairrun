@@ -1,0 +1,8 @@
+<% content_for :title, @event.name %>
+<h1><%= @event.name %></h1>
+<p><%= @event.venue.name %></p>
+<ol>
+  <% @event.talks.each do |talk| %>
+    <li><%= talk.title %></li>
+  <% end %>
+</ol>

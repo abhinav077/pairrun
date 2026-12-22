@@ -1,0 +1,33 @@
+# pairrun's settings for the events app (spec §13 M34): Rails and Postgres, with plain commands.
+#
+#   pairrun compare --base main --pr my-branch --config examples/rails-events/pairrun.yml
+#
+# The app sends OpenTelemetry spans (config/initializers/tracing.rb), and pairrun points them at
+# itself.
+version: 1
+app:
+  # The gems go into the checkout (vendor/bundle), so each side has its own. zz_pairrun.rb turns off
+  # the redirect to HTTPS in pairrun's own copy only: pairrun opens the app on http://localhost.
+  build: >-
+    bundle config set --local path vendor/bundle
+    && bundle config set --local without 'development test'
+    && bundle install
+    && echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = false; c.hosts.clear }' > config/initializers/zz_pairrun.rb
+    && RAILS_ENV=production SECRET_KEY_BASE=pairrun-test-key-only-not-secret bin/rails assets:precompile
+  # Solid Cache has a database of its own, next to the app's.
+  start: CACHE_DATABASE_URL="${DATABASE_URL}_cache" RAILS_ENV=production SECRET_KEY_BASE=pairrun-test-key-only-not-secret bin/rails server -b 127.0.0.1 -p $PORT
+  ready: /up
+  services: docker-compose.db.yml
+  # On an empty database this makes the tables, then runs db/seeds.rb.
+  seed: CACHE_DATABASE_URL="${DATABASE_URL}_cache" RAILS_ENV=production SECRET_KEY_BASE=pairrun-test-key-only-not-secret bin/rails db:prepare
+  database:
+    service: db
+    url_env: DATABASE_URL
+    # Count the queries from the app's spans, not from Postgres's log: only the spans know
+    # which line of the app sent each one.
+    queries: false
+flows:
+  - list.flow.ts
+  - account.flow.ts
+auth:
+  setup: login.setup.ts

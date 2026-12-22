@@ -1,0 +1,23 @@
+# DATABASE_URL gives the address when it's set. Without it: the database of docker-compose.db.yml.
+default: &default
+  adapter: postgresql
+  encoding: unicode
+  max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>
+  host: 127.0.0.1
+  port: 5437
+  username: events
+  password: events
+
+development:
+  <<: *default
+  database: events_development
+
+# Two databases, as in a new Rails 8 app: the app's own, and Solid Cache's.
+production:
+  primary: &primary_production
+    <<: *default
+    database: events
+  cache:
+    <<: *primary_production
+    database: events_cache
+    migrations_paths: db/cache_migrate

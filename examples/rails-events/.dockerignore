@@ -1,0 +1,5 @@
+.bundle
+vendor/bundle
+public/assets
+log
+tmp

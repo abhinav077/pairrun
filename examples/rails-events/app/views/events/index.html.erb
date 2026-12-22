@@ -1,0 +1,7 @@
+<% content_for :title, "Events" %>
+<h1>Events</h1>
+<ul>
+  <% @events.each do |event| %>
+    <li><%= link_to event.name, event %>, <%= event.venue.name %></li>
+  <% end %>
+</ul>

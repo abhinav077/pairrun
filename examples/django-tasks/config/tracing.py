@@ -8,6 +8,7 @@ tool. Where the spans go comes from the environment (OTEL_EXPORTER_OTLP_ENDPOINT
 and without it there's no tracing.
 """
 
+import functools
 import inspect
 import os
 import sys
@@ -43,6 +44,28 @@ class AppLines(SpanProcessor):
             span.set_attribute("code.stacktrace", "\n".join(lines))
 
 
+@functools.lru_cache(maxsize=1024)
+def view_place(view, method):
+    """A view's file, first line and name; for a class-based view, its method's (`get`), or the
+    class's own when the method is Django's. None when neither is this app's code."""
+    view_class = getattr(view, "view_class", None) or getattr(view, "cls", None)
+    if view_class is not None:
+        # A Django REST framework viewset maps `get` to `list` or `retrieve`.
+        method = (getattr(view, "actions", None) or {}).get(method, method)
+        view = getattr(view_class, method, None)
+    code = getattr(inspect.unwrap(view), "__code__", None) if view is not None else None
+    if code is not None and is_app_file(code.co_filename):
+        return code.co_filename, code.co_firstlineno, inspect.unwrap(view).__qualname__
+    if view_class is not None:
+        try:
+            file, line = inspect.getsourcefile(view_class), inspect.getsourcelines(view_class)[1]
+        except (OSError, TypeError):
+            return None
+        if file is not None and is_app_file(file):
+            return file, line, view_class.__qualname__
+    return None
+
+
 class ViewLineMiddleware:
     """Puts the view's file, line and name on the request's span."""
 
@@ -53,13 +76,12 @@ class ViewLineMiddleware:
         return self.get_response(request)
 
     def process_view(self, request, view, args, kwargs):
-        view = inspect.unwrap(getattr(view, "view_class", view))
-        code = getattr(view, "__code__", None)
-        if code is not None and is_app_file(code.co_filename):
+        place = view_place(view, request.method.lower())
+        if place is not None:
             span = trace.get_current_span()
-            span.set_attribute("code.file.path", code.co_filename)
-            span.set_attribute("code.line.number", code.co_firstlineno)
-            span.set_attribute("code.function.name", view.__qualname__)
+            span.set_attribute("code.file.path", place[0])
+            span.set_attribute("code.line.number", place[1])
+            span.set_attribute("code.function.name", place[2])
 
 
 def start_tracing():

@@ -88,7 +88,15 @@ interface PackageJson {
 /** Looks at the app in `dir` (the folder pairrun.yml goes in). */
 export function detectProject(dir: string): Detection {
   const notes: string[] = [];
-  const pkg = readJson(join(dir, 'package.json'));
+  const json = readJson(join(dir, 'package.json'));
+  // A Django app often has a package.json too, only to build its CSS or scripts.
+  const assetsOnly = json !== undefined && isDjangoWithAssets(dir, json);
+  const pkg = assetsOnly ? undefined : json;
+  if (assetsOnly) {
+    notes.push(
+      'Django: package.json looks like it only builds CSS or scripts. If your pages need them, add its install and build commands to app.build',
+    );
+  }
   const packageManager = pkg === undefined ? undefined : findPackageManager(dir, pkg);
   const framework = pkg === undefined ? undefined : findFramework(pkg);
   const commands =
@@ -306,6 +314,17 @@ function otherStacks(dir: string, notes: string[]): OtherStack {
   return {};
 }
 
+/** `manage.py` next to a package.json that starts no server of its own. */
+function isDjangoWithAssets(dir: string, pkg: PackageJson): boolean {
+  if (!existsSync(join(dir, 'manage.py'))) return false;
+  const start = pkg.scripts?.['start'];
+  const framework = findFramework(pkg)?.name;
+  return (
+    (framework === undefined || framework === 'Vite') &&
+    (start === undefined || isDevServer(start) || /\bwatch\b/.test(start))
+  );
+}
+
 const VENV_PYTHON = '.venv/bin/python';
 
 /**
@@ -322,6 +341,11 @@ function djangoApp(dir: string, notes: string[]): OtherStack {
   const has = (name: RegExp): boolean => name.test(packages);
 
   const install = pythonInstall(dir);
+  if (install === undefined) {
+    notes.push(
+      "Django: no list of Python packages found (requirements.txt, uv.lock, poetry.lock, Pipfile or a pyproject.toml with dependencies). Set app.build to a command that installs them into .venv, or the app won't start",
+    );
+  }
   const collect = /^\s*STATIC_ROOT\s*=/m.test(settings);
   const build =
     install === undefined || !collect
@@ -345,15 +369,24 @@ function djangoApp(dir: string, notes: string[]): OtherStack {
   );
   if (!has(/\bopentelemetry/)) {
     notes.push(
-      "Django: pairrun counts the queries without any setup. To name the line behind each one, copy the guide's 80 lines of tracing into the app (guide/django.md)",
+      "Django: pairrun counts the queries without any setup. To name the line behind each one, copy the guide's tracing.py into the app (guide/django.md)",
+    );
+  }
+  if (has(/\bopentelemetry/)) {
+    notes.push(
+      "Django: the app has OpenTelemetry already. If its query spans carry the app's own lines (guide/django.md), set app.database.queries: false to have the queries counted from them",
+    );
+  }
+  const urlEnv = djangoDatabaseVariable(settings);
+  const postgres = has(/\bpsycopg/);
+  if (postgres && urlEnv === undefined) {
+    notes.push(
+      "Django: the settings don't seem to read one database address. pairrun gives the app its database as DATABASE_URL: read that in the settings when it's set (dj-database-url does it in one line), or the app would use another database",
     );
   }
 
   const command = seedCommand(dir);
-  const urls = findPythonFiles(dir)
-    .filter((path) => path.endsWith('urls.py'))
-    .map(readText)
-    .join('\n');
+  const urls = djangoUrls(dir, settings);
   const health = HEALTH_PATHS.find((path) =>
     new RegExp(`path\\(\\s*r?['"]\\^?${path.slice(1)}/?\\$?['"]`).test(urls),
   );
@@ -367,7 +400,7 @@ function djangoApp(dir: string, notes: string[]): OtherStack {
     startFrom: gunicorn ? "gunicorn and the settings' WSGI_APPLICATION" : 'manage.py',
     migrate: `${VENV_PYTHON} manage.py migrate --noinput`,
     ...(command === undefined ? {} : { seed: `${VENV_PYTHON} manage.py ${command}` }),
-    ...(has(/\bpsycopg/) ? { postgres: { urlEnv: djangoDatabaseVariable(settings) } } : {}),
+    ...(postgres ? { postgres: { urlEnv: urlEnv ?? 'DATABASE_URL' } } : {}),
     ...(health === undefined ? {} : { health: `${health}${slash}` }),
   };
 }
@@ -382,12 +415,23 @@ function pythonInstall(dir: string): string | undefined {
   const pip = `python3 -m venv .venv && ${VENV_PYTHON} -m pip install`;
   const requirements = has('requirements.txt') ? 'requirements.txt' : requirementFiles(dir)[0];
   if (requirements !== undefined) return `${pip} -r ${requirements}`;
-  return has('pyproject.toml') ? `${pip} .` : undefined;
+  if (has('Pipfile')) {
+    const how = has('Pipfile.lock') ? '--deploy' : '--skip-lock';
+    return `PIPENV_VENV_IN_PROJECT=1 pipx run pipenv install ${how}`;
+  }
+  // Not `pip install .`: an app with several folders isn't a package pip can build.
+  const project = readText(join(dir, 'pyproject.toml'));
+  if (/^\s*\[project\]/m.test(project) && /^\s*dependencies\s*=/m.test(project)) {
+    return 'pipx run uv sync --no-dev --no-install-project';
+  }
+  return /^\s*\[tool\.poetry\.dependencies\]/m.test(project)
+    ? 'POETRY_VIRTUALENVS_IN_PROJECT=true pipx run poetry install --only main --no-root'
+    : undefined;
 }
 
 /** `requirements/production.txt` and the like, the production ones first. */
 function requirementFiles(dir: string): string[] {
-  const names = ['production', 'prod', 'base', 'common'];
+  const names = ['production', 'prod', 'base', 'common', 'local', 'development', 'dev'];
   return names
     .map((name) => `requirements/${name}.txt`)
     .filter((path) => existsSync(join(dir, path)));
@@ -405,21 +449,53 @@ function findPythonFiles(dir: string): string[] {
   return sourceFiles(dir).filter((path) => path.endsWith('.py'));
 }
 
-/** The variable the settings read the database's address from. */
-function djangoDatabaseVariable(settings: string): string {
-  return (
+/**
+ * The routes served from the site's top: the root `urls.py` and those it includes without a
+ * prefix. A health route anywhere else has a prefix this can't tell. With no ROOT_URLCONF to go
+ * by, all of them.
+ */
+function djangoUrls(dir: string, settings: string): string {
+  const files = findPythonFiles(dir);
+  const read = (module: string): string => {
+    const path = `${module.replaceAll('.', '/')}.py`;
+    const found = files.find((file) => `/${relative(dir, file)}`.endsWith(`/${path}`));
+    return found === undefined ? '' : readText(found);
+  };
+  const root = /ROOT_URLCONF\s*=\s*['"]([\w.]+)['"]/.exec(settings)?.[1];
+  if (root === undefined) {
+    return files
+      .filter((path) => path.endsWith('urls.py'))
+      .map(readText)
+      .join('\n');
+  }
+  const top = read(root);
+  const included = top.matchAll(
+    /path\(\s*r?(?:''|""|'\^'|"\^")\s*,\s*include\(\s*\(?\s*['"]([\w.]+)['"]/g,
+  );
+  return [top, ...[...included].map((match) => read(match[1] ?? ''))].join('\n');
+}
+
+/** The variable the settings read the database's address from, if they read one. */
+function djangoDatabaseVariable(settings: string): string | undefined {
+  const named =
     (/environ(?:\.get\(|\[)\s*['"]([A-Z_]*(?:DATABASE|POSTGRES|PG|DB)[A-Z_]*URL)['"]/.exec(
       settings,
     ) ??
       /\b(?:env|config|getenv|db|db_url)\(\s*(?:env\s*=\s*)?['"]([A-Z_]*(?:DATABASE|POSTGRES|PG|DB)[A-Z_]*URL)['"]/.exec(
         settings,
-      ))?.[1] ?? 'DATABASE_URL'
+      ))?.[1];
+  // dj-database-url and django-environ read DATABASE_URL when nothing else is named.
+  return (
+    named ?? (/\bdj_database_url\b|\bdb(?:_url)?\(/.test(settings) ? 'DATABASE_URL' : undefined)
   );
 }
 
 /** A management command that makes data, like `<app>/management/commands/seed.py`. */
 function seedCommand(dir: string): string | undefined {
-  return listDirs(dir)
+  // Apps are often one folder down (`apps/shop/`).
+  const folders = listDirs(dir).filter((name) => !['node_modules', 'venv'].includes(name));
+  return folders
+    .flatMap((app) => [app, ...listDirs(join(dir, app)).map((inner) => join(app, inner))])
     .flatMap((app) => listFiles(join(dir, app, 'management/commands')))
     .map((name) => /^(seed\w*|populate\w*|create_demo\w*|load_demo\w*)\.py$/.exec(name)?.[1])
     .filter((name): name is string => name !== undefined)

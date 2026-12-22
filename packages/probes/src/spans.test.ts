@@ -232,6 +232,24 @@ describe('spansToRun: request handlers (D6g)', () => {
     ]);
     expect(spansToRun([], options)).not.toHaveProperty('handlers');
   });
+
+  it('keeps regex routes apart, and drops only a query string', () => {
+    const { handlers } = spansToRun(
+      [
+        request(1100, 5, { 'http.route': '^notes/(?P<pk>\\d+)/$' }),
+        request(1200, 5, { 'http.route': '^notes/(?P<slug>[\\w-]+)/edit/$' }),
+        request(1300, 5, { 'http.route': '/files/:id?' }),
+        request(1400, 5, { 'http.route': '/search?q=shoes' }),
+      ],
+      options,
+    );
+    expect(handlers?.map((handler) => handler.route)).toEqual([
+      'GET /^notes/(?P<pk>\\d+)/$',
+      'GET /^notes/(?P<slug>[\\w-]+)/edit/$',
+      'GET /files/:id?',
+      'GET /search',
+    ]);
+  });
 });
 
 describe('spansToRun: calls', () => {

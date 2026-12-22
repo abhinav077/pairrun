@@ -76,7 +76,41 @@ install_pairrun() {
   echo "pairrun: built pairrun $version from source."
 }
 
-# Playwright's Chromium, the version the installed pairrun's Playwright expects.
+# Playwright's Chromium, the version the installed pairrun's Playwright expects, with the system
+# packages Playwright asks for. GitHub's machines already have the libraries Chromium needs, so
+# what's left is mostly fonts, and Ubuntu's mirror is now and then very slow (11 minutes for
+# 22 MB, on 22 December 2026). So: 2 minutes for the packages, and then on without them when no
+# library is missing. A machine without sudo, or with a library missing, waits as long as it takes.
 install_pairrun_browser() {
-  (cd "$PAIRRUN_ROOT" && npx --no-install playwright install --with-deps chromium)
+  (
+    cd "$PAIRRUN_ROOT"
+    npx --no-install playwright install chromium
+    local code=0
+    if sudo -n true 2> /dev/null && command -v timeout > /dev/null; then
+      # As root from the start: a user's timeout can't stop an apt-get that sudo started.
+      # timeout signals the whole group, so no download goes on beside the measurement.
+      sudo -n -H env "PATH=$PATH" timeout --kill-after=20 "${PAIRRUN_DEPS_SECONDS:-120}" \
+        npx --no-install playwright install-deps chromium || code=$?
+      if [ "$code" = 0 ]; then return 0; fi
+      sudo -n dpkg --configure -a || true
+      if { [ "$code" = 124 ] || [ "$code" = 137 ]; } && pairrun_browser_has_libraries; then
+        echo "::notice title=pairrun::Ubuntu's package server is slow right now, so pairrun went on without some extra fonts. Base and the PR are drawn with the same fonts either way."
+        return 0
+      fi
+    fi
+    npx --no-install playwright install-deps chromium
+  )
+}
+
+# Whether every installed Chromium finds all its shared libraries (ldd names those it doesn't).
+pairrun_browser_has_libraries() {
+  local folder file output found=1
+  while read -r folder; do
+    while read -r file; do
+      output=$(ldd "$file" 2>&1) || return 1
+      if [[ "$output" == *'not found'* ]]; then return 1; fi
+      found=0
+    done < <(find "$folder" -type f \( -name chrome -o -name headless_shell -o -name chrome-headless-shell \) 2> /dev/null)
+  done < <(npx --no-install playwright install --dry-run chromium | sed -n 's/^ *Install location: *//p')
+  return "$found"
 }

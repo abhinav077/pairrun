@@ -432,7 +432,7 @@ pnpm pairrun compare --base-url http://localhost:3011 --pr-url http://localhost:
 
 It prints `⛔ LCP regression in "browse"`, and lists the swapped image requests.
 
-Three smaller ones show other back ends, each with an N+1 and a slow page you can plant: [`examples/express-library`](examples/express-library) (Express and Postgres), [`examples/django-tasks`](examples/django-tasks) (Django and Postgres) and [`examples/laravel-recipes`](examples/laravel-recipes) (Laravel and Postgres; needs PHP and Composer). With Docker running:
+Three smaller ones show other back ends, each with an N+1 and a slow page you can plant: [`examples/express-library`](examples/express-library) (Express and Postgres), [`examples/django-tasks`](examples/django-tasks) (Django and Postgres) and [`examples/laravel-recipes`](examples/laravel-recipes) (Laravel and Postgres; needs PHP with `pdo_pgsql`, and Composer). With Docker running:
 
 ```bash
 git switch -c slow-page

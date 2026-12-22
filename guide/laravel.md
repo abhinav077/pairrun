@@ -2,11 +2,11 @@
 
 pairrun works with Laravel the same way as with Node: it builds and starts base and the PR, runs your flows on both, and compares. This page is what's different.
 
-`npx pairrun init` recognises a Laravel app (`artisan`, and `laravel/framework` in `composer.json`) and fills in `pairrun.yml`: `composer install`, a `.env` with a key of its own, your Vite or Mix assets, `migrate`, your seeder, and the health route `/up`. A complete example is in [`examples/laravel-recipes`](../examples/laravel-recipes).
+`npx pairrun init` recognises a Laravel app (`artisan`, and `laravel/framework` in `composer.json`) and fills in `pairrun.yml`: `composer install`, a `.env` with a test key, your Vite or Mix assets, `migrate`, your seeder, and the health route `/up`. A complete example is in [`examples/laravel-recipes`](../examples/laravel-recipes).
 
 ```yaml
 app:
-  build: composer install --no-interaction --no-progress && ([ -f .env ] || cp .env.example .env) && (grep -q '^APP_KEY=.' .env || php artisan key:generate --force)
+  build: composer install --no-interaction --no-progress && ([ -f .env ] || cp .env.example .env) && (grep -qE '^APP_KEY="?[^"[:space:]]' .env || (echo; echo APP_KEY=pairrun-test-key-only-not-secret) >> .env)
   start: cd public && APP_ENV=production APP_DEBUG=false XDEBUG_MODE=off PHP_CLI_SERVER_WORKERS=8 php -S 127.0.0.1:$PORT ../vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php
   ready: /up
   services: docker-compose.db.yml
@@ -25,6 +25,7 @@ app:
 - **`ready`** should be a route that doesn't touch the database, because pairrun makes the tables after the app answers. `/up` is one. Without a health route, a file such as `/robots.txt` works.
 - **The seeder** should make the same rows every time. With factories, put `fake()->seed(1);` at the top of `DatabaseSeeder`'s `run()`.
 - **PHP's version:** GitHub's `ubuntu-latest` has PHP 8.5, `ubuntu-24.04` has 8.3 (the workflows' `runs-on` input). For another version or a missing extension, use Docker Compose (below).
+- **Redis or Memcached:** if the app uses one, the Compose file in `services` has to start it too.
 - **Your own keys** (Stripe and so on), and `COMPOSER_AUTH` for private packages, go under `app.secrets`.
 
 ## The line behind a finding
@@ -40,6 +41,8 @@ It sends OpenTelemetry spans and needs no package and no PHP extension. (OpenTel
 
 - an **N+1 query** names the line that sent it. Most come from a Blade view (`{{ $recipe->author->name }}`) after a `with('author')` went missing in the controller, so pairrun looks at both: the line of the `.blade.php`, and the controller's line that made the view;
 - a **slower page** names the code that got slower: "🐢 **list** · slower on the server: `GET /` (`RecipeController::index`, `app/Http/Controllers/RecipeController.php:10`) 24 ms → 78 ms", and the changed line nearest to it. Invokable controllers and closures in a route file work too.
+
+Before Laravel 11, a line in a Blade view can be a few lines off, because Laravel had no way to look it up yet; the controller's line is exact.
 
 Two things have no line: the query behind a route parameter (`show(Recipe $recipe)`), and the session's and cache's own queries, because Laravel sends them and none of your code is involved.
 

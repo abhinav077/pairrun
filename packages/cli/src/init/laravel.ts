@@ -18,6 +18,12 @@ const OLDER_GITHUB_MACHINE = 'ubuntu-24.04';
 const NOT_ON_GITHUB =
   /^ext-(swoole|openswoole|opentelemetry|grpc|protobuf|event|ev|uv|oci8|sqlsrv|pdo_sqlsrv|rdkafka|relay|ffmpeg|v8js|blackfire|newrelic|ddtrace)$/;
 
+/**
+ * The app's key when its .env has none: 32 characters, as Laravel wants. The same on both sides,
+ * because some addresses depend on it (Livewire 4's), and they have to match between base and PR.
+ */
+const TEST_KEY = 'pairrun-test-key-only-not-secret';
+
 type Version = readonly [number, number];
 
 interface Package {
@@ -62,7 +68,15 @@ export function laravelApp(
       'Laravel: there is no composer.lock, so base and the PR could install different versions of a package. Commit it',
     );
   }
-  phpNotes(dir, composer, required, seeder !== '', notes);
+  // As chooseApp decides: a Compose file with the app and its database, and none with only that.
+  const usable = compose.filter((file) => !runsOnlyPartOfTheApp(dir, file));
+  const inCompose =
+    usable.some((file) => file.appServices.length > 0 && file.postgres.length > 0) &&
+    !usable.some((file) => file.appServices.length === 0 && file.postgres.length > 0);
+  if (!inCompose) {
+    phpNotes(dir, composer, required, seeder !== '', notes);
+    serviceNotes(env, notes);
+  }
   databaseNotes(database, notes);
   if (seeder !== '' && usesRandomData(dir, seeder)) {
     notes.push(
@@ -75,15 +89,17 @@ export function laravelApp(
     /\bforceScheme\(\s*['"]https|\bforceHttps\(/.test(readText(path)),
   );
   const environment = https ? 'staging' : 'production';
-  if (https) {
+  if (https && !inCompose) {
     notes.push(
       'Laravel: the app forces HTTPS links, and pairrun opens it on http://localhost, so app.start says APP_ENV=staging. If the pages still link to https://, force it only when app()->isProduction()',
     );
   }
-  notes.push(
-    "Laravel: app.start uses PHP's own small server, as artisan serve does: the same PHP and opcache as in production, but now and then two requests at once wait for each other. If your pages send many at once, run your real server instead (guide/laravel.md)",
-  );
-  if ('laravel/octane' in required) {
+  if (!inCompose) {
+    notes.push(
+      "Laravel: app.start uses PHP's own small server, as artisan serve does: the same PHP and opcache as in production, but now and then two requests at once wait for each other. If your pages send many at once, run your real server instead (guide/laravel.md)",
+    );
+  }
+  if ('laravel/octane' in required && !inCompose) {
     notes.push(
       'Laravel: the app has Octane. If production runs on it, set app.start to its server, like php artisan octane:start --host=127.0.0.1 --port=$PORT',
     );
@@ -93,11 +109,13 @@ export function laravelApp(
     notes.push(
       Object.keys(packages).some((name) => name.startsWith('open-telemetry/'))
         ? "Laravel: OpenTelemetry's packages don't say which line sent a query. To have pairrun name it, copy the guide's TracingServiceProvider.php into the app (guide/laravel.md)"
-        : "Laravel: pairrun counts Postgres queries without any setup. To name the line behind each one, copy the guide's TracingServiceProvider.php into the app (guide/laravel.md)",
+        : database.kind !== 'pgsql'
+          ? "Laravel: to have pairrun count the queries and name the line behind each one, copy the guide's TracingServiceProvider.php into the app (guide/laravel.md)"
+          : "Laravel: pairrun counts Postgres queries without any setup. To name the line behind each one, copy the guide's TracingServiceProvider.php into the app (guide/laravel.md)",
     );
   } else if (tracing === 'unused') {
     notes.push(
-      "Laravel: TracingServiceProvider isn't in bootstrap/providers.php, so it sends nothing. Add it there, then set app.database.queries: false (guide/laravel.md)",
+      `Laravel: TracingServiceProvider isn't in ${existsSync(join(dir, 'bootstrap/providers.php')) ? 'bootstrap/providers.php' : "config/app.php's providers"}, so it sends nothing. Add it there${database.kind === 'pgsql' ? ', then set app.database.queries: false' : ''} (guide/laravel.md)`,
     );
   }
 
@@ -106,17 +124,15 @@ export function laravelApp(
   const router = existsSync(join(dir, 'server.php'))
     ? '../server.php'
     : '../vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php';
-  const health = healthRoute(dir) ?? staticFile(dir);
+  const health = healthRoute(dir, env) ?? staticFile(dir);
   return {
     stack: {
       framework: 'Laravel',
       build: [
         // Seeders and factories use Faker, which is a development package.
         `composer install --no-interaction --no-progress${seeder === '' ? ' --no-dev' : ''}`,
-        example === undefined
-          ? "([ -f .env ] || echo 'APP_KEY=' > .env)"
-          : `([ -f .env ] || cp ${example} .env)`,
-        "(grep -q '^APP_KEY=.' .env || php artisan key:generate --force)",
+        example === undefined ? 'touch .env' : `([ -f .env ] || cp ${example} .env)`,
+        `(grep -qE '^APP_KEY="?[^"[:space:]]' .env || (echo; echo APP_KEY=${TEST_KEY}) >> .env)`,
         ...(assets === undefined ? [] : [assets]),
       ].join(' && '),
       start: `cd public && ${connection}APP_ENV=${environment} APP_DEBUG=false XDEBUG_MODE=off PHP_CLI_SERVER_WORKERS=8 php -S 127.0.0.1:$PORT ${router}`,
@@ -133,9 +149,9 @@ export function laravelApp(
         : {}),
       ...(health === undefined ? {} : { health }),
     },
-    compose: compose.filter((file) => !runsOnlyPartOfTheApp(dir, file)),
+    compose: usable,
     // The build copies the example, so only the names it leaves empty can be missing.
-    envExample: example === undefined ? [] : emptyNames(readText(join(dir, example))),
+    envExample: example === undefined ? [] : emptyNames(readText(join(dir, example)), env),
   };
 }
 
@@ -224,6 +240,28 @@ function usesRandomData(dir: string, seeder: string): boolean {
     texts.some((text) => /\bfake\(\)|\$?\bfaker\b|::factory\(|\bfactory\(/.test(text)) &&
     !texts.some((text) => /->seed\(\s*\d|\bmt_srand\(\s*\d/.test(text))
   );
+}
+
+/** Sessions, cache or queue in Redis or Memcached: pairrun only starts what `services` names. */
+function serviceNotes(env: ReadonlyMap<string, string>, notes: string[]): void {
+  const names = [
+    'SESSION_DRIVER',
+    'CACHE_STORE',
+    'CACHE_DRIVER',
+    'QUEUE_CONNECTION',
+    'BROADCAST_CONNECTION',
+  ];
+  for (const [value, name] of [
+    ['redis', 'Redis'],
+    ['memcached', 'Memcached'],
+  ] as const) {
+    const using = names.filter((key) => env.get(key) === value);
+    if (using.length > 0) {
+      notes.push(
+        `Laravel: ${using.join(', ')} in .env.example ${using.length === 1 ? 'says' : 'say'} ${value}. Make sure the Compose file in app.services starts ${name} too, on the port the app uses, or choose another one at the start of app.start and app.seed (like ${using[0] ?? ''}=file)`,
+      );
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -350,13 +388,22 @@ function tracingProvider(dir: string): 'used' | 'unused' | 'missing' {
 // ---------------------------------------------------------------------------
 
 /** The health route: the one bootstrap/app.php names, or one written in the route files. */
-function healthRoute(dir: string): string | undefined {
+function healthRoute(dir: string, env: ReadonlyMap<string, string>): string | undefined {
   const bootstrap = withoutComments(readText(join(dir, 'bootstrap/app.php')));
   const named = /\bhealth:\s*['"]\/?([^'"{]+)['"]/.exec(bootstrap)?.[1];
   if (named !== undefined) return `/${named}`;
   const apiPrefix = /\bapiPrefix:\s*['"]\/?([^'"]*)['"]/.exec(bootstrap)?.[1] ?? 'api';
+  // Routes in web.php start a session. With sessions in the database (the default since Laravel 11)
+  // they fail until the tables are there, and pairrun makes those once the app is ready.
+  const sessions = readText(join(dir, 'config/session.php'));
+  const driver =
+    env.get('SESSION_DRIVER') ??
+    /['"]driver['"]\s*=>\s*(?:env\(\s*['"]SESSION_DRIVER['"]\s*,\s*)?['"](\w+)['"]/.exec(
+      withoutComments(sessions),
+    )?.[1] ??
+    'database';
   const paths = [
-    ...routesAtTheTop(readText(join(dir, 'routes/web.php'))),
+    ...(driver === 'database' ? [] : routesAtTheTop(readText(join(dir, 'routes/web.php')))),
     ...routesAtTheTop(readText(join(dir, 'routes/api.php'))).map((path) =>
       `/${apiPrefix}${path}`.replace('//', '/'),
     ),
@@ -460,13 +507,21 @@ function readEnv(path: string): Map<string, string> {
   );
 }
 
-/** The variables an example file names without a value, the key the build makes left out. */
-function emptyNames(text: string): string[] {
-  return [
-    ...text.matchAll(/^[ \t]*(?:export[ \t]+)?(\w+)[ \t]*=[ \t]*(?:""|''|null)?[ \t]*(?:#.*)?$/gm),
-  ]
+/**
+ * The variables an example file names without a value. Left out: the key, which the build makes,
+ * and what every new Laravel app's file leaves empty for a service this app doesn't use.
+ */
+function emptyNames(text: string, env: ReadonlyMap<string, string>): string[] {
+  const s3 = env.get('FILESYSTEM_DISK') === 's3' || env.get('MAIL_MAILER') === 'ses';
+  const pusher = [env.get('BROADCAST_CONNECTION'), env.get('BROADCAST_DRIVER')].includes('pusher');
+  return [...text.matchAll(/^[ \t]*(?:export[ \t]+)?(\w+)[ \t]*=[ \t]*(?:""|'')?[ \t]*(?:#.*)?$/gm)]
     .map((match) => match[1] ?? '')
-    .filter((name) => name !== 'APP_KEY');
+    .filter(
+      (name) =>
+        name !== 'APP_KEY' &&
+        (s3 || !name.startsWith('AWS_')) &&
+        (pusher || !name.startsWith('PUSHER_')),
+    );
 }
 
 /** The .php files under a folder, a few folders deep. */

@@ -48,8 +48,7 @@ describe('Laravel (§13 M33)', () => {
     const found = detectProject(join(ROOT, 'examples/laravel-recipes'));
     expect(found).toMatchObject({
       framework: 'Laravel',
-      build:
-        "composer install --no-interaction --no-progress && ([ -f .env ] || cp .env.example .env) && (grep -q '^APP_KEY=.' .env || php artisan key:generate --force)",
+      build: `composer install --no-interaction --no-progress && ([ -f .env ] || cp .env.example .env) && (grep -qE '^APP_KEY="?[^"[:space:]]' .env || (echo; echo APP_KEY=pairrun-test-key-only-not-secret) >> .env)`,
       start:
         'cd public && APP_ENV=production APP_DEBUG=false XDEBUG_MODE=off PHP_CLI_SERVER_WORKERS=8 php -S 127.0.0.1:$PORT ../vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php',
       migrate: 'php artisan migrate --force',
@@ -81,6 +80,9 @@ describe('Laravel (§13 M33)', () => {
     });
     expect(unused.postgres).toEqual({ urlEnv: 'DB_URL' });
     expect(notes(unused)).toContain("isn't in bootstrap/providers.php");
+    expect(notes(app({ ...provider, 'config/app.php': '' }))).toContain(
+      "isn't in config/app.php's",
+    );
     expect(notes(app())).toContain("copy the guide's TracingServiceProvider.php");
   });
 
@@ -114,8 +116,8 @@ describe('Laravel (§13 M33)', () => {
     expect(notes(app())).not.toContain('composer.lock');
     const bare = app({ 'composer.lock': undefined, '.env.example': undefined });
     expect(notes(bare)).toContain('there is no composer.lock');
-    expect(bare.build).toContain("([ -f .env ] || echo 'APP_KEY=' > .env)");
-    expect(bare.build).toContain('php artisan key:generate');
+    expect(bare.build).toContain(' && touch .env && ');
+    expect(bare.build).toMatch(/ APP_KEY=[\w-]{32}\) >> \.env\)$/);
   });
 
   it('installs development packages only when there is a seeder', () => {
@@ -144,6 +146,17 @@ describe('Laravel (§13 M33)', () => {
     expect(app({ 'package.json': vite, 'yarn.lock': '' }).build).toMatch(
       / && yarn install --frozen-lockfile && yarn build$/,
     );
+    // A lock file above the app may belong to other packages, where `npm ci` would stop.
+    const repo = folder({
+      'package-lock.json': '{}',
+      ...Object.fromEntries(
+        Object.entries({ ...APP, 'package.json': vite }).map(([path, text]) => [
+          `back/${path}`,
+          text,
+        ]),
+      ),
+    });
+    expect(detectProject(join(repo, 'back')).build).toMatch(/ && npm install && npm run build$/);
     const mix = JSON.stringify({ scripts: { production: 'mix --production' } });
     expect(app({ 'package.json': mix }).build).toMatch(/ && npm install && npm run production$/);
     expect(app({ 'package.json': '{}' }).build).not.toContain('npm');
@@ -185,12 +198,19 @@ describe('Laravel (§13 M33)', () => {
     const mysql = app({ '.env.example': 'DB_CONNECTION=mysql\n' });
     expect(mysql).not.toHaveProperty('postgres');
     expect(notes(mysql)).toContain('the app uses MySQL');
+    expect(notes(mysql)).not.toContain('counts Postgres queries');
+  });
+
+  it('says when the app also needs Redis', () => {
+    const redis = app({ '.env.example': 'SESSION_DRIVER=redis\nCACHE_STORE=redis\n' });
+    expect(notes(redis)).toContain('SESSION_DRIVER, CACHE_STORE in .env.example say redis');
+    expect(notes(app())).not.toContain('Redis');
   });
 
   it("takes Sail's Postgres as the app's, and never starts Sail or PHP-FPM as the app", async () => {
     const sail = {
       '.env.example':
-        'APP_KEY=\nDB_CONNECTION=sqlite\nSTRIPE_SECRET=\nMAIL_HOST=null\nAPP_URL="http://x" # y\n',
+        'APP_KEY=\nDB_CONNECTION=sqlite\nSTRIPE_SECRET=\nAWS_BUCKET=\nMAIL_HOST=null\nAPP_URL="http://x" # y\n',
       'compose.yaml': `services:
   laravel.test:
     build: { context: ./vendor/laravel/sail/runtimes/8.5 }
@@ -205,7 +225,7 @@ describe('Laravel (§13 M33)', () => {
     expect(found.start).toMatch(/^cd public && DB_CONNECTION=pgsql APP_ENV=production /);
     expect(found.migrate).toBe('DB_CONNECTION=pgsql php artisan migrate --force');
     expect(notes(found)).toContain('sets DB_CONNECTION=pgsql');
-    expect(found.envExample).toEqual(['STRIPE_SECRET', 'MAIL_HOST']);
+    expect(found.envExample).toEqual(['STRIPE_SECRET']);
     const files = { ...APP, ...sail };
     const setup = await guessSetup({
       dir: folder(files),
@@ -223,11 +243,21 @@ describe('Laravel (§13 M33)', () => {
     expect(app({ 'docker-compose.yml': fpm }).compose).toEqual([]);
     const whole = 'services:\n  app:\n    build: .\n    ports: ["8000:8000"]\n';
     expect(app({ 'docker-compose.yml': whole }).compose).toHaveLength(1);
+    // Compose runs the app, so nothing about app.start or GitHub's PHP.
+    const both = app({
+      'docker-compose.yml': `${whole}  db:\n    image: postgres:17\n`,
+      'composer.json': composer({}, { 'ext-swoole': '*' }),
+    });
+    expect(notes(both)).not.toMatch(/app\.start|swoole/);
   });
 
   it('finds a health route, but not one behind a prefix it would have to guess', () => {
     const health = (files: Record<string, string>): string | undefined =>
-      app({ 'bootstrap/app.php': "<?php // health: '/up',\n", ...files }).health;
+      app({
+        'bootstrap/app.php': "<?php // health: '/up',\n",
+        '.env.example': 'SESSION_DRIVER=file\n',
+        ...files,
+      }).health;
     expect(app({ 'bootstrap/app.php': "->withRouting(health: 'status')" }).health).toBe('/status');
     const web = (text: string): string | undefined => health({ 'routes/web.php': text });
     expect(web("Route::get('health', HealthController::class);")).toBe('/health');
@@ -248,6 +278,12 @@ describe('Laravel (§13 M33)', () => {
       '/health',
     );
     expect(health({ 'routes/api.php': "Route::get('/health', 'x');" })).toBe('/api/health');
+    // A page with a session needs the tables, which aren't there until the app is ready.
+    const page = { 'routes/web.php': "Route::get('/health', 'x');", 'public/robots.txt': '' };
+    const older = { 'config/session.php': "'driver' => env('SESSION_DRIVER', 'file')," };
+    expect(health({ ...page, '.env.example': 'SESSION_DRIVER=database\n' })).toBe('/robots.txt');
+    expect(health({ ...page, '.env.example': '' })).toBe('/robots.txt');
+    expect(health({ ...page, ...older, '.env.example': '' })).toBe('/health');
     // No route: a file the server sends by itself, since the tables aren't there yet.
     expect(health({ 'public/robots.txt': '' })).toBe('/robots.txt');
   });

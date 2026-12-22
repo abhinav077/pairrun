@@ -8,6 +8,7 @@ use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Exceptions\Renderer\Mappers\BladeMapper;
 use Illuminate\Foundation\Http\Events\RequestHandled;
 use Illuminate\Http\Request;
+use Illuminate\Pipeline\Pipeline;
 use Illuminate\Routing\Route;
 use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\Facades\Event;
@@ -16,6 +17,7 @@ use Illuminate\Support\ServiceProvider;
 use ReflectionClass;
 use ReflectionFunction;
 use ReflectionMethod;
+use Symfony\Component\HttpFoundation\Response;
 use Throwable;
 
 /**
@@ -74,9 +76,10 @@ class TracingServiceProvider extends ServiceProvider
             $this->views[Blade::getCompiledPath($path)] ??= [$path, $this->callers()];
         });
         Event::listen(function (RequestHandled $event): void {
+            $this->giveLength($event->request, $event->response);
             $this->handled = [$event->request, $event->response->getStatusCode(), microtime(true)];
         });
-        // After the answer has gone out, so the user doesn't wait for this.
+        // After the answer has gone out (see giveLength), so the user doesn't wait for this.
         $this->app->terminating(function () use ($url): void {
             try {
                 $this->send($url);
@@ -88,13 +91,34 @@ class TracingServiceProvider extends ServiceProvider
         });
     }
 
-    /** @return list<array{string, int}> This app's own lines on the stack, innermost first. */
+    /**
+     * PHP's own server and Apache keep the connection open until PHP is done, so the browser would
+     * wait for the spans to be sent. With the length it knows it has the whole page. Left alone
+     * when something else could still change the length.
+     */
+    private function giveLength(Request $request, Response $response): void
+    {
+        $content = $response->getContent(); // false for a file or a stream
+        if (is_string($content) && $response->getStatusCode() === 200 && ! $request->isMethod('HEAD')
+            && ! $response->headers->has('Content-Length') && ! $response->headers->has('Transfer-Encoding')
+            && ! ini_get('zlib.output_compression') && ! headers_sent() && ! ob_get_length()) {
+            $response->headers->set('Content-Length', (string) strlen($content));
+        }
+    }
+
+    /**
+     * This app's own lines on the stack, innermost first. Not a middleware's `$next($request)`:
+     * every query passes through those, so they say nothing about where it came from.
+     *
+     * @return list<array{string, int}>
+     */
     private function callers(): array
     {
         $lines = [];
         foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
             $file = $frame['file'] ?? '';
-            if (isset($this->views[$file]) || $this->isAppFile($file)) {
+            $next = is_a($frame['class'] ?? '', Pipeline::class, true) && str_contains($frame['function'], '{closure');
+            if (! $next && (isset($this->views[$file]) || $this->isAppFile($file))) {
                 $lines[] = [$file, $frame['line'] ?? 0];
             }
         }
@@ -118,20 +142,17 @@ class TracingServiceProvider extends ServiceProvider
     private function stack(array $lines): string
     {
         $outermost = null;
-        foreach ($lines as [$file]) {
-            $outermost = isset($this->views[$file]) ? $file : $outermost;
-        }
-        $all = [];
-        foreach ($lines as [$file, $line]) {
-            $view = $this->views[$file] ?? null;
-            $all[] = $view === null ? [$file, $line] : [$view[0], $this->bladeLine($view[0], $line)];
+        foreach ($lines as $index => [$file]) {
+            $outermost = isset($this->views[$file]) ? $index : $outermost;
         }
         if ($outermost !== null) {
-            foreach ($this->views[$outermost][1] as [$file, $line]) {
-                $view = $this->views[$file] ?? null;
-                $all[] = $view === null ? [$file, $line] : [$view[0], $this->bladeLine($view[0], $line)];
-            }
+            array_splice($lines, $outermost + 1, 0, $this->views[$lines[$outermost][0]][1]);
         }
+        $all = array_map(function (array $at): array {
+            $view = $this->views[$at[0]] ?? null;
+
+            return $view === null ? $at : [$view[0], $this->bladeLine($view[0], $at[1])];
+        }, $lines);
 
         return implode("\n", array_map(
             fn (array $at): string => "File \"{$at[0]}\", line {$at[1]}",

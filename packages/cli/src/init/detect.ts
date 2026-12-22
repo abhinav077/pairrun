@@ -252,8 +252,9 @@ function assetsBuild(dir: string, pkg: PackageJson): string | undefined {
   if (script === undefined) return undefined;
   const pm = findPackageManager(dir, pkg);
   const lock = pm === 'pnpm' ? pnpmLockVersion(dir) : undefined;
-  // `npm ci` and `--frozen-lockfile` stop without a lock file, and Laravel's skeleton has none.
-  const install = hasLockFile(dir)
+  // `npm ci` and `--frozen-lockfile` stop without a lock file, and Laravel's skeleton has none. One
+  // in a folder above may be for other packages; a plain install uses it when it's for this one.
+  const install = LOCK_FILES.some((name) => existsSync(join(dir, name)))
     ? installCommand(pm, pkg, lock)
     : installCommand(pm, pkg, lock)
         .replace('npm ci', 'npm install')
@@ -261,13 +262,7 @@ function assetsBuild(dir: string, pkg: PackageJson): string | undefined {
   return `${install} && ${runner(pm, pkg, lock)} ${script}`;
 }
 
-function hasLockFile(dir: string): boolean {
-  const names = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
-  for (let at = dir; ; at = dirname(at)) {
-    if (names.some((name) => existsSync(join(at, name)))) return true;
-    if (existsSync(join(at, '.git')) || dirname(at) === at) return false;
-  }
-}
+const LOCK_FILES = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
 
 function pinned(pm: 'pnpm' | 'bun', pkg: PackageJson, lockVersion?: string): string {
   const version = new RegExp(`^${pm}@([\\w.-]+)`).exec(pkg.packageManager ?? '')?.[1];

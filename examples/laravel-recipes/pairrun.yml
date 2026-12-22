@@ -6,7 +6,7 @@
 # them at itself.
 version: 1
 app:
-  build: composer install --no-interaction --no-progress && ([ -f .env ] || cp .env.example .env) && (grep -q '^APP_KEY=.' .env || php artisan key:generate --force)
+  build: composer install --no-interaction --no-progress && ([ -f .env ] || cp .env.example .env) && (grep -qE '^APP_KEY="?[^"[:space:]]' .env || (echo; echo APP_KEY=pairrun-test-key-only-not-secret) >> .env)
   # PHP's own server with 8 workers, as `artisan serve` starts it. Not `artisan serve` itself: it
   # moves the workers out of the process group pairrun measures, pauses and stops.
   start: cd public && APP_ENV=production APP_DEBUG=false XDEBUG_MODE=off PHP_CLI_SERVER_WORKERS=8 php -S 127.0.0.1:$PORT ../vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php

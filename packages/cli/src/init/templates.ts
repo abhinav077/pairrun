@@ -54,6 +54,8 @@ export type InitApp =
 export interface InitDatabase {
   readonly service: string;
   readonly urlEnv: string;
+  /** Count the queries from the app's own spans, not from Postgres's log. */
+  readonly fromSpans?: boolean;
 }
 
 export type InitFlow = { readonly file: string } | { readonly url: string };
@@ -100,9 +102,12 @@ export function renderConfig(answers: InitAnswers): string {
   if (app.database !== undefined) {
     lines.push(
       '  database:',
-      `    service: ${scalar(app.database.service)}  # Postgres 15+: reset between runs, queries counted`,
+      `    service: ${scalar(app.database.service)}  # Postgres 15+: reset between runs${app.database.fromSpans === true ? '' : ', queries counted'}`,
       `    url_env: ${app.database.urlEnv}  # pairrun sets it to each side's database`,
     );
+    if (app.database.fromSpans === true) {
+      lines.push("    queries: false  # counted from the app's spans, which know each one's line");
+    }
   }
   lines.push('', 'flows:');
   for (const flow of answers.flows) {

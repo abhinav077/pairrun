@@ -1,0 +1,26 @@
+# pairrun's settings for the recipes app (spec §13 M33): Laravel and Postgres, with plain commands.
+#
+#   pairrun compare --base main --pr my-branch --config examples/laravel-recipes/pairrun.yml
+#
+# The app sends OpenTelemetry spans (app/Providers/TracingServiceProvider.php), and pairrun points
+# them at itself.
+version: 1
+app:
+  build: composer install --no-interaction --no-progress && ([ -f .env ] || cp .env.example .env) && (grep -qE '^APP_KEY="?[^"[:space:]]' .env || (echo; echo APP_KEY=pairrun-test-key-only-not-secret) >> .env)
+  # PHP's own server with 8 workers, as `artisan serve` starts it. Not `artisan serve` itself: it
+  # moves the workers out of the process group pairrun measures, pauses and stops.
+  start: cd public && APP_ENV=production APP_DEBUG=false XDEBUG_MODE=off PHP_CLI_SERVER_WORKERS=8 php -S 127.0.0.1:$PORT ../vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php
+  ready: /up
+  services: docker-compose.db.yml
+  seed: php artisan migrate --force && php artisan db:seed --force
+  database:
+    service: db
+    url_env: DB_URL
+    # Count the queries from the app's spans, not from Postgres's log: only the spans know
+    # which line of the app sent each one.
+    queries: false
+flows:
+  - list.flow.ts
+  - account.flow.ts
+auth:
+  setup: login.setup.ts

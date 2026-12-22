@@ -116,6 +116,10 @@ export function missingVariables(
       for (const match of line.matchAll(pattern)) add(match[1]);
     }
   }
+  // Laravel's words for a missing APP_KEY, which name no variable.
+  if (lines.some((text) => text.includes('No application encryption key has been specified'))) {
+    add('APP_KEY');
+  }
   const text = lines
     .join('\n')
     .slice(0, 200_000)

@@ -1899,8 +1899,8 @@ jobs:
           grep -q 'data:image/png;base64' "$DIR/pairrun-report.html"
           test -f "$RUNNER_TEMP/pairrun-report/report.json"
 
-  # M29 (A11): two more back ends. Express counts its queries in Postgres's log and Django in its
-  # own OpenTelemetry spans; in both, a planted N+1 and a planted slow handler must be found with
+  # M29, M33 (A11): more back ends. Express counts its queries in Postgres's log, Django and Laravel
+  # in their own OpenTelemetry spans; in each, a planted N+1 and a planted slow handler must be found with
   # their file and line (the slow one through the CPU profile, and the view's span).
   stacks:
     name: more stacks (${{ matrix.app }})
@@ -1918,6 +1918,12 @@ jobs:
           - app: django-tasks
             plant: python3 plant.py
             file: tasks/views.py
+            database: N+1 queries (Postgres)
+            how: handler
+          # The machine has PHP and Composer already.
+          - app: laravel-recipes
+            plant: php plant.php
+            file: app/Http/Controllers/RecipeController.php
             database: N+1 queries (Postgres)
             how: handler
     env:
@@ -1987,6 +1993,91 @@ jobs:
         run: |
           set -o pipefail
           docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
-          { pgrep --list-full --full '[g]unicorn|[n]ode server.js' || [ $? -eq 1 ]; } | tee --append leftovers
+          { pgrep --list-full --full '[g]unicorn|[n]ode server.js|[p]hp -S' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # M33 (A1, A7): Laravel without a hand-written setup: from `pairrun init --yes`, and with no
+  # pairrun.yml at all. Then the same app on a real PHP server (FrankenPHP) in Docker Compose.
+  laravel-setup:
+    name: Laravel setup (init, no config file, Compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      APP: examples/laravel-recipes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Take pairrun.yml away, let init write one, and plant an N+1 on each
+        run: |
+          commit() { git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message "$1"; }
+          here=$(git rev-parse HEAD)
+          (cd "$APP" && php plant.php n-plus-one)
+          git switch --quiet --create compose-pr && commit 'Plant an N+1'
+          git switch --quiet --create init "$here"
+          git rm --quiet "$APP/pairrun.yml" "$APP/pairrun.compose.yml" && commit 'No pairrun.yml'
+          (cd "$APP" && node ../../packages/cli/dist/bin.js init --yes)
+          cat "$APP/pairrun.yml"
+          git add "$APP" && commit 'pairrun init --yes'
+          git switch --quiet --create init-pr
+          (cd "$APP" && php plant.php n-plus-one) && commit 'Plant an N+1'
+          git clean --quiet --force -d .github
+          # The no-config app also has no tracing: its queries come from Postgres's log.
+          git switch --quiet --create no-config "$here"
+          git rm --quiet "$APP/pairrun.yml" "$APP/pairrun.compose.yml" "$APP/app/Providers/TracingServiceProvider.php"
+          printf '<?php\n\nreturn [];\n' > "$APP/bootstrap/providers.php"
+          commit 'No pairrun.yml, no tracing'
+          git switch --quiet --create no-config-pr
+          (cd "$APP" && php plant.php n-plus-one) && commit 'Plant an N+1'
+          git switch --quiet --detach "$here"
+      - name: The setup init wrote runs, and finds the N+1 with its line
+        run: |
+          code=0
+          pnpm --silent pairrun compare --base init --pr init-pr --config "$APP/pairrun.yml" \
+            --quick --pairs 2 --out "$RUNNER_TEMP/init" --json > init.json || code=$?
+          cat "$RUNNER_TEMP"/init/*/comment.md
+          [ "$code" -eq 1 ]
+          jq --exit-status --arg file "$APP/app/Http/Controllers/RecipeController.php" '
+            .appFailure == null
+            and any(.findings[]; .type == "query-n-plus-one" and .verdict == "regression" and .cause.file == $file)
+          ' init.json
+      - name: Without pairrun.yml it works too
+        run: |
+          code=0
+          pnpm --silent pairrun compare --base no-config --pr no-config-pr --config "$APP/pairrun.yml" \
+            --out "$RUNNER_TEMP/none" --json > none.json || code=$?
+          cat "$RUNNER_TEMP"/none/*/comment.md
+          [ "$code" -eq 1 ]
+          jq --exit-status '
+            .appFailure == null and .guessed.framework == "Laravel" and .guessed.pages == ["/"]
+            and any(.findings[]; .type == "query-n-plus-one" and .verdict == "regression")
+          ' none.json
+      - name: On FrankenPHP in Docker Compose, with the line from the app's spans
+        run: |
+          code=0
+          pnpm --silent pairrun compare --base HEAD --pr compose-pr --config "$APP/pairrun.compose.yml" \
+            --quick --pairs 2 --out "$RUNNER_TEMP/compose" --json > compose.json || code=$?
+          cat "$RUNNER_TEMP"/compose/*/comment.md
+          [ "$code" -eq 1 ]
+          jq --exit-status --arg file "$APP/app/Http/Controllers/RecipeController.php" '
+            [.findings[] | select(.verdict == "regression")] | length == 1
+            and .[0].type == "query-n-plus-one" and .[0].cause.file == $file and .[0].cause.how == "stack"
+          ' compose.json
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          { pgrep --list-full --full '[p]hp -S' || [ $? -eq 1 ]; } | tee --append leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

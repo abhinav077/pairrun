@@ -5,7 +5,7 @@
 
 import { ConfigError } from '../config-error.js';
 import { isDevServer, type Detection } from './detect.js';
-import { DB_COMPOSE_PATH, type InitApp } from './templates.js';
+import { DB_COMPOSE_PATH, type InitApp, type InitDatabase } from './templates.js';
 
 /** Asks questions, or takes every default when there's nobody to ask. */
 export class Prompt {
@@ -94,7 +94,7 @@ export async function chooseApp(
         port,
         ...(composeApp.postgres[0] === undefined
           ? {}
-          : { database: { service: composeApp.postgres[0], urlEnv: urlEnv(detection) } }),
+          : { database: databaseOf(composeApp.postgres[0], detection) }),
         ...seedOf(detection),
       };
     }
@@ -123,11 +123,14 @@ export async function chooseApp(
     ...(detection.build === undefined ? {} : { build: detection.build }),
     start,
     ...(dbFile === undefined ? {} : { services: dbFile }),
-    ...(dbService === undefined
-      ? {}
-      : { database: { service: dbService, urlEnv: urlEnv(detection) } }),
+    ...(dbService === undefined ? {} : { database: databaseOf(dbService, detection) }),
     ...seedOf(detection),
   };
+}
+
+function databaseOf(service: string, detection: Detection): InitDatabase {
+  const fromSpans = detection.postgres?.fromSpans === true;
+  return { service, urlEnv: urlEnv(detection), ...(fromSpans ? { fromSpans } : {}) };
 }
 
 function urlEnv(detection: Detection): string {

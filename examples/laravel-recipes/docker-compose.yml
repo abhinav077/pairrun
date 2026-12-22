@@ -1,0 +1,23 @@
+# The recipes app and its database in containers:
+#
+#   docker compose up -d --build --wait
+#   docker compose exec web php artisan migrate --force --seed
+#
+# then http://localhost:8000.
+name: pairrun-laravel-recipes
+
+include:
+  - docker-compose.db.yml
+
+services:
+  web:
+    build: .
+    environment:
+      APP_ENV: production
+      APP_DEBUG: 'false'
+      DB_URL: postgres://recipes:recipes@db:5432/recipes
+    ports:
+      - '127.0.0.1:8000:8000'
+    depends_on:
+      db:
+        condition: service_healthy

@@ -9,6 +9,7 @@ export default defineConfig(
     ignores: [
       '**/dist/',
       '**/.venv/',
+      '**/vendor/',
       '.npm-package/',
       '**/coverage/',
       '**/*.tsbuildinfo',

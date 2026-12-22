@@ -20,6 +20,17 @@ pairrun doesn't always run the same number of pairs. It looks at the results aft
 
 The comment says how many pairs ran and why it stopped ("30 pairs (checked at 20 and 30: stopped to stay within the 40-minute time budget)"). `--pairs <n>` (the Action's `pairs` input) fixes the count instead, and the comment says "(fixed with --pairs)". The Action knows from the pull request whether the repository is private; locally, `--private` uses the private checkpoints (16 and 24).
 
+## Several machines
+
+With `machines: 2` to `4` in the measure workflow, that many GitHub machines each build both sides and run a share of the pairs (40 in all, 24 on private repositories) at the same time. Both runs of a pair are always on the same machine, so a slow machine slows both sides alike. Then one job puts the pairs together:
+
+- **All pairs are judged once.** The machines can't see each other's results while they run, so there's no early stop.
+- **Machines that disagree make pairrun more careful.** If one machine says "20% slower" and three say "no change", that's a sign the difference comes from the machine. The margin of error and the smallest change pairrun reports both get wider by as much as the machines disagree, so one odd machine can't fail your PR, and can't be quietly averaged into a pass. The comment names it.
+- **A machine that's lost** (GitHub stopped it, or the app didn't start there) is named too, and the others' pairs are used. If the PR's app failed on one machine and ran on the others, the result is inconclusive.
+- Machine 1 also takes the traces and screenshots, and machine 2 runs the memory check.
+
+Quick mode and `/pairrun bisect` use one machine. By hand: `pairrun compare --base main --machine 1/2` and `--machine 2/2`, then `pairrun combine <folder with both results>`.
+
 ## Page speed
 
 Per flow: LCP, FCP and TTFB of the flow's first page load, CLS over the whole flow, the main thread's CPU time, and the app server's CPU time (Linux). Each base/PR pair is compared (the change, as a ratio), and the median change gets a confidence interval. A regression must be clearly beyond a minimum change: the larger of a floor per metric (`thresholds:` in `pairrun.yml`) and what the measured noise allows. A "pass" means the whole interval is below that; otherwise the result is inconclusive, never a silent pass.

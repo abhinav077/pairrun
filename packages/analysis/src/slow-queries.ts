@@ -46,6 +46,8 @@ export function slowQueryFindings(
     readonly seed: string;
     readonly plans?: QueryPlans;
     readonly skip?: ReadonlySet<string>;
+    /** Which machine each pair ran on, when there were several (§13 E11d). */
+    readonly machines?: readonly number[];
   },
 ): Finding[] {
   if (base.length !== pr.length || base.length < SLOW_QUERY_MIN_PAIRS) return [];
@@ -67,24 +69,26 @@ export function slowQueryFindings(
       if (options.skip?.has(`${step}\u0000${key}`) === true) continue;
       const find = (run: (typeof baseRuns)[number]): QueryCount | undefined =>
         stepOf(run?.steps, step)?.queries.find((q) => planKey(q.sql, q.system) === key);
-      const pairs: { base: QueryCount; pr: QueryCount }[] = [];
+      const pairs: { base: QueryCount; pr: QueryCount; machine: number | undefined }[] = [];
       for (let i = 0; i < baseRuns.length; i++) {
         const b = find(baseRuns[i]);
         const p = find(prRuns[i]);
         if (b === undefined || p === undefined || b.count === 0 || p.count === 0) continue;
         if (b.execMs === undefined || p.execMs === undefined) continue;
-        pairs.push({ base: b, pr: p });
+        pairs.push({ base: b, pr: p, machine: options.machines?.[i] });
       }
       if (pairs.length < SLOW_QUERY_MIN_PAIRS) continue;
       const each = (q: QueryCount): number => Math.max(q.execMs ?? 0, MIN_EACH_MS) / q.count;
       const extraMs = median(pairs.map((x) => (x.pr.execMs ?? 0) - (x.base.execMs ?? 0)));
       if (extraMs < SLOW_QUERY_MIN_EXTRA_MS) continue;
+      const machines = pairs.flatMap((x) => (x.machine === undefined ? [] : [x.machine]));
       const analysis = analyzePairs(
         pairs.map((x) => each(x.base)),
         pairs.map((x) => each(x.pr)),
         {
           scale: 'log',
           seed: seedFromString(`${options.seed}\u0000${flow}\u0000${step}\u0000${key}`),
+          ...(machines.length < pairs.length ? {} : { machines }),
         },
       );
       if (!(analysis.interval.low >= Math.log(SLOW_QUERY_RATIO))) continue;

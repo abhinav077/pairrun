@@ -10,6 +10,7 @@ export {
 } from './annotations.js';
 export {
   reportErrorToGithub,
+  reportPartToGithub,
   reportToGithub,
   writeOutputs,
   type GithubIo,

@@ -480,8 +480,8 @@ async function trialRunIn(
   if (result.kind === 'pr-failed') {
     return { problems: [{ code: STAGE_CODES[result.stage], detail: result.message }], passed: [] };
   }
-  if (result.kind === 'not-run') {
-    // Can't happen: allFlows is on and both sides are one commit.
+  if (result.kind !== 'compared') {
+    // Can't happen: allFlows is on, both sides are one commit, and it's one machine.
     throw new Error('pairrun doctor: the trial run ran no flow');
   }
 

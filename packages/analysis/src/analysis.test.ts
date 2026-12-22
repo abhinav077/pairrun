@@ -68,6 +68,71 @@ const timing = (results: readonly MetricResult[], metric: string): TimingResult 
   return found;
 };
 
+/** The simulated runs of `pairs` pairs, split over machines of 10 pairs (spec §13 E11). */
+function split(runs: readonly SampleRun[]): SampleRun[] {
+  return runs.map((run) => ({ ...run, machine: 1 + Math.max(0, Math.floor(run.pair / 10)) }));
+}
+
+describe('several machines (E11)', () => {
+  it('has nothing to say about machines that agree, and finds what is on all of them', () => {
+    const same = analyzeComparison(split(simulate({ pairs: 40 })), { seed: 'test' });
+    expect(same.outcome).toBe('pass');
+    expect(same.notes).toEqual([]);
+    const slow = analyzeComparison(split(simulate({ pairs: 40, prLcp: 700 })), { seed: 'test' });
+    expect(timing(slow.results, 'LCP').verdict).toBe('regression');
+    expect(slow.notes).toEqual([]);
+  });
+
+  it('names an odd machine, and neither blocks nor passes on it', () => {
+    const runs = split(simulate({ pairs: 40 })).map((run) =>
+      run.machine === 3 && run.side === 'pr'
+        ? { ...run, metrics: { ...run.metrics, lcp: (run.metrics.lcp ?? 0) * 1.5 } }
+        : run,
+    );
+    const { results, notes, outcome } = analyzeComparison(runs, { seed: 'test' });
+    expect(timing(results, 'LCP').verdict).toBe('inconclusive');
+    expect(outcome).toBe('inconclusive');
+    expect(notes).toEqual([
+      expect.stringMatching(
+        /^Machine 3 disagrees with the others on LCP in "home": \+(4\d|5\d)% there \(10 pairs\), [+−±]\d% on the rest\./,
+      ),
+    ]);
+    const two = analyzeComparison(
+      runs.filter((run) => (run.machine ?? 0) > 2),
+      { seed: 'test' },
+    );
+    expect(two.notes).toEqual([
+      expect.stringMatching(/^The two machines disagree on LCP in "home": .* on the other\. All/),
+    ]);
+    // With a calibration, Δ is wider by as much as the interval.
+    const calibrated = analyzeComparison(runs, { seed: 'test', noise: { home: { LCP: 0.05 } } });
+    const plain = analyzeComparison(simulate({ pairs: 40 }), {
+      seed: 'test',
+      noise: { home: { LCP: 0.05 } },
+      floors: { LCP: 0.1 },
+    });
+    expect(timing(calibrated.results, 'LCP').delta).toBeGreaterThan(
+      2 * timing(plain.results, 'LCP').delta,
+    );
+  });
+
+  it('looks for drift on each machine by itself', () => {
+    // Machines of different speeds: over all runs in a row that looks like a trend.
+    const speeds = split(simulate({ pairs: 40 })).map((run, sequence) => ({
+      ...run,
+      sequence,
+      metrics: { ...run.metrics, lcp: (run.metrics.lcp ?? 0) * (run.machine ?? 1) },
+    }));
+    expect(analyzeComparison(speeds, { seed: 'test' }).notes).toEqual([]);
+    const rising = speeds.map((run) =>
+      run.machine === 2 ? { ...run, metrics: { ...run.metrics, lcp: 100 + run.pair * 40 } } : run,
+    );
+    expect(analyzeComparison(rising, { seed: 'test' }).notes).toEqual([
+      expect.stringContaining('Environment drift: LCP in "home" (machine 2) rose'),
+    ]);
+  });
+});
+
 describe('analyzeComparison', () => {
   it('flags a planted 300 ms LCP delay as a blocking regression', () => {
     const { results, outcome } = analyzeComparison(simulate({ prLcp: 700 }), { seed: 'test' });

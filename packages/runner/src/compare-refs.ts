@@ -98,6 +98,7 @@ import {
   type Side,
   type StrayErrors,
 } from './run-loop.js';
+import { machineDuties, pairsPerMachine, type MachineShare } from './machine-share.js';
 import { prefixedSecrets, withSecrets } from './secrets.js';
 
 /**
@@ -220,6 +221,11 @@ export interface CompareRefsOptions {
   readonly onGuess?: (guess: GuessedSetup) => void;
   /** This comparison is one step of a bisection: `pr` is one of a PR's commits (spec §13 F7d). */
   readonly bisect?: BisectStepOptions;
+  /**
+   * Run one machine's share of the pairs (spec §13 E11): no checkpoints, since the machines
+   * can't see each other's pairs. In quick mode the first machine does everything.
+   */
+  readonly share?: MachineShare;
 }
 
 /**
@@ -344,6 +350,10 @@ export type CompareRefsResult =
       /** Nothing to measure (B6e): the PR changes only ignored files, or files no flow loads. */
       readonly kind: 'not-run';
       readonly selection: SelectionSummary;
+    })
+  | (CompareRefsSetup & {
+      /** Quick mode needs one machine, and this isn't the first (§13 E11a). */
+      readonly kind: 'spare';
     })
   | (CompareRefsSetup & {
       /** The PR's app failed to build, start, seed or log in, while base did fine. */
@@ -479,16 +489,20 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     }
     // E8: checkpoints only in a full run whose number of pairs wasn't fixed.
     const checkpoints =
-      mode === 'full' && options.pairs === undefined ? options.checkpoints : undefined;
+      mode === 'full' && options.pairs === undefined && options.share === undefined
+        ? options.checkpoints
+        : undefined;
     const asked =
       guessed === undefined || options.pairs === undefined
         ? options.pairs
         : Math.min(options.pairs, QUICK_RUNS);
-    const pairs =
+    const total =
       asked ??
       (mode === 'quick'
         ? QUICK_RUNS
         : (checkpoints?.at[checkpoints.at.length - 1] ?? options.defaultPairs));
+    const share = mode === 'full' ? options.share : undefined;
+    const pairs = share === undefined ? total : pairsPerMachine(total, share.of);
     if (mode === 'quick' && pairs > QUICK_RUNS) {
       throw new UsageError(
         `Quick mode does 1 to ${String(QUICK_RUNS)} runs per side, got ${String(pairs)} pairs` +
@@ -525,6 +539,16 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       pairs,
       machine: machineInfo(env),
     };
+
+    if (share !== undefined) {
+      log(
+        `pairrun: machine ${String(share.index)} of ${String(share.of)}: ${String(pairs)} of the ${String(pairs * share.of)} pairs`,
+      );
+    } else if ((options.share?.index ?? 1) > 1) {
+      log('pairrun: quick mode needs one machine, and the first one does it: nothing to do here');
+      return { ...setup, buildMs: {}, kind: 'spare' };
+    }
+    const duties = machineDuties(share);
 
     // pairrun's folder for this repository.
     const id = createHash('sha256').update(repo.root).digest('hex').slice(0, 8);
@@ -624,7 +648,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
             ? { servicesFallbackDir: join(workDir, 'pr', appPath) }
             : {}),
         // B6h: what base's build runs, for the coverage file full runs write.
-        ...(side === 'base' && mode === 'full' && bisect === undefined
+        ...(side === 'base' && mode === 'full' && bisect === undefined && duties.diagnostics
           ? { buildCoverage: true }
           : {}),
         study: {
@@ -771,7 +795,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       );
     }
     const memoryFlow =
-      options.memory === false || mode === 'quick' || bisect !== undefined
+      options.memory === false || mode === 'quick' || bisect !== undefined || !duties.memory
         ? undefined
         : pickMemoryFlow(config, join(workDir, 'pr', appPath), flows);
     checkAborted();
@@ -785,7 +809,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const thirdParty = options.thirdParty ?? config.network.thirdParty;
     // The load run (§13 D5): pairrun.yml's, or --load / --no-load. Full mode only.
     const load =
-      mode === 'quick' || options.load === false || bisect !== undefined
+      mode === 'quick' || options.load === false || bisect !== undefined || !duties.load
         ? undefined
         : (config.load ?? (options.load === true ? DEFAULT_LOAD : undefined));
     if (thirdParty === 'replay' && settings.block !== 'dns') {
@@ -850,7 +874,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     const quick = mode === 'quick';
     // Per side: a warm-up, the pairs and, in a full run, 2 diagnostic runs.
     const firstPairs = checkpoints?.at[0] ?? pairs;
-    const perFlow = 1 + firstPairs + (quick || bisect !== undefined ? 0 : 2);
+    const perFlow = 1 + firstPairs + (quick || bisect !== undefined || !duties.diagnostics ? 0 : 2);
     log(
       `pairrun: ${String(flows.length)} flows × ${String(firstPairs)} ${quick ? 'quick runs per side (counts only)' : 'pairs'}${checkpoints === undefined || checkpoints.at.length < 2 ? '' : ` (${listOr(checkpoints.at.slice(1))} if still unclear)`}, about ${String(flows.length * perFlow * 2)} runs${memoryFlow === undefined ? '' : `, then ${String(MEMORY_RUNS * 2)} memory runs of "${memoryFlow.name}"`}`,
     );
@@ -867,7 +891,9 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         ...(replay === undefined ? {} : { replay }),
         ...(load === undefined ? {} : { load }),
         outDir: options.outDir,
-        ...(bisect === undefined ? {} : { diagnosticRuns: 0, evidence: false }),
+        ...(bisect === undefined && duties.diagnostics
+          ? {}
+          : { diagnosticRuns: 0, evidence: false }),
         ...(options.onRun === undefined ? {} : { onRun: options.onRun }),
         ...(checkpoints === undefined
           ? {}
@@ -938,6 +964,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     // B6: base's diagnostic runs are the merge base's coverage, for the next PR from it.
     if (
       mode === 'full' &&
+      duties.diagnostics &&
       (await baseRunsFitBase(repo.root, baseSha, prSha, config, configPath).catch(() => false))
     ) {
       await recordCoverage({

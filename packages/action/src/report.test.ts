@@ -335,6 +335,25 @@ const settings = (e: WorkflowRunEvent = event()) => ({
 // --- tests -------------------------------------------------------------------
 
 describe('the report workflow (M11)', () => {
+  it("counts every machine's minutes when the pairs were split (E11)", async () => {
+    const used = [6, 5, 4].map((minutes, i) => ({
+      machine: i + 1,
+      pairs: 10,
+      cpuModel: 'Test CPU',
+      durationMs: minutes * 60_000,
+    }));
+    const gh = new FakeGithub().withReport(
+      resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' }), {
+        ...context,
+        machines: { of: 4, used },
+      }),
+    );
+    await runReport(gh, settings());
+    // The run took 11 minutes: 5 around the longest share, so 11 + 10 + 9.
+    expect(gh.comments[0]?.body).toContain('30 runner minutes');
+    expect(gh.comments[0]?.body).toContain('3 machines at once');
+  });
+
   it('comments and sets the status on a same-repo PR with a regression', async () => {
     const gh = new FakeGithub().withReport(
       resultReport(analysis({ results: [lcp('regression')], outcome: 'regression' })),

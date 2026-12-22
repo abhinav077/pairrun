@@ -263,7 +263,7 @@ jobs:
 
 `@v1` is a tag that moves with every 1.x release, so fixes arrive without editing these files; pin a commit SHA instead if you'd rather update by hand.
 
-Measure's inputs are `config`, `mode` (`quick`, `full` or `aa`), `pairs`, `memory`, `all-flows`, `fail-on-regression`, `retention-days`, `cache`, `runs-on` and `timeout-minutes`. Without `pairs`, a full run checks its results after 20, 30 and 40 pairs and stops as soon as the answer is clear, and always 10 minutes before `timeout-minutes` (see [how many pairs](guide/how-it-measures.md#how-many-pairs)). With `cache` on (the default) it keeps package downloads, Playwright's browser and base's build between runs, so a new push to the same PR doesn't build base again; Compose apps use Docker's build cache in GitHub's cache. Both workflows install the pairrun release that matches the `@v1` tag from npm, rather than building pairrun on every run.
+Measure's inputs are `config`, `mode` (`quick`, `full` or `aa`), `pairs`, `memory`, `all-flows`, `fail-on-regression`, `retention-days`, `cache`, `runs-on`, `timeout-minutes` and `machines` ([several machines at once](#several-machines)). Without `pairs`, a full run checks its results after 20, 30 and 40 pairs and stops as soon as the answer is clear, and always 10 minutes before `timeout-minutes` (see [how many pairs](guide/how-it-measures.md#how-many-pairs)). With `cache` on (the default) it keeps package downloads, Playwright's browser and base's build between runs, so a new push to the same PR doesn't build base again; Compose apps use Docker's build cache in GitHub's cache. Both workflows install the pairrun release that matches the `@v1` tag from npm, rather than building pairrun on every run.
 
 [pairrun-playground](https://github.com/abhinav077/pairrun-playground) runs both on real pull requests.
 
@@ -283,6 +283,21 @@ pairrun runs **every** flow when it can't be sure:
 **Not covered.** When every changed file is known and no flow loads any of them, pairrun builds and runs nothing: the status passes with "not covered", and the comment lists the files no flow tests, so you can see where a flow is missing. A PR that only changes files in `pairrun.yml`'s `ignore` list (docs, tests by default) is **skipped**: status only, no comment.
 
 **Warm-up.** GitHub's cache is per branch: a PR can read what its own runs saved and what the default branch saved, not other PRs' caches. So the warm workflow builds each new default-branch commit, saves the build, and runs each flow twice to record its coverage. A PR that branches from it then builds only its own side, about half the build time. It's one job of a few minutes per push: free on public repositories, from your free minutes on private ones. Without it, pairrun still works, and each PR records the coverage of its own merge base for the next push. The warm workflow's inputs are `config`, `runs-on` (the machines your PRs run on), `timeout-minutes` (30) and `pairrun-version`.
+
+<a id="several-machines"></a>
+
+**Several machines.** `machines: 4` in the measure workflow splits a full run's pairs over 4 GitHub machines working at the same time, so the result comes sooner:
+
+```yaml
+jobs:
+  measure:
+    uses: abhinav077/pairrun/.github/workflows/measure.yml@v1
+    with:
+      machines: 4 # 1 to 4; the default is 1
+    secrets: inherit
+```
+
+Each machine builds base and the PR and runs its own pairs, and a last job puts them together, so it's still one comment and one `pairrun` status. It's faster, not more accurate, and it costs more: every machine builds the app twice, and the run can't stop early. That's free on public repositories; on a private one, expect up to 4 times the minutes. [How the machines are put together](guide/how-it-measures.md#several-machines).
 
 On your laptop: `pairrun warm` does the same for a commit (`--ref main`), and `pairrun compare --all-flows` runs every flow.
 

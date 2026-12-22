@@ -31,6 +31,7 @@ export {
   type CheckpointDecision,
   type StopReason,
 } from './checkpoint.js';
+export { oddMachineNotes, type MachineTest } from './machines.js';
 export {
   CHECKPOINTS,
   DEFAULT_FLOORS,

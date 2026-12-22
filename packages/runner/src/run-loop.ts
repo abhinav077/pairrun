@@ -152,6 +152,8 @@ export interface RunRecord {
   readonly pair: number;
   /** Position in the whole sequence of runs, from 0. */
   readonly sequence: number;
+  /** The machine it ran on, once the runs of several are pooled (spec §13 E11). */
+  readonly machine?: number;
   /** What was measured. Missing when the flow failed. */
   readonly metrics?: RunMetrics;
   readonly steps: readonly StepTiming[];
@@ -220,6 +222,8 @@ export interface SpeedCheckRecord {
   readonly flow: string;
   readonly pair: number;
   readonly ms: number;
+  /** As RunRecord's. */
+  readonly machine?: number;
 }
 
 export interface ComparisonOptions {

@@ -81,6 +81,18 @@ export interface CommentContext {
     readonly ageDays: number;
     readonly setupChanged: boolean;
   };
+  /** §13 E11: the machines the pairs were split over. Missing for one machine. */
+  readonly machines?: {
+    /** How many were asked for. */
+    readonly of: number;
+    /** The ones whose pairs are in the result. */
+    readonly used: readonly {
+      readonly machine: number;
+      readonly pairs: number;
+      readonly cpuModel: string;
+      readonly durationMs?: number;
+    }[];
+  };
   /** B6f: which flows ran and why, when pairrun chose them from the PR's changes. */
   readonly selection?: CommentSelection;
   /** D6f: the spans each side's runs had. Missing when no side had a receiver. */
@@ -1189,7 +1201,11 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
   const { compared } = context;
   const lines: string[] = [];
   const where =
-    compared.kind === 'commits' ? ` on one machine (${machineWords(compared.machine)})` : '';
+    compared.kind !== 'commits'
+      ? ''
+      : context.machines === undefined
+        ? ` on one machine (${machineWords(compared.machine)})`
+        : ` on ${machinesWords(context.machines, compared.machine)}`;
   if (analysis.notRun !== undefined) {
     lines.push(
       analysis.notRun.reason === 'ignored'
@@ -1207,7 +1223,9 @@ function measuredLines(analysis: ComparisonAnalysis, context: CommentContext): s
         : `${String(context.pairs)} pairs${
             context.stop === undefined && context.pairsFixed === true
               ? ' (fixed with --pairs)'
-              : stopWords(context.stop, context.durationMs, context.timeBudgetMinutes)
+              : context.machines !== undefined
+                ? ''
+                : stopWords(context.stop, context.durationMs, context.timeBudgetMinutes)
           }`;
     lines.push(
       `${runs}, alternating (base, PR, PR, base…)${where}, one warm-up per side thrown away, fresh browser context every run. Browser: ${escape(context.browser)}.`,
@@ -1358,13 +1376,42 @@ function selectionLines(context: CommentContext): string[] {
 
 /** "this machine, 8 vCPUs, AMD Ryzen 7 5800H". */
 function machineWords(machine: ComparedCommits['machine']): string {
+  const { runner, vcpus } = machinePlace(machine);
+  return `${runner}, ${vcpus}, ${escape(machine.cpuModel)}`;
+}
+
+function machinePlace(machine: ComparedCommits['machine']): {
+  readonly runner: string;
+  readonly vcpus: string;
+} {
   const runner = {
     local: 'this machine',
     'github-hosted': 'GitHub-hosted',
     'self-hosted': 'self-hosted',
     ci: 'CI',
   }[machine.runner];
-  return `${runner}, ${plural(machine.vcpus, 'vCPU')}, ${escape(machine.cpuModel)}`;
+  return { runner, vcpus: plural(machine.vcpus, 'vCPU') };
+}
+
+/**
+ * "4 machines at once, both runs of a pair always on the same one (10, 10, 10 and 10 pairs;
+ * GitHub-hosted, 4 vCPUs; 3 × AMD EPYC 7763, 1 × Intel Xeon)".
+ */
+function machinesWords(
+  machines: NonNullable<CommentContext['machines']>,
+  first: ComparedCommits['machine'],
+): string {
+  const { used } = machines;
+  const models = new Map<string, number>();
+  for (const { cpuModel } of used) models.set(cpuModel, (models.get(cpuModel) ?? 0) + 1);
+  const cpus = [...models].map(([model, n]) => `${String(n)} × ${escape(model)}`).join(', ');
+  const pairs = used.map((machine) => String(machine.pairs));
+  const each =
+    new Set(pairs).size === 1
+      ? `${pairs[0] ?? '0'} pairs each`
+      : `${pairs.slice(0, -1).join(', ')} and ${pairs.at(-1) ?? ''} pairs`;
+  const { runner, vcpus } = machinePlace(first);
+  return `${used.length === 1 ? 'one machine' : `${String(used.length)} machines at once`}, both runs of a pair always on the same one (${each}; ${runner}, ${vcpus}; ${cpus})`;
 }
 
 /** "+16% (+310 ms) (+11 … +22%)" for timings, "+0.050 (+0.031 … +0.070)" for CLS. */

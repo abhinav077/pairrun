@@ -19,11 +19,28 @@ export function sampleRuns(result: Pick<ComparisonResult, 'runs'>): SampleRun[] 
             side: run.side,
             pair: run.pair,
             sequence: run.sequence,
+            ...(run.machine === undefined ? {} : { machine: run.machine }),
             metrics: run.metrics,
           },
         ]
       : [],
   );
+}
+
+/** The pairs whose speed check was off (C13), each machine judged by its own usual speed (E11e). */
+export function offSpeedPairs(
+  checks: readonly {
+    readonly flow: string;
+    readonly pair: number;
+    readonly ms: number;
+    readonly machine?: number;
+  }[],
+): { readonly flow: string; readonly pair: number }[] {
+  return [...new Set(checks.map((check) => check.machine))].flatMap((machine) => {
+    const own = checks.filter((check) => check.machine === machine);
+    const flagged = flagOffSpeed(own.map((check) => check.ms));
+    return own.filter((_, i) => flagged[i] === true).map(({ flow, pair }) => ({ flow, pair }));
+  });
 }
 
 /**
@@ -42,11 +59,7 @@ export function analyzeRuns(
   readonly dropPairs: readonly { readonly flow: string; readonly pair: number }[];
 } {
   // Counts don't depend on the machine's speed, so quick mode leaves no pair out.
-  const flagged =
-    runMode === 'quick' ? [] : flagOffSpeed(result.speedChecks.map((check) => check.ms));
-  const dropPairs = result.speedChecks
-    .filter((_, index) => flagged[index] === true)
-    .map(({ flow, pair }) => ({ flow, pair }));
+  const dropPairs = runMode === 'quick' ? [] : offSpeedPairs(result.speedChecks);
   const analysis = analyzeComparison(sampleRuns(result), {
     seed,
     flows: result.flows,

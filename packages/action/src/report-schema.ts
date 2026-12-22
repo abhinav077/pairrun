@@ -426,6 +426,20 @@ const contextSchema = z.object({
       ),
     }),
   ),
+  machines: optional(
+    z.object({
+      of: count(),
+      used: list(
+        z.object({
+          machine: count(),
+          pairs: count(),
+          cpuModel: text(),
+          durationMs: optional(z.number().nonnegative()),
+        }),
+        10,
+      ),
+    }),
+  ),
   calibration: optional(
     z.object({
       date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),

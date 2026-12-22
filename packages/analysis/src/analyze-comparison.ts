@@ -21,7 +21,9 @@ import { planKey, type QueryPlans, type RunMetrics } from '@pairrun/probes';
 import {
   analyzePairs,
   compareCounts,
+  compareMachines,
   decideVerdicts,
+  pairDifferences,
   percentToLogShift,
   seedFromString,
   threshold,
@@ -35,6 +37,7 @@ import { DEFAULT_FLOORS } from './defaults.js';
 
 import { describeDrift, findDrift } from './drift.js';
 import { flowIssues, type FlowIssue, type FlowOutcome } from './flow-issues.js';
+import { oddMachineNotes, type MachineTest } from './machines.js';
 import { median } from './median.js';
 import {
   analyzeMemory,
@@ -59,6 +62,8 @@ export interface SampleRun {
   readonly pair: number;
   /** The run's position in the whole sequence of runs, for the drift check (C9). */
   readonly sequence?: number;
+  /** The machine it ran on, from 1, when the pairs were split over several (§13 E11). */
+  readonly machine?: number;
   readonly metrics: RunMetrics;
 }
 
@@ -349,6 +354,7 @@ export function analyzeComparison(
     readonly partial: Omit<TimingResult, 'verdict' | 'pWorse' | 'pBetter'>;
   }
   const pending: Pending[] = [];
+  const machineTests: MachineTest[] = [];
   const counts: CountResult[] = [];
   const queryCounts: CountResult[] = [];
   const findings: Finding[] = [];
@@ -421,6 +427,9 @@ export function analyzeComparison(
         ...slowQueryFindings(flow, dbBase, dbPr, {
           seed: options.seed,
           skip,
+          ...(dbPairs.some(([b]) => b.machine === undefined)
+            ? {}
+            : { machines: dbPairs.map(([b]) => b.machine ?? 0) }),
           ...(options.queryPlans === undefined ? {} : { plans: options.queryPlans }),
         }),
       );
@@ -482,7 +491,12 @@ export function analyzeComparison(
       }
       const base = usable.map(([b]) => b);
       const pr = usable.map(([, p]) => p);
-      const analysis = analyzePairs(base, pr, { scale: spec.scale, seed });
+      const machines = usable.flatMap(([, , machine]) => (machine === undefined ? [] : [machine]));
+      const analysis = analyzePairs(base, pr, {
+        scale: spec.scale,
+        seed,
+        ...(machines.length < usable.length ? {} : { machines }),
+      });
       const floorValue = options.floors?.[spec.name] ?? spec.floor;
       const floor = spec.scale === 'log' ? percentToLogShift(floorValue) : floorValue;
       const calibratedSd = Object.hasOwn(options.noise ?? {}, flow)
@@ -493,8 +507,23 @@ export function analyzeComparison(
         runStandardError: analysis.standardError,
         ...(calibratedSd === undefined
           ? {}
-          : { calibratedStandardError: calibratedSd / Math.sqrt(usable.length) }),
+          : {
+              calibratedStandardError:
+                (calibratedSd / Math.sqrt(usable.length)) *
+                (Number.isFinite(analysis.widen) ? analysis.widen : 1),
+            }),
       });
+      if (spec.blocking && machines.length === usable.length) {
+        machineTests.push(
+          ...compareMachines(pairDifferences(base, pr, spec.scale), machines).map((test) => ({
+            ...test,
+            flow,
+            metric: spec.name,
+            scale: spec.scale,
+            floor,
+          })),
+        );
+      }
       const id = `${flow}\u0000${spec.name}`;
       pending.push({
         input: {
@@ -577,6 +606,7 @@ export function analyzeComparison(
     ...baseFailureNotes(options.flows ?? []),
     ...unsettled,
     ...databaseNotes,
+    ...oddMachineNotes(machineTests),
     ...(quick ? [] : findDrift(measured).map(describeDrift)),
     ...(memory?.notes ?? []),
     ...(serverMemory?.notes ?? []),
@@ -649,13 +679,13 @@ function baseFailureNotes(flows: readonly FlowOutcome[]): string[] {
 function usableValues(
   pairs: readonly (readonly [SampleRun, SampleRun])[],
   spec: TimingMetricSpec,
-): (readonly [number, number])[] {
+): (readonly [number, number, number | undefined])[] {
   return pairs.flatMap(([b, p]) => {
     const bv = b.metrics[spec.key];
     const pv = p.metrics[spec.key];
     if (bv === undefined || pv === undefined) return [];
     if (spec.scale === 'log' && !(bv > 0 && pv > 0)) return [];
-    return [[bv, pv] as const];
+    return [[bv, pv, b.machine] as const];
   });
 }
 

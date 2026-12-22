@@ -105,6 +105,30 @@ describe('Laravel (§13 M33)', () => {
     expect(setup.files.map((file) => file.path)).toEqual(['docker-compose.pairrun-db.yml']);
   });
 
+  it("writes no command that changes a database when it may not be pairrun's", async () => {
+    const setup = async (changes: Record<string, string>): Promise<string> =>
+      (
+        await guessSetup({
+          dir: folder({ ...APP, ...changes }),
+          configPath: 'pairrun.yml',
+          baseFiles: [],
+          prFiles: [],
+        })
+      ).text;
+    const connections = (postgres: string): string =>
+      `<?php return ['default' => 'pgsql', 'connections' => ['pgsql' => ['driver' => 'pgsql', ${postgres}]]];`;
+    const mine = { 'config/database.php': connections("'url' => env('DB_URL'), 'host' => 'db'") };
+    const fixed = { 'config/database.php': connections("'host' => 'db.example.com'") };
+    expect(await setup(mine)).toMatch(/^ {2}seed: php artisan migrate --force/m);
+    expect(await setup({ '.env.example': 'DB_CONNECTION=sqlite\n' })).toMatch(/^ {2}seed: /m);
+    for (const changes of [fixed, { '.env.example': 'DB_CONNECTION=mysql\nDB_HOST=db\n' }]) {
+      const text = await setup(changes);
+      expect(text).not.toMatch(/^ {2}seed: /m);
+      expect(text).toContain("# no app.seed: pairrun can't be sure");
+      expect(text).toContain('set it to: php artisan migrate --force');
+    }
+  });
+
   it('is only Laravel with artisan and laravel/framework', () => {
     expect(app({ artisan: undefined })).not.toHaveProperty('framework');
     const lumen = JSON.stringify({ require: { 'laravel/lumen-framework': '^10' } });

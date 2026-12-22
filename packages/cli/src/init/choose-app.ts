@@ -118,13 +118,19 @@ export async function chooseApp(
       `the app uses Postgres (${urlEnv(detection)}), so init wrote ${DB_COMPOSE_PATH} for it`,
     );
   }
+  const { seed } = seedOf(detection);
+  if (detection.foreignDatabase === true && seed !== undefined) {
+    said.push(
+      `no app.seed: pairrun can't be sure the app uses the database pairrun starts, and this could change another one, like your own. Once the app reads its address from a variable, set it to: ${seed}`,
+    );
+  }
   return {
     mode: 'commands',
     ...(detection.build === undefined ? {} : { build: detection.build }),
     start,
     ...(dbFile === undefined ? {} : { services: dbFile }),
     ...(dbService === undefined ? {} : { database: databaseOf(dbService, detection) }),
-    ...seedOf(detection),
+    ...(detection.foreignDatabase === true || seed === undefined ? {} : { seed }),
   };
 }
 

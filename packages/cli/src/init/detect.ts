@@ -60,6 +60,11 @@ export interface Detection {
     /** The app's spans carry the line of each query, so they are counted from those (D6d). */
     readonly fromSpans?: boolean;
   };
+  /**
+   * The app may talk to a database pairrun didn't start: no variable for its address was found, or
+   * it isn't Postgres. Then nothing that changes a database is written for plain commands.
+   */
+  readonly foreignDatabase?: boolean;
   /** Variable names in .env.example (or .env.sample) other than the database's address. */
   readonly envExample: readonly string[];
   /** A health route the app has, like `/healthz`: a ready path that needs no data. */
@@ -353,7 +358,15 @@ const DEV_SERVERS: readonly RegExp[] = [
 
 export type OtherStack = Pick<
   Detection,
-  'framework' | 'build' | 'start' | 'startFrom' | 'migrate' | 'seed' | 'postgres' | 'health'
+  | 'framework'
+  | 'build'
+  | 'start'
+  | 'startFrom'
+  | 'migrate'
+  | 'seed'
+  | 'postgres'
+  | 'foreignDatabase'
+  | 'health'
 >;
 
 function otherStacks(dir: string, notes: string[]): OtherStack {
@@ -432,6 +445,12 @@ function djangoApp(dir: string, notes: string[]): OtherStack {
     );
   }
 
+  // SQLite's file is in pairrun's own copy of the app; the others may be anywhere.
+  const foreign = postgres
+    ? urlEnv === undefined
+    : has(/\b(mysqlclient|pymysql|mysql-connector|oracledb|cx[-_]oracle|mssql-django)\b/) ||
+      /backends\.(postgresql|mysql|oracle)\b/.test(settings);
+
   const command = seedCommand(dir);
   const urls = djangoUrls(dir, settings);
   const health = HEALTH_PATHS.find((path) =>
@@ -448,6 +467,7 @@ function djangoApp(dir: string, notes: string[]): OtherStack {
     migrate: `${VENV_PYTHON} manage.py migrate --noinput`,
     ...(command === undefined ? {} : { seed: `${VENV_PYTHON} manage.py ${command}` }),
     ...(postgres ? { postgres: { urlEnv: urlEnv ?? 'DATABASE_URL' } } : {}),
+    ...(foreign ? { foreignDatabase: true } : {}),
     ...(health === undefined ? {} : { health: `${health}${slash}` }),
   };
 }

@@ -147,6 +147,7 @@ export function laravelApp(
             },
           }
         : {}),
+      ...(ownDatabase(database) ? {} : { foreignDatabase: true }),
       ...(health === undefined ? {} : { health }),
     },
     compose: usable,
@@ -198,6 +199,11 @@ function findDatabase(
     setConnection: kind !== driver,
     noUrl: config !== '' && urlEnv === undefined,
   };
+}
+
+/** Postgres at the address pairrun gives it, or a SQLite file in pairrun's own copy of the app. */
+function ownDatabase(database: Database): boolean {
+  return database.kind === 'pgsql' ? !database.noUrl : database.kind === 'sqlite';
 }
 
 /** A settings file without its comments. Some older apps keep them in app/Config (BookStack does). */

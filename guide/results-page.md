@@ -4,7 +4,7 @@ pairrun's comment lives on each PR. The results page puts them together on your 
 
 ## Turn it on
 
-_Not in pairrun 1.3.0, which `@v1` points to today: it comes with the next release._
+_Needs pairrun 1.4.0 or newer._
 
 1. Add `.github/workflows/pairrun-pages.yml` to your default branch:
 

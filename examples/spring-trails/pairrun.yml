@@ -7,7 +7,7 @@ version: 1
 app:
   build: ./mvnw --batch-mode --no-transfer-progress package -DskipTests
   # Flyway makes the tables when the app starts, in the database pairrun gives it.
-  start: SERVER_PORT=$PORT java -jar target/*.jar
+  start: SERVER_PORT=$PORT SPRING_DATASOURCE_URL="${SPRING_DATASOURCE_URL:?}" java -jar target/*.jar
   ready: /actuator/health
   services: docker-compose.db.yml
   seed: psql "${PAIRRUN_DATABASE_URL:?}" --quiet --set ON_ERROR_STOP=1 --file db/seed.sql

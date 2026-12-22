@@ -41,6 +41,8 @@ export type InitApp =
       readonly services?: string;
       readonly database?: InitDatabase;
       readonly seed?: string;
+      /** Variables of the shell the app must not get, like `SPRING*`. */
+      readonly unset?: readonly string[];
     }
   | {
       readonly mode: 'compose';
@@ -99,6 +101,13 @@ export function renderConfig(answers: InitAnswers): string {
   }
   lines.push(`  ready: ${scalar(answers.ready)}  # polled until it answers 200`);
   if (app.seed !== undefined) lines.push(`  seed: ${scalar(app.seed)}`);
+  if (app.mode === 'commands' && app.unset !== undefined) {
+    lines.push(
+      "  # What your own shell or workflow has of these, the app doesn't get: they win over its settings,",
+      '  # and could lead it to another database.',
+      `  unset: [${app.unset.join(', ')}]`,
+    );
+  }
   if (app.database !== undefined) {
     lines.push(
       '  database:',

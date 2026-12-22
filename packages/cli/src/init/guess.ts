@@ -31,15 +31,17 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
     if (!(error instanceof ConfigError)) throw error;
     throw new ConfigError(
       `There is no ${configPath}, and pairrun couldn't work out how to start the app from the files next to where it would be. ` +
+        (detection.noStart === undefined ? '' : `The reason: ${detection.noStart}. `) +
         "Run `npx pairrun init` in the app's folder and commit what it writes. If the app is in a subfolder, set the workflow's config input to that folder's pairrun.yml (like apps/web/pairrun.yml)",
     );
   }
 
   const next = detection.framework === 'Next.js';
-  const basePath = next ? readBasePath(dir) : '';
+  const basePath = next ? readBasePath(dir) : (detection.basePath ?? '');
   const { pages, newPages } = guessPages(input, lhci?.paths ?? [], next, basePath);
   // Next.js serves everything below its basePath, and answers 404 above it.
-  const ready = detection.health === undefined ? pages[0] : `${basePath}${detection.health}`;
+  const ready =
+    detection.health === undefined ? pages[0] : `${next ? basePath : ''}${detection.health}`;
   const text = renderConfig({
     app,
     ready: ready ?? '/',
@@ -75,7 +77,7 @@ function guessPages(
 ): { readonly pages: readonly string[]; readonly newPages: readonly string[] } {
   if (lhciPaths.length > 0) return { pages: lhciPaths.slice(0, MAX_PAGES), newPages: [] };
   // Other apps have app/ and pages/ folders too, of components and anything else.
-  if (!next) return { pages: ['/'], newPages: [] };
+  if (!next) return { pages: [`${basePath}/`], newPages: [] };
   const base = nextPages(input.baseFiles, basePath);
   const pr = nextPages(input.prFiles, basePath);
   const both = base.filter((page) => pr.includes(page));

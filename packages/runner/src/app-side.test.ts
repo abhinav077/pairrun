@@ -222,6 +222,15 @@ describe('AppSide without Docker', () => {
 });
 
 describe('withDatabase', () => {
+  it("leaves out Postgres's variables that win over the address (§13 M35)", () => {
+    const shell = { PGHOSTADDR: '10.0.0.1', PGSERVICE: 'live', PGCONNECT_TIMEOUT: '3' };
+    expect(withDatabase(shell, 'DATABASE_URL', 'own')).toEqual({
+      DATABASE_URL: 'own',
+      PAIRRUN_DATABASE_URL: 'own',
+      PGCONNECT_TIMEOUT: '3',
+    });
+  });
+
   it("gives the app pairrun's database, whatever the shell has", () => {
     expect(withDatabase({ A: '1' }, 'DATABASE_URL', 'own')).toEqual({
       A: '1',

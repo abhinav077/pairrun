@@ -1,0 +1,310 @@
+/**
+ * Whether a Spring Boot app surely stays away from every database pairrun didn't start
+ * (spec §13 M35). An app changes its tables when it *starts* (Flyway, Liquibase, Hibernate,
+ * schema.sql), so a wrong answer here could change or empty a real database. Everything is a no
+ * until each way to another address is ruled out.
+ */
+
+import { existsSync } from 'node:fs';
+import { join, relative } from 'node:path';
+
+import { listDirs, listFiles, readText } from './files.js';
+import { readSource, sourceFilesOf, type Dependency, type SpringBuild } from './spring-build.js';
+import type { SpringSettings } from './spring-settings.js';
+
+/** Settings with an address that pairrun can give a value of its own, next to the main one's. */
+export const ADDRESSES: Readonly<Record<string, string>> = {
+  'spring.datasource.hikari.jdbcurl': 'SPRING_DATASOURCE_HIKARI_JDBCURL',
+  'spring.flyway.url': 'SPRING_FLYWAY_URL',
+  'spring.liquibase.url': 'SPRING_LIQUIBASE_URL',
+};
+
+/** The pool settings that say how it works, not where it connects. */
+const HIKARI = new Set(
+  `poolname maximumpoolsize minimumidle idletimeout maxlifetime connectiontimeout validationtimeout
+  initializationfailtimeout leakdetectionthreshold keepalivetime autocommit readonly
+  transactionisolation connectiontestquery connectioninitsql schema catalog registermbeans
+  isolateinternalqueries allowpoolsuspension username password driverclassname jdbcurl`.split(
+    /\s+/,
+  ),
+);
+/** What a driver takes as the place to connect to, next to or instead of its address. */
+const POOL_ADDRESS =
+  /url|host|socket|instance|address|^(port|port_?numbers?|servers?|server_?names?|database|database_?name|db_?name|service|service_?name|pg.*)$/;
+const DATASOURCE = new Set(
+  `url username password driverclassname name generateuniquename initializationmode schema data
+  schemausername schemapassword datausername datapassword platform continueonerror separator
+  sqlscriptencoding embeddeddatabaseconnection`.split(/\s+/),
+);
+
+/** Libraries that take settings from another machine, or bring connections of their own. */
+const ELSEWHERE: readonly (readonly [RegExp, string])[] = [
+  [
+    /^org\.springframework\.cloud:spring-cloud(-starter)?(-config(?!-server|-monitor)|-bootstrap|-vault|-consul|-zookeeper|-kubernetes|-gcp|-aws|-azure|-alibaba|-task|-dataflow)/,
+    'settings from another server',
+  ],
+  [
+    /^(com\.google\.cloud|io\.awspring\.cloud|com\.azure\.spring|com\.alibaba\.cloud|com\.alibaba\.nacos|com\.alibaba\.boot|com\.ctrip\.framework\.apollo|org\.springframework\.vault|com\.oracle\.cloud\.spring|io\.fabric8|com\.launchdarkly)(:|\.)/,
+    'settings from another server',
+  ],
+  [/^io\.pivotal\.cfenv:|:spring-cloud-bindings$/, 'an address from the platform it runs on'],
+  [
+    /^com\.amazonaws\.secretsmanager:|^software\.amazon\.awssdk:(ssm|secretsmanager)$/,
+    'an address from a secrets service',
+  ],
+  [
+    /^(io\.zonky\.test|io\.github\.cdimascio|me\.paulschwarz|io\.github\.dotenv|co\.uzzu)[:.]/,
+    'variables from a .env file',
+  ],
+  [
+    /dynamic-datasource|shardingsphere|sharding-jdbc|multi-?tenan|^com\.alibaba:druid|c3p0|commons-dbcp|tomcat-jdbc|vibur|^com\.oracle\.database\.jdbc:ucp|agroal|bonecp/,
+    'a connection pool with an address of its own',
+  ],
+];
+
+/** What an app starts talking to as soon as it runs, next to a SQL database. */
+const STORES: readonly (readonly [RegExp, string])[] = [
+  [/r2dbc/, 'a database through R2DBC'],
+  [/mongo/, 'MongoDB'],
+  [/redis|redisson|jedis|lettuce|valkey/, 'Redis'],
+  [/cassandra/, 'Cassandra'],
+  [/neo4j/, 'Neo4j'],
+  [/couchbase|couchdb/, 'Couchbase'],
+  [/elasticsearch|opensearch/, 'Elasticsearch'],
+  [/solr/, 'Solr'],
+  [/influx/, 'InfluxDB'],
+  [/clickhouse/, 'ClickHouse'],
+  [/dynamodb/, 'DynamoDB'],
+  [/ldap(?!-test)/, 'LDAP'],
+  [/hazelcast|infinispan|ignite|geode|gemfire/, 'a shared cache'],
+  [/spring-kafka|kafka-clients|kafka-streams|starter-kafka/, 'Kafka'],
+  [/amqp|rabbit/, 'RabbitMQ'],
+  [/pulsar/, 'Pulsar'],
+  [/activemq|artemis|starter-jms/, 'a message queue'],
+  [/eureka-client|consul-discovery|zookeeper-discovery|nacos-discovery/, 'a service registry'],
+];
+
+/** Code that makes a connection, or decides where one goes. */
+const OWN_CONNECTION = new RegExp(
+  [
+    String.raw`\b(DataSourceBuilder|HikariConfig|DriverManager|DriverManagerDataSource|SimpleDriverDataSource|SingleConnectionDataSource|BasicDataSource|DruidDataSource\w*|ComboPooledDataSource|JdbcConnectionPool|JdbcDataSource|AbstractRoutingDataSource|JndiDataSourceLookup|JndiObjectFactoryBean|InitialContext|ConnectionFactories|ConnectionFactoryBuilder|FluentConfiguration|SQLiteDataSource\w*|JdbcConnectionDetails|FlywayConnectionDetails|LiquibaseConnectionDetails)\b`,
+    String.raw`\b(new\s+)?(PG|Pg|Mysql|MariaDb|Oracle|SQLServer|Hikari)\w*DataSource\s*\(`,
+    String.raw`\bnew\s+(\w+\.)*(DataSourceProperties|LiquibaseProperties|FlywayProperties|StandardEnvironment|StandardServletEnvironment)\b`,
+    // A method that returns one: a bean of the app's own.
+    String.raw`\b\w*DataSource(Properties)?\s+\w+\s*\([^;{]*\)\s*(throws[\w\s,.]+)?\{`,
+    String.raw`\bfun\s+\w+\s*\([^{=]*\)\s*:\s*\w*DataSource(Properties)?\b`,
+    String.raw`\bDriver\s*\(\s*\)|\bdriver\.connect\s*\(|\bClass\.forName\s*\(\s*"[\w.]*(Driver|jdbc)`,
+    String.raw`\bFlyway\s*\.\s*configure\b|\bJdbi\s*\.\s*create\b|\bSql\s*\.\s*(newInstance|withInstance)\b|\bDatabase\s*\.\s*connect\s*\(|\bDSL\s*\.\s*using\s*\(\s*["\w.]*url`,
+  ].join('|'),
+  'i',
+);
+/** Code that changes the settings before the app reads them. */
+const OWN_SETTINGS =
+  /\b(EnvironmentPostProcessor|ApplicationContextInitializer|PropertySourceLoader|PropertySourceLocator|ConfigDataLoader|ApplicationEnvironmentPreparedEvent|Dotenv\w*)\b|\bSystem\s*\.\s*(setProperty|setProperties|getProperties)\b|\.\s*(addFirst|addBefore|setEnvironment|setAddCommandLineProperties)\s*\(|\bgetPropertySources\b|@PropertySource\s*\([^)]*(?:file:|\$\{|https?:)|\bDataSourceProperties\b[\s\S]*\.\s*setUrl\s*\(|\.\s*(setJdbcUrl|setDataSourceUrl)\s*\(/;
+/** A program that works on databases, started by the app or its build. */
+const DATABASE_PROGRAM =
+  /["'\s/](psql|pg_restore|pg_dump|createdb|dropdb|mysql|mysqladmin|mongosh?|redis-cli|sqlplus|flyway|liquibase)["'\s]/;
+const RUNS_PROGRAMS =
+  /\bProcessBuilder\b|\bRuntime\s*\.\s*getRuntime\b|\bexec\s*[({]|\bcommandLine\b/;
+
+/** An address in code or settings that isn't a database in the app's own memory. */
+const ADDRESS =
+  /\b(?:jdbc|r2dbcs?):(?!(?:h2:mem|hsqldb:mem|derby:memory|tc|r2dbc:h2:mem):)[a-z]|\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|neo4j(?:\+s)?|bolt|cassandra):\/\//i;
+
+/** The first way to a database pairrun didn't start, in plain words; undefined when there is none. */
+export function wayElsewhere(
+  build: SpringBuild,
+  settings: SpringSettings,
+  dir: string,
+): string | undefined {
+  return (
+    inBuild(build, dir) ??
+    inDependencies(build.dependencies) ??
+    inSettings(settings) ??
+    inCode(build, dir)
+  );
+}
+
+export function otherStores(dependencies: readonly Dependency[]): string[] {
+  return [
+    ...new Set(
+      dependencies.flatMap(({ group, name }) => {
+        // Hibernate's and Spring's helpers for a store are fine by themselves.
+        const found = STORES.find(([pattern]) => pattern.test(`${group}:${name}`.toLowerCase()));
+        return found === undefined ? [] : [found[1]];
+      }),
+    ),
+  ];
+}
+
+function inDependencies(dependencies: readonly Dependency[]): string | undefined {
+  for (const { group, name } of dependencies) {
+    const found = ELSEWHERE.find(([pattern]) => pattern.test(`${group}:${name}`));
+    if (found !== undefined) return `${name} can bring ${found[1]}`;
+  }
+  return undefined;
+}
+
+/** A build can run migrations or read a database's tables to write code from them. */
+function inBuild(build: SpringBuild, dir: string): string | undefined {
+  if (build.unseen !== undefined)
+    return `pairrun can't read ${build.unseen}, which isn't in this repository`;
+  for (const { path, text } of build.files) {
+    const shown = relative(dir, path).split('\\').join('/');
+    const folder = otherFolder(text);
+    if (folder !== undefined) return `${shown} takes code or settings from ${folder} too`;
+    if (build.tool === 'maven') {
+      for (const [plugin] of text.matchAll(/<plugin>[\s\S]*?<\/plugin>/g)) {
+        const name = /<artifactId>\s*([^<\s]+)/.exec(plugin)?.[1] ?? '';
+        if (!/<execution>|<executions>/.test(plugin)) continue;
+        if (
+          /flyway|liquibase|jooq|sql|hibernate|dbunit|mybatis|ebean|querydsl|db-/i.test(name) ||
+          (/exec|antrun|groovy|gmaven|script|properties/i.test(name) &&
+            (ADDRESS.test(plugin) || DATABASE_PROGRAM.test(plugin) || /<sql\b|jdbc/i.test(plugin)))
+        ) {
+          return `${name} in ${shown} runs during the build and may use a database`;
+        }
+      }
+      continue;
+    }
+    const codeFromTables = /\bjooq\b/i.test(text) && /\bjdbc\b/i.test(text);
+    const chained =
+      /\b(dependsOn|finalizedBy)\b[^\n]*(flyway|liquibase|migrat|jooq|sql|database|\bdb)/i.test(
+        text,
+      );
+    if (
+      codeFromTables ||
+      chained ||
+      OWN_CONNECTION.test(text) ||
+      (RUNS_PROGRAMS.test(text) && DATABASE_PROGRAM.test(text))
+    ) {
+      return `${shown} may use a database during the build`;
+    }
+  }
+  return undefined;
+}
+
+/** A folder of code or settings that this doesn't look in. What the build itself makes is fine. */
+function otherFolder(text: string): string | undefined {
+  const maven = [
+    ...text.matchAll(/<resource>[\s\S]*?<directory>\s*([^<\s]+)/g),
+    ...text.matchAll(/<(?:sourceDirectory|source)>\s*([^<\s]*\/[^<\s]*)/g),
+  ];
+  const gradle = [...text.matchAll(/\bsrcDirs?\b[^\n"']*(["'][^\n]*)/g)].flatMap(
+    ([, list = '']) => [...list.matchAll(/["']([^"']+)["']/g)],
+  );
+  return [...maven, ...gradle]
+    .map(([, folder = '']) => folder.replace(/^\$\{(project\.)?basedir\}\//, ''))
+    .find(
+      (folder) =>
+        !folder.startsWith('\\') &&
+        !/^(\.\/)?src\/(main\/(java|kotlin|resources|groovy|webapp)|\w*[tT]est\w*)(\/|$)/.test(
+          folder,
+        ) &&
+        !/^(target|build|generated|out)(\/|$)|^\$\{?(project\.)?(build\.?[dD]ir|buildDir|layout)|\$\{project\.build\./.test(
+          folder,
+        ),
+    );
+}
+
+function inSettings({ all, unread }: SpringSettings): string | undefined {
+  if (unread !== undefined) return `${unread} can't be read without starting the app`;
+  for (const { key, value, file } of all) {
+    const said = (what: string): string => `${file} ${what}`;
+    const last = key.slice(key.lastIndexOf('.') + 1);
+    if (key in ADDRESSES || key === 'spring.datasource.url') continue;
+    if (key === 'spring.datasource.type') {
+      if (value.endsWith('.HikariDataSource')) continue;
+      return said('picks another connection pool (spring.datasource.type)');
+    }
+    if (key.startsWith('spring.datasource.hikari.datasourceproperties.')) {
+      if (!POOL_ADDRESS.test(last)) continue;
+      return said(`sets ${key}, which can lead to another database`);
+    }
+    if (key.startsWith('spring.datasource.hikari.')) {
+      if (HIKARI.has(key.slice('spring.datasource.hikari.'.length))) continue;
+      return said(`sets ${key}, which can lead to another database`);
+    }
+    if (key.startsWith('spring.datasource.')) {
+      // Older versions take a list of scripts: spring.datasource.schema[0].
+      if (DATASOURCE.has(key.slice('spring.datasource.'.length).replace(/\[\d+\]$/, ''))) continue;
+      return said(`sets ${key}, which can lead to another database`);
+    }
+    if (/^spring\.config\.import(\[\d+\])?$/.test(key)) continue; // readSettings followed it.
+    if (/^spring\.config\.(location|additionallocation|name)/.test(key)) {
+      return said(`takes settings from another place (${key})`);
+    }
+    if (/^spring\.(cloud\.config\.(?!enabled)|r2dbc\.)/.test(key)) {
+      return said(`sets ${key}`);
+    }
+    if (ADDRESS.test(value)) return said(`has another database's address (${key})`);
+    if (
+      /datasource|database|jdbc|flyway|liquibase|connection|persistence|\bdb\b/.test(key) &&
+      /url$|uri$|host$|jndiname$|datasourceclassname$/.test(last)
+    ) {
+      return said(`has another database's address (${key})`);
+    }
+  }
+  return undefined;
+}
+
+function inCode(build: SpringBuild, dir: string): string | undefined {
+  for (const part of build.parts) {
+    const { files, all } = sourceFilesOf(part);
+    const shown = (path: string): string => relative(dir, path).split('\\').join('/');
+    if (!all) return `${shown(part) || 'the app'} has more code than pairrun reads`;
+    for (const path of files) {
+      const code = readSource(path);
+      if (code === undefined) return `${shown(path)} is too big to read`;
+      // The guide's tracing file wraps the app's own pool, and makes no connection.
+      if (code.includes('"code.stacktrace"') && code.includes('PAIRRUN_OTEL_URL')) continue;
+      if (OWN_CONNECTION.test(code) || ADDRESS.test(code)) {
+        return `${shown(path)} connects to a database in its own way`;
+      }
+      if (OWN_SETTINGS.test(code)) return `${shown(path)} changes the app's settings by itself`;
+      if (RUNS_PROGRAMS.test(code) && DATABASE_PROGRAM.test(code)) {
+        return `${shown(path)} runs a database program`;
+      }
+    }
+    const xml = xmlFiles(join(part, 'src/main/resources')).find((path) =>
+      /\bDataSource\b|\bjdbc\b|<jee:jndi|ConnectionFactory\b/i.test(
+        readText(path)
+          .replace(/<!--[\s\S]*?-->/g, '')
+          .replace(/<!DOCTYPE[^>]*>|xmlns(:\w+)?="[^"]*"|[\w:]+="http[^"]*"/g, ''),
+      ),
+    );
+    if (xml !== undefined) return `${shown(xml)} connects to a database in its own way`;
+    const linked = changeFiles(join(part, 'src/main')).find((path) => LINKED.test(readText(path)));
+    if (linked !== undefined) return `${shown(linked)} links the database to another one`;
+    if (existsSync(join(part, 'src/main/webapp/META-INF/context.xml'))) {
+      return `${shown(join(part, 'src/main/webapp/META-INF/context.xml'))} may name a database`;
+    }
+  }
+  return undefined;
+}
+
+/** SQL that reaches from one database into another. */
+const LINKED =
+  /\bdblink|\bpostgres_fdw\b|\bFOREIGN\s+DATA\s+WRAPPER\b|\bCREATE\s+SUBSCRIPTION\b|\bLINKED\s+TABLE\b/i;
+
+/** The database changes an app brings: SQL, and Liquibase's XML, YAML and JSON. */
+function changeFiles(dir: string, depth = 0): string[] {
+  if (depth > 8) return [];
+  return [
+    ...listFiles(dir)
+      .filter((name) => /\.(sql|xml|ya?ml|json)$/.test(name))
+      .map((name) => join(dir, name)),
+    ...listDirs(dir)
+      .filter((name) => !['static', 'public', 'node_modules', 'webapp'].includes(name))
+      .flatMap((name) => changeFiles(join(dir, name), depth + 1)),
+  ];
+}
+
+/** The XML files with beans or logging in them. Mappers and database changes are elsewhere. */
+function xmlFiles(resources: string): string[] {
+  return ['', 'META-INF', 'config', 'spring'].flatMap((folder) =>
+    listFiles(join(resources, folder))
+      .filter((name) => name.endsWith('.xml'))
+      .map((name) => join(resources, folder, name)),
+  );
+}

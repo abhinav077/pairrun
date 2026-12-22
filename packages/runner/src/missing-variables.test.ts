@@ -13,6 +13,7 @@ describe('missingVariables (§13 A7b)', () => {
     ['Please define the MONGODB_URI environment variable inside .env.local', ['MONGODB_URI']],
     ['error: Environment variable not found: DATABASE_URL.', ['DATABASE_URL']],
     ["KeyError: 'DJANGO_SECRET_KEY'", ['DJANGO_SECRET_KEY']],
+    ['Could not resolve placeholder \'MAIL_TOKEN\' in value "${MAIL_TOKEN}"', ['MAIL_TOKEN']],
     ['start.sh: line 3: APP_SECRET: unbound variable', ['APP_SECRET']],
     ["  APP_SECRET: [ 'Required' ],", ['APP_SECRET']],
     ['{"AUTH_URL":["Required"],"AUTH_SECRET":["Required"]}', ['AUTH_URL', 'AUTH_SECRET']],

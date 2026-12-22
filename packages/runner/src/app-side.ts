@@ -184,7 +184,8 @@ const POSTGRES_PORT = 5432;
  * The app's environment with the address of its database, in the form the variable's name asks for
  * (`isJdbcName`), and always as PAIRRUN_DATABASE_URL too, for a seed that calls `psql`. Rails takes
  * PRIMARY_DATABASE_URL before DATABASE_URL: one in a developer's shell would lead the app to a real
- * database.
+ * database. PGHOSTADDR, and a PGSERVICE with one, win over the host in an address for everything that
+ * uses Postgres's own library (psql, Rails, Django, Laravel), so the app doesn't get them.
  */
 export function withDatabase(
   env: NodeJS.ProcessEnv,
@@ -192,8 +193,9 @@ export function withDatabase(
   url: string,
 ): NodeJS.ProcessEnv {
   const primary = 'PRIMARY_DATABASE_URL' in env ? { PRIMARY_DATABASE_URL: url } : {};
+  const { PGHOSTADDR: _address, PGSERVICE: _service, ...others } = env;
   return {
-    ...env,
+    ...others,
     ...primary,
     PAIRRUN_DATABASE_URL: url,
     [urlEnv]: isJdbcName(urlEnv) ? jdbcUrl(url) : url,

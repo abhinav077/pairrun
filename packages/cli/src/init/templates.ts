@@ -223,8 +223,8 @@ export function commandStub(configPath = 'pairrun.yml'): string {
   const config = configPath === 'pairrun.yml' ? [] : ['    with:', `      config: ${configPath}`];
   return [
     '# .github/workflows/pairrun-command.yml',
-    '# Answers /pairrun commands in PR comments (dismiss, run full, help), for people',
-    "# with write access. Runs from your default branch and never runs the PR's code.",
+    '# Answers /pairrun commands in PR comments (dismiss, run full, bisect, help), for',
+    "# people with write access. Runs from your default branch and never runs the PR's code.",
     'name: pairrun command',
     'on:',
     '  issue_comment:',

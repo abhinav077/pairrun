@@ -121,6 +121,20 @@ For each problem pairrun looks for the changed line behind it: the stack of a ne
 
 When a PR changes a lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`), pairrun reads it on both sides and lists the packages whose version changed. A bumped package on a problem's stack, or one whose code loaded in that step, is named as the cause: "→ `package.json:14` _(likely)_: **chart.js 4.4.1 → 4.5.0**". On a PR that changes nothing but `package.json` files and lockfiles (Dependabot, Renovate), every problem still without a cause points at the bump list.
 
+## Which commit did it
+
+`/pairrun bisect` on a PR, or `pairrun bisect --base main` in a terminal, finds the commit that introduced each blocking regression (⛔). It works like `git bisect`: measure the commit in the middle, keep the half that has the problem, and repeat. That takes about 3 of 6 commits, or 7 of 100.
+
+- **A step is small.** One commit against the merge base, only the flows that regressed, 8 to 20 pairs (3 runs when only counts matter). The flows and `pairrun.yml` stay the same for every commit: the newest commit's flows, base's settings.
+- **"It's there" means at least half of the slowdown is.** With a 300 ms slowdown, a commit counts as bad when it's clearly more than 150 ms slower than base, and as good when it's clearly less (one-sided Wilcoxon test, p < 0.005).
+- **Commits that can't be measured are skipped:** merges, and commits that don't build, start, seed or log in. pairrun tries the next one. If one of them sits right before the answer, the comment names both. Commits that only change files `ignore` lists are never suspects.
+- **Several commits, one slowdown.** When at least a quarter of it was there before the named commit, or came after it, the comment says how much. When a commit has clearly some of it but neither more nor less than half, the comment says the slowdown came in at least two parts.
+- **When it's too noisy** or the time runs out, the comment gives the range that's left ("after commit 3 and up to commit 6").
+
+It never changes the verdict, the status or the exit code: it only adds a line to a result that's already red, and a folded table with each step. It doesn't bisect warnings, a PR whose app fails, a PR that sets pairrun up, or more than 500 commits. A commit that adds a slowdown, one that removes it and one that adds it again give one of the two.
+
+On GitHub it starts from the PR's last result, kept in the PR's cache. Without that cache (older than a week, or `cache: false`) it measures the PR again first. `run: { bisect: auto }` in `pairrun.yml` does all this after every regression, in the same job; then the comment comes later, and every red PR costs a few more builds.
+
 ## Slow creep: history and the release check
 
 One PR is judged against its own merge base, so a change too small to call (an LCP 1.5% slower, inside the interval) passes, and so does the next one. Two things look across PRs, and neither changes a verdict or the status:

@@ -27,6 +27,7 @@ Commit the new files and open a pull request. The first PR gets a quick result a
 - **The function that got slower** when CPU time grows, from V8's CPU profiles in the browser and on a Node server.
 - **Under load** (optional, `load: on`): the API calls your flows' pages made, sent by 8 connections at once, base and PR taking turns. It warns when the PR is slower under load or fails more requests, the kind of problem one user never sees.
 - **The cause:** the changed line behind each problem, from stack traces, source maps and coverage, or the package a dependency update bumped.
+- **The commit** (when you ask): `/pairrun bisect` finds which commit of the PR introduced each regression, by measuring a few of them.
 
 The result is a PR comment and a `pairrun` status, plus the run's summary page, notes on the changed lines, and `pairrun-report.html` with a chart of every run. [How pairrun measures](guide/how-it-measures.md) explains each check.
 
@@ -38,6 +39,7 @@ The result is a PR comment and a `pairrun` status, plus the run's summary page, 
 | `pairrun doctor`                                   | Checks the setup and tries a run of your working tree. Every problem has a [code and a fix](guide/errors.md).                                                   |
 | `pairrun compare --base main`                      | Builds and compares two commits here, like the GitHub run. `--quick` for counts only, `--json` for scripts.                                                     |
 | `pairrun compare --base-url … --pr-url … --flow …` | Compares two running copies of an app, like two preview deploys.                                                                                                |
+| `pairrun bisect --base main`                       | Finds the commit that introduced a regression, by measuring a few of the PR's commits. `--from <result>` starts from a result you already have.                 |
 | `pairrun calibrate-report <folder>`                | How noisy each metric is, from A/A runs. `--write` puts the calibration into `pairrun.yml`; `calibrate-check` says when it needs redoing.                       |
 | `pairrun dismissals`                               | How often each kind of problem was dismissed with `/pairrun dismiss` on recent PRs (`--repo`, `--prs`, `--bot-login`, `--json`).                                |
 | `pairrun mcp`                                      | Lets an AI coding agent run pairrun: an MCP server with quick, compare, doctor and last-result tools ([AI agents](guide/agents.md)).                            |
@@ -90,6 +92,7 @@ test_id_attribute: data-test
 - **`app.reset`** runs while the app is paused, after the database reset. If login sessions live in that service, delete only what a run changes (cache keys, queues), or the saved login stops working.
 - **`load: on`** adds a load run after the others (see [How pairrun measures](guide/how-it-measures.md#under-load)). It only warns. `load: { connections: 16, seconds: 5, pairs: 8, writes: false }` changes its settings; `writes: true` loads POST, PUT, PATCH and DELETE calls too, so only use it when repeating them is harmless.
 - **`network.third_party: replay`** replays other sites instead of blocking them: their answers are recorded once in the warm-up runs and served to both sides, so a PR that adds a third-party script shows what it costs (see [How pairrun measures](guide/how-it-measures.md#other-sites)).
+- **`run: { bisect: auto }`** looks for the commit behind every regression, in the same job, without anyone asking ([Which commit did it](guide/how-it-measures.md#which-commit-did-it)). It takes more runner minutes, so the default is `on-request`.
 - **The saved login** (`auth.setup`) keeps cookies, localStorage and IndexedDB, and every run starts from it. Data in the browser's private file system (OPFS) can't be saved: pairrun says so after logging in, and the flows must set that data up themselves.
 
 More on each of these, and on which `pairrun.yml` a pull request uses: [Settings for real apps](guide/real-apps.md).
@@ -100,7 +103,7 @@ pairrun runs as three workflows on pull requests, plus three on your default bra
 
 - **measure** (on every pull request) runs your flows on the PR's merge base and on the PR, alternating on one GitHub machine. It writes the full result to the run's summary page, puts a note on each changed line that caused a problem, and uploads the raw files (samples, traces, network files, screenshots) as the `pairrun-results` artifact. It runs the PR's code, so on fork PRs it only gets a read-only token.
 - **report** (when measure finishes) runs from your default branch and never runs the PR's code. It writes one comment on the PR and sets the `pairrun` commit status. It works for fork PRs too.
-- **command** (when someone comments on a PR) answers `/pairrun` commands: dismiss a problem, or measure again with every flow. It runs from your default branch, never runs the PR's code, and only acts for people with write access. See [Talking to pairrun on the PR](#talking-to-pairrun-on-the-pr).
+- **command** (when someone comments on a PR) answers `/pairrun` commands: dismiss a problem, measure again with every flow, or find the commit behind a regression. It runs from your default branch, never runs the PR's code, and only acts for people with write access. See [Talking to pairrun on the PR](#talking-to-pairrun-on-the-pr).
 - **calibrate** (weekly, and when `pairrun.yml` or a flow changes on the default branch) measures how noisy your app is and opens a PR that writes it into `pairrun.yml`. See [Warn-only, then blocking](#warn-only-then-blocking).
 - **warm** (on every push to the default branch) builds that commit and records which of your files each flow loads, so PRs build only their own side and run only the flows they reach. See [Faster PRs](#faster-prs).
 - **trend** (every Monday) compares your last release with the default branch, every flow, and writes the result to one tracking issue. See [Slow creep across PRs](#slow-creep-across-prs).
@@ -210,8 +213,8 @@ jobs:
 
 ```yaml
 # .github/workflows/pairrun-command.yml
-# Answers /pairrun commands in PR comments (dismiss, run full, help), for people
-# with write access. Runs from your default branch and never runs the PR's code.
+# Answers /pairrun commands in PR comments (dismiss, run full, bisect, help), for
+# people with write access. Runs from your default branch and never runs the PR's code.
 name: pairrun command
 on:
   issue_comment:
@@ -296,6 +299,7 @@ Every ⛔ and ⚠️ row in the comment has an id in its last column, like `lcp-
 - **`/pairrun dismiss lcp-3fa2c1 the hero image is bigger on purpose`** dismisses that problem. It moves to a **Dismissed** section that says who dismissed it and why, and it no longer counts in the headline or the status: a dismissed ⛔ turns a `blocking: on` check green. `/pairrun dismiss lcp` dismisses every LCP problem, and `/pairrun dismiss all` everything. The dismissal sticks to the problem, so it still applies after the next push as long as the same problem shows up.
 - **`/pairrun undismiss lcp-3fa2c1`** brings it back. For each problem, the latest command that names it wins.
 - **`/pairrun run full`** measures the PR again with every flow, in full mode. It adds the label `pairrun: full`, which later pushes keep until you remove it, and re-runs the newest measure run (a running one is cancelled first). Adding the label by hand works too, from the next push or re-run.
+- **`/pairrun bisect`** finds the commit of the PR that introduced each ⛔ ([how](guide/how-it-measures.md#which-commit-did-it)). It re-runs the measure run, which starts from the result that's already there and measures about 3 of 6 commits, or 7 of 100; the comment then names the commit. It adds the label `pairrun: bisect` and takes it off when it's done. When there's nothing to find, it says so and starts nothing. On a private repository its minutes count like any run's.
 - **`/pairrun help`** lists the commands.
 
 pairrun answers with a 👍 (👀 while a measurement is still running: its report applies the command), or with a reply when it can't act. Only people with **write** access or more can use the commands; `commands: maintain` or `commands: admin` in `pairrun.yml` asks for more, and `commands: off` turns them off. The commands themselves are the record: each report reads the PR's comments again and checks each commenter's access, so deleting a comment undoes it.

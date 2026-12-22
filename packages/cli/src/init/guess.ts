@@ -24,8 +24,9 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
   const detection = detectProject(dir);
   const lhci = detection.lhci;
   let app: InitApp;
+  const said: string[] = [];
   try {
-    app = await chooseApp(detection, lhci?.startServerCommand, new Prompt(undefined), []);
+    app = await chooseApp(detection, lhci?.startServerCommand, new Prompt(undefined), said);
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
     throw new ConfigError(
@@ -45,7 +46,10 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
     flows: pages.map((url) => ({ url })),
     schedule: 'every-push',
     configPath,
-    comments: ['Worked out by pairrun, since the repository has no pairrun.yml.'],
+    comments: [
+      'Worked out by pairrun, since the repository has no pairrun.yml.',
+      ...said.filter((line) => line.startsWith('no app.seed')),
+    ],
   });
   const needsDatabaseFile =
     app.mode === 'commands' &&

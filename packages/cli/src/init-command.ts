@@ -180,9 +180,10 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
     written.push(shown);
     io.stdout(`  wrote    ${shown}\n`);
   }
-  for (const note of detection.notes) io.stdout(`\nNote: ${note}.\n`);
+  const noSeed = said.filter((line) => line.startsWith('no app.seed'));
+  for (const note of [...detection.notes, ...noSeed]) io.stdout(`\nNote: ${note}.\n`);
   if (lhci?.problem !== undefined) io.stdout(`\nNote: ${lhci.problem}.\n`);
-  io.stdout(nextSteps(app, schedule, written.length > 0, detection.health, detection.envExample));
+  io.stdout(nextSteps(app, schedule, written.length > 0, detection.health, detection));
   if (written.some((path) => path.endsWith('pairrun-badge.json'))) {
     io.stdout(badgeLine(root));
   }
@@ -345,7 +346,7 @@ function nextSteps(
   schedule: Schedule,
   wroteSomething: boolean,
   health: string | undefined,
-  envExample: readonly string[],
+  { envExample, foreignDatabase }: Detection,
 ): string {
   const lines = [''];
   const variables = envExample.filter((name) => !['PORT', 'NODE_ENV', 'HOST'].includes(name));
@@ -361,7 +362,7 @@ function nextSteps(
       '',
     );
   }
-  if (app.database !== undefined && app.seed === undefined) {
+  if (app.database !== undefined && app.seed === undefined && foreignDatabase !== true) {
     lines.push(
       'Your app has a database but no seed command was found: add app.seed to pairrun.yml so both sides start with the same data.',
       '',

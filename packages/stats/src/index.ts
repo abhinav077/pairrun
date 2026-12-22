@@ -48,4 +48,4 @@ export {
   type Verdict,
 } from './verdict.js';
 export { trendTest, type TrendResult } from './trend.js';
-export { wilcoxonSignedRank, type WilcoxonResult } from './wilcoxon.js';
+export { exactSignedRank, wilcoxonSignedRank, type WilcoxonResult } from './wilcoxon.js';

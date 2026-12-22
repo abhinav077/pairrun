@@ -211,6 +211,19 @@ describe('judgeShift', () => {
     expect(judgeShift(around(0.4, 7), 0.4, false)).toBeUndefined();
   });
 
+  it('decides 8 pairs of times rounded to 4 ms, where some differences are equal', () => {
+    // Measured on the laptop demo: commit 3 of 6, before the slow image.
+    const rounded = [-0.07, 0, 0.14, 0.25, -0.27, 0.14, 0, -0.07];
+    expect(judgeShift(rounded, 1.946, false)).toBe('good');
+    expect(
+      judgeShift(
+        rounded.map((d) => d + 1.946),
+        1.946,
+        false,
+      ),
+    ).toBe('bad');
+  });
+
   it('puts a commit with a little of the slowdown on the good side', () => {
     expect(judgeShift(around(0.08, 8), 0.4, false)).toBe('good');
   });

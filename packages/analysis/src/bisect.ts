@@ -5,7 +5,7 @@
  * a verdict. Nothing here changes the comparison's own verdicts.
  */
 
-import { wilcoxonSignedRank } from '@pairrun/stats';
+import { exactSignedRank } from '@pairrun/stats';
 
 /** A PR with more commits than this isn't searched (F7b). */
 export const MAX_BISECT_COMMITS = 500;
@@ -306,6 +306,7 @@ export class BisectSearch {
 /**
  * Which side of half the slowdown a commit is on (F7e). `differences` are its paired
  * differences from the merge base (PR − base, log for times); `total` is the whole PR's shift.
+ * The test is exact with tied values too, which 8 pairs of rounded times usually have.
  * Before the last checkpoint an open question is undefined; at the last one it's `partial`
  * when the commit has clearly some of the slowdown but not all of it, else `unclear`.
  */
@@ -314,7 +315,7 @@ export function judgeShift(
   total: number,
   last: boolean,
 ): 'good' | 'bad' | 'partial' | 'unclear' | undefined {
-  const against = (value: number) => wilcoxonSignedRank(differences.map((d) => d - value));
+  const against = (value: number) => exactSignedRank(differences.map((d) => d - value));
   const half = against(total / 2);
   if (half.pGreater < BISECT_ALPHA) return 'bad';
   if (half.pLess < BISECT_ALPHA) return 'good';

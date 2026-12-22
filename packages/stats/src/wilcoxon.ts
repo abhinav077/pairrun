@@ -62,6 +62,31 @@ export function wilcoxonSignedRank(differences: readonly number[]): WilcoxonResu
   return { n, statistic, pGreater, pLess, pTwoSided, method };
 }
 
+/**
+ * The same test, always exact, tied values included: the chance, over every way the signs could
+ * have fallen, of a statistic at least this far out. For few pairs of rounded numbers (browsers
+ * report times in 4 ms steps), where the normal approximation above can't reach a small p-value.
+ */
+export function exactSignedRank(differences: readonly number[]): {
+  readonly pGreater: number;
+  readonly pLess: number;
+} {
+  const nonZero = differences.filter((d) => d !== 0);
+  // Doubled, so that averaged ranks are whole numbers too.
+  const ranks = rankAbsolute(nonZero).ranks.map((rank) => Math.round(rank * 2));
+  let probabilities = Float64Array.of(1);
+  for (const rank of ranks) {
+    const next = new Float64Array(probabilities.length + rank);
+    probabilities.forEach((p, sum) => {
+      next[sum] = (next[sum] ?? 0) + p / 2;
+      next[sum + rank] = (next[sum + rank] ?? 0) + p / 2;
+    });
+    probabilities = next;
+  }
+  const statistic = nonZero.reduce((sum, d, i) => sum + (d > 0 ? (ranks[i] ?? 0) : 0), 0);
+  return { pGreater: sumFrom(probabilities, statistic), pLess: sumTo(probabilities, statistic) };
+}
+
 /** Ranks of |values| (1 = smallest), ties get the average rank. Also returns the tie group sizes. */
 function rankAbsolute(values: readonly number[]): { ranks: number[]; tieGroups: number[] } {
   const order = values.map((v, i) => ({ abs: Math.abs(v), i })).sort((a, b) => a.abs - b.abs);

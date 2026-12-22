@@ -62,6 +62,28 @@ export function reportToGithub(report: GithubReport, io: GithubIo): void {
   });
 }
 
+/**
+ * When this was one machine's share of a comparison (spec §13 E11): where its files are, for the
+ * job that pools the machines. `exitCode` only when it worked; the error is reported by itself.
+ */
+export function reportPartToGithub(
+  dir: string,
+  share: { readonly index: number; readonly of: number },
+  io: GithubIo,
+  exitCode?: number,
+): void {
+  if (exitCode !== undefined) {
+    appendTo(
+      io.env['GITHUB_STEP_SUMMARY'],
+      `Machine ${String(share.index)} of ${String(share.of)} measured its share of the pairs. The result is on the summary of the job that puts them together.\n`,
+    );
+  }
+  writeOutputs(io.env, {
+    'part-dir': dir,
+    ...(exitCode === undefined ? {} : { 'exit-code': String(exitCode) }),
+  });
+}
+
 /** When pairrun failed before it had a result: a short summary page and the exit code. */
 export function reportErrorToGithub(
   message: string,

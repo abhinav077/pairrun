@@ -5,6 +5,7 @@ import { reportErrorToGithub } from '@pairrun/action';
 import { BISECT_USAGE } from './bisect-command.js';
 import { CHECK_USAGE, parseCheckArgs, runCalibrateCheck } from './calibrate-check.js';
 import { CALIBRATE_USAGE, parseCalibrateArgs, runCalibrateReport } from './calibrate-command.js';
+import { COMBINE_USAGE, parseCombineArgs, runCombine } from './combine-command.js';
 import {
   COMPARE_USAGE,
   ConfigError,
@@ -14,6 +15,7 @@ import {
   runCompare,
   type CompareIo,
 } from './compare-command.js';
+import { isUsageError } from './config-error.js';
 import { DISMISSALS_USAGE, parseDismissalsArgs, runDismissals } from './dismissals-command.js';
 import { DOCTOR_USAGE, parseDoctorArgs, runDoctor } from './doctor-command.js';
 import { parseUninstallArgs, runUninstall, UNINSTALL_USAGE } from './uninstall-command.js';
@@ -36,6 +38,8 @@ Commands:
   uninstall          remove pairrun's files and its required status check
   compare            compare two commits (--base) or two running copies of an app
                      (--base-url, --pr-url)
+  combine            put the shares of a comparison that several machines
+                     measured (compare --machine) together
   bisect             find the commit of a PR that introduced a blocking
                      regression
   calibrate-report   how noisy each metric is, from A/A comparisons' result.json;
@@ -148,6 +152,15 @@ export async function main(
       github = args.github;
       return await runCompare(args, io, signal);
     }
+    if (command === 'combine') {
+      const args = parseCombineArgs(rest);
+      if (args === 'help') {
+        io.stdout(`${COMBINE_USAGE}\n`);
+        return EXIT.pass;
+      }
+      github = args.github;
+      return await runCombine(args, io);
+    }
     if (command !== 'compare') throw new ConfigError(`Unknown command "${command}"`);
     const args = parseCompareArgs(rest);
     if (args === 'help') {
@@ -188,20 +201,11 @@ export async function main(
   }
 }
 
-/**
- * A problem with how pairrun was asked to run (the runner's UsageError, or a
- * pairrun.yml that doesn't parse): exit code 4, like a bad option.
- */
-function isUsageError(error: unknown): error is Error {
-  return (
-    error instanceof Error && (error.name === 'UsageError' || error.name === 'ConfigFileError')
-  );
-}
-
 /** The usage text to show after a bad option for this command. */
 function usageFor(command: string | undefined): string {
   if (command === 'compare') return COMPARE_USAGE;
   if (command === 'bisect') return BISECT_USAGE;
+  if (command === 'combine') return COMBINE_USAGE;
   if (command === 'calibrate-report') return CALIBRATE_USAGE;
   if (command === 'calibrate-check') return CHECK_USAGE;
   if (command === 'init') return INIT_USAGE;

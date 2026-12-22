@@ -10,11 +10,11 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
-import { reportToGithub, saveReport } from '@pairrun/action';
+import { reportPartToGithub, reportToGithub, saveReport } from '@pairrun/action';
 import {
   appFailureAnalysis,
   attachCauses,
@@ -28,6 +28,7 @@ import {
   notRunAnalysis,
   parseDiff,
   totalQueries,
+  type Bump,
   type AnalyzeComparisonOptions,
   type Bisection,
   type ComparisonAnalysis,
@@ -64,14 +65,18 @@ import {
   matchesAny,
   MEMORY_LOOPS,
   MEMORY_RUNS,
+  MAX_MACHINES,
+  parseMachineShare,
   parseStudy,
   QUICK_RUNS,
   studyLabel,
   takeSecrets,
   type CheckpointChoice,
   type CheckpointEvent,
+  type CompareRefsResult,
   type ComparisonResult,
   type GuessedSetup,
+  type MachineShare,
   type BurstResult,
   type MemoryRunRecord,
   type RunMode,
@@ -81,11 +86,12 @@ import {
 } from '@pairrun/runner';
 import { percentToLogShift } from '@pairrun/stats';
 
-import { ConfigError } from './config-error.js';
+import { ConfigError, isUsageError } from './config-error.js';
 import { guessSetup } from './init/guess.js';
 import { bisectFrom, bisectResult } from './bisect-command.js';
+import { savePart, type PooledRefs, type SavedRefsResult } from './machine-parts.js';
 import { analyzeRuns } from './run-analysis.js';
-import { rememberSetup } from './setup-help.js';
+import { rememberSetup, setupHelpOf } from './setup-help.js';
 
 export { analyzeRuns };
 
@@ -162,6 +168,11 @@ export interface RefArgs extends CommonArgs {
   readonly bisect?: { readonly from?: string };
   /** `--config-from`: whose pairrun.yml (§13 J3a). `pr` only for comparisons you trust. */
   readonly configFrom: 'base' | 'pr';
+  /**
+   * `--machine 2/4`: run one machine's share of the pairs and save it for `pairrun combine`
+   * (spec §13 E11), without a comment.
+   */
+  readonly machine?: MachineShare;
 }
 
 export type CompareArgs = UrlArgs | RefArgs;
@@ -233,6 +244,9 @@ Options:
                      the warm-up runs and replayed to both sides, so a new
                      third-party script shows its cost (pairrun.yml's
                      network.third_party)
+  --machine <i/n>    run only machine i's share of the pairs, of n machines (2 to
+                     ${String(MAX_MACHINES)}), and save it for "pairrun combine", which gives the
+                     result; there is then no early stop
   --out <dir>        where results are saved (default .pairrun)
   --json             print the result as JSON instead of the comment
   --github           on GitHub Actions: write the comment to the run's summary
@@ -269,6 +283,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         'all-flows': { type: 'boolean' },
         bisect: { type: 'boolean' },
         from: { type: 'string' },
+        machine: { type: 'string' },
         'config-from': { type: 'string' },
         study: { type: 'string' },
         'base-url': { type: 'string' },
@@ -358,6 +373,7 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
       'all-flows',
       'bisect',
       'from',
+      'machine',
     ] as const
   ).filter((k) => v[k] !== undefined);
   if (urlFlags.length > 0 && refFlags.length > 0) {
@@ -392,9 +408,19 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
   if (v.from !== undefined && v.bisect !== true) {
     throw new ConfigError('--from is for "pairrun bisect": the saved result to start from');
   }
+  const machine = v.machine === undefined ? undefined : parseMachineShare(v.machine);
+  if (v.machine !== undefined && machine === undefined) {
+    throw new ConfigError(
+      `--machine is this machine and how many there are, like 2/4 (at most ${String(MAX_MACHINES)}), got "${v.machine}"`,
+    );
+  }
+  if (machine !== undefined && v.bisect === true) {
+    throw new ConfigError('--bisect works on one machine: leave out --machine');
+  }
   return {
     mode: 'refs',
     ...common,
+    ...(machine === undefined ? {} : { machine }),
     ...(v.bisect === true ? { bisect: v.from === undefined ? {} : { from: v.from } } : {}),
     base: v.base,
     pr: v.pr ?? 'HEAD',
@@ -457,6 +483,7 @@ export async function runCompare(
   signal?: AbortSignal,
 ): Promise<number> {
   if (args.mode === 'urls') return runUrls(args, io, signal);
+  if (args.machine !== undefined) return runPart(args, args.machine, io, signal);
   return args.bisect?.from === undefined
     ? runRefs(args, io, signal)
     : bisectSaved(args, args.bisect.from, io, signal);
@@ -546,6 +573,102 @@ async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Prom
 async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Promise<number> {
   const started = Date.now();
   const dir = resultDir(args.outDir);
+  const { result, secrets } = await measureRefs(args, io, dir, started, signal);
+  return finishRefs(result, {
+    args,
+    io,
+    dir,
+    durationMs: Date.now() - started,
+    bisect: (analysis) =>
+      // F7: which commit did it, when asked (or run.bisect: auto). The result is saved already.
+      bisectResult({
+        ...bisectSettings(args, io, secrets, dir, started),
+        analysis,
+        setup: result.guessed !== undefined || result.configFrom === 'pr',
+        wanted:
+          (args.bisect !== undefined || result.config.run.bisect === 'auto') &&
+          (args.bisect !== undefined || analysis.outcome === 'regression'),
+        firstStepMs: (result.buildMs.pr ?? 0) + FIRST_STEP_MS,
+        ...(signal === undefined ? {} : { signal }),
+      }),
+  });
+}
+
+/** One machine's share of a comparison (spec §13 E11): measured and saved, not judged. */
+async function runPart(
+  args: RefArgs,
+  share: MachineShare,
+  io: CompareIo,
+  signal?: AbortSignal,
+): Promise<number> {
+  const started = Date.now();
+  const dir = resultDir(args.outDir);
+  const about = () => ({
+    share,
+    durationMs: Date.now() - started,
+    ...(args.pairs === undefined ? {} : { pairsFixed: true }),
+  });
+  const save = (rest: Parameters<typeof savePart>[1] | object): void => {
+    const file = savePart(dir, { ...about(), ...rest }, hideCredentials);
+    io.stderr(`pairrun: saved ${relative(process.cwd(), file) || file}\n`);
+  };
+  const github = { env: io.env ?? process.env, log: io.stderr };
+  try {
+    const { result } = await measureRefs(args, io, dir, started, signal);
+    save({ result: withBumps(result, io) });
+  } catch (error) {
+    if (signal?.aborted !== true) {
+      const setup = setupHelpOf(error);
+      save({
+        error: {
+          message: error instanceof Error ? error.message : String(error),
+          exitCode: error instanceof ConfigError || isUsageError(error) ? EXIT.config : EXIT.error,
+          ...(setup === undefined ? {} : { setup }),
+        },
+      });
+      if (args.github) reportPartToGithub(dir, share, github);
+    }
+    throw error;
+  }
+  if (args.github) reportPartToGithub(dir, share, github, EXIT.pass);
+  io.stdout(
+    `Machine ${String(share.index)} of ${String(share.of)} is done. "pairrun combine" gives the result once all of them are.\n`,
+  );
+  return EXIT.pass;
+}
+
+/** The result with the package bumps worked out, and without the lockfiles they came from. */
+function withBumps(result: CompareRefsResult, io: CompareIo): SavedRefsResult {
+  if (result.kind !== 'compared' || result.lockfiles === undefined) return result;
+  const { lockfiles, ...rest } = result;
+  if (result.diff === undefined) return rest;
+  return { ...rest, bumps: readBumps(lockfiles, parseDiff(result.diff), io) };
+}
+
+/** F10: the packages the PR bumped, from the lockfiles it changed. */
+function readBumps(
+  lockfiles: Parameters<typeof dependencyBumps>[0],
+  diff: PrDiff,
+  io: CompareIo,
+): readonly Bump[] {
+  const { bumps, unread } = dependencyBumps(lockfiles, diff);
+  for (const path of unread) {
+    io.stderr(`pairrun: note: couldn't read ${path}, so its package bumps aren't known\n`);
+  }
+  return bumps;
+}
+
+/** Builds and runs both commits, as the arguments say. */
+async function measureRefs(
+  args: RefArgs,
+  io: CompareIo,
+  dir: string,
+  started: number,
+  signal?: AbortSignal,
+): Promise<{
+  readonly result: CompareRefsResult;
+  readonly secrets: Readonly<Record<string, string>>;
+}> {
   // Known once pairrun.yml is read: it may say run.mode: quick.
   let plan: { mode: RunMode; pairs: number } = {
     mode: args.runMode ?? 'full',
@@ -564,7 +687,10 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     pr: args.pr,
     configFile: args.configFile,
     ...(args.pairs === undefined ? {} : { pairs: args.pairs }),
-    defaultPairs: DEFAULT_PAIRS,
+    // Machines don't stop early (E11c), so together they run what the last checkpoint has.
+    defaultPairs:
+      args.machine === undefined ? DEFAULT_PAIRS : (checkpoints?.at.at(-1) ?? DEFAULT_PAIRS),
+    ...(args.machine === undefined ? {} : { share: args.machine }),
     ...(args.runMode === undefined ? {} : { mode: args.runMode }),
     onPlan: (planned) => {
       plan = planned;
@@ -628,7 +754,23 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     });
     throw error;
   });
-  const durationMs = Date.now() - started;
+  return { result, secrets };
+}
+
+/** What finishRefs needs besides the result. */
+export interface FinishRefs {
+  readonly args: PrintArgs & Pick<RefArgs, 'pairs' | 'timeBudgetMinutes' | 'bisect'>;
+  readonly io: CompareIo;
+  readonly dir: string;
+  readonly durationMs: number;
+  /** For a result pooled from several machines (§13 E11): which ones, and what to say about the rest. */
+  readonly pooled?: Omit<PooledRefs, 'result' | 'durationMs'>;
+  readonly bisect?: (analysis: ComparisonAnalysis) => Promise<{ readonly bisection?: Bisection }>;
+}
+
+/** Judges what was measured, saves it and prints it: the same for one machine and for several. */
+export async function finishRefs(result: SavedRefsResult, how: FinishRefs): Promise<number> {
+  const { args, io, dir, durationMs, pooled } = how;
   const compared = {
     kind: 'commits',
     base: { ref: result.base.ref, sha: result.base.sha },
@@ -648,6 +790,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
       : { guessed: guessContext(result.guessed, result.configPath) }),
     startMode: result.config.app.mode,
     machine: result.machine,
+    ...(pooled?.machines === undefined ? {} : { machines: pooled.machines }),
     buildMs: result.buildMs,
     ...(result.reusedBaseBuild === true ? { reusedBaseBuild: true } : {}),
     study: { label: studyLabel(result.study), ...result.study },
@@ -657,6 +800,10 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   const selection = commentSelection(result.selection);
   const guessed =
     result.guessed === undefined ? {} : { guess: guessContext(result.guessed, result.configPath) };
+
+  if (result.kind === 'spare') {
+    throw new Error('this machine had nothing to do: quick mode needs only the first one');
+  }
 
   if (result.kind === 'not-run') {
     const analysis = notRunAnalysis({
@@ -720,23 +867,25 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
   const diff = result.diff === undefined ? undefined : parseDiff(result.diff);
   const withNotes = withStopNote(
     withOtelNote(
-      withProbeNote(analyzed.analysis, result.databaseProbe, spanSystems(comparison.runs)),
+      withProbeNote(
+        withMachines(analyzed.analysis, pooled),
+        result.databaseProbe,
+        spanSystems(comparison.runs),
+      ),
       result.otelProbe,
     ),
     comparison,
   );
   // F10: the packages the PR bumped, from the lockfiles it changed.
   const bumps =
-    diff === undefined || result.lockfiles === undefined
-      ? undefined
-      : dependencyBumps(result.lockfiles, diff);
-  for (const path of bumps?.unread ?? []) {
-    io.stderr(`pairrun: note: couldn't read ${path}, so its package bumps aren't known\n`);
-  }
+    result.bumps ??
+    (diff === undefined || result.lockfiles === undefined
+      ? []
+      : readBumps(result.lockfiles, diff, io));
   const ignore = ignorePatterns(result.config, result.appDir);
   const analysis = attachCauses(withNotes, {
     ...(diff === undefined ? {} : { diff }),
-    ...(bumps === undefined || bumps.bumps.length === 0 ? {} : { bumps: bumps.bumps }),
+    ...(bumps.length === 0 ? {} : { bumps }),
     ignored: (path) => matchesAny(path, ignore),
     appDir: result.appDir,
     evidence: evidenceByFlow(comparison.runs),
@@ -775,29 +924,39 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     rawPath,
     compared: { ...compared, ...(medianResetMs === undefined ? {} : { medianResetMs }) },
     blockedHosts: blockedHosts(comparison.runs),
+    ...(pooled?.machines === undefined ? {} : { machines: pooled.machines }),
     ...(comparison.replay === undefined ? {} : { replay: { hosts: comparison.replay.hosts } }),
     ...(selection === undefined ? {} : { selection }),
     ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
   };
-  // F7: which commit did it, when asked (or run.bisect: auto). The result is saved already.
-  const wanted = args.bisect !== undefined || result.config.run.bisect === 'auto';
-  const extra = await bisectResult({
-    ...bisectSettings(args, io, secrets, dir, started),
-    analysis,
-    setup: result.guessed !== undefined || result.configFrom === 'pr',
-    wanted: wanted && (args.bisect !== undefined || analysis.outcome === 'regression'),
-    firstStepMs: (result.buildMs.pr ?? 0) + FIRST_STEP_MS,
-    ...(signal === undefined ? {} : { signal }),
-  });
+  const extra = (await how.bisect?.(analysis)) ?? {};
   const full = { ...json, ...extra };
   if (extra.bisection !== undefined) saveResult(dir, full);
   return print(args, io, analysis, { ...context, ...extra }, full, dir, result.configFrom);
 }
 
 /** When a bisection was asked for and there is nothing to search (F7b). */
-function nothingFound(args: RefArgs, nothing: NothingToBisect): { readonly bisection?: Bisection } {
+function nothingFound(
+  args: Pick<RefArgs, 'bisect'>,
+  nothing: NothingToBisect,
+): { readonly bisection?: Bisection } {
   if (args.bisect === undefined) return {};
   return { bisection: { commits: 0, nothing, steps: [], answers: [], durationMs: 0 } };
+}
+
+/** The analysis with what the comment must say about machines that aren't in it (§13 E11g). */
+export function withMachines(
+  analysis: ComparisonAnalysis,
+  pooled: Pick<PooledRefs, 'notes' | 'skipped'> | undefined,
+): ComparisonAnalysis {
+  if (pooled === undefined) return analysis;
+  return {
+    ...analysis,
+    notes: [...pooled.notes, ...analysis.notes],
+    skipped: [...analysis.skipped, ...pooled.skipped],
+    outcome:
+      pooled.skipped.length > 0 && analysis.outcome === 'pass' ? 'inconclusive' : analysis.outcome,
+  };
 }
 
 /** What a step takes besides building the commit: two starts, two seeds, 8 pairs (F7f). */
@@ -1231,8 +1390,11 @@ function comparisonJson(
   };
 }
 
+/** Where the result goes. */
+export type PrintArgs = Pick<CommonArgs, 'json' | 'github'>;
+
 function print(
-  args: CompareArgs,
+  args: PrintArgs,
   io: CompareIo,
   analysis: ComparisonAnalysis,
   context: CommentContext,
@@ -1300,9 +1462,9 @@ function writeHtml(
   }
   const screenshots: HtmlScreenshot[] = [];
   for (const { label, path } of wanted.slice(0, MAX_HTML_SCREENSHOTS)) {
-    const file = existsSync(path) ? path : join(dir, path);
     try {
-      if (statSync(file).size > MAX_SCREENSHOT_BYTES) continue;
+      const file = pictureIn(dir, path);
+      if (file === undefined || statSync(file).size > MAX_SCREENSHOT_BYTES) continue;
       screenshots.push({
         label,
         src: `data:image/png;base64,${readFileSync(file).toString('base64')}`,
@@ -1315,6 +1477,24 @@ function writeHtml(
     join(dir, 'pairrun-report.html'),
     htmlReport({ title: hideCredentials(summaryLine(analysis)), comment, runs, screenshots }),
   );
+}
+
+/**
+ * A picture's file, when it's really inside the results folder. Anything else is left out: the
+ * paths in a machine's part come from a job that ran the PR's code (§13 E11h).
+ */
+function pictureIn(dir: string, path: string): string | undefined {
+  const root = realpathSync(dir);
+  for (const candidate of [path, join(dir, path)]) {
+    try {
+      const file = realpathSync(candidate);
+      const inside = relative(root, file);
+      if (inside !== '' && !inside.startsWith('..') && !isAbsolute(inside)) return file;
+    } catch {
+      // Not there: try the next.
+    }
+  }
+  return undefined;
 }
 
 /** A progress line per run, on stderr, so `--json` output stays clean. */
@@ -1425,7 +1605,7 @@ const URL_CREDENTIALS = /\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#@"'`]+@/gi;
  * Where the comment says the raw samples are: the saved file, or with `--github`, the
  * uploaded artifact's name (I4), since the runner's own folder means nothing on the PR.
  */
-function shownPath(args: CompareArgs, saved: string): string {
+function shownPath(args: PrintArgs, saved: string): string {
   return args.github ? 'result.json in the pairrun-results artifact' : saved;
 }
 

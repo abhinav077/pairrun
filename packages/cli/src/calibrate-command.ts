@@ -29,11 +29,12 @@ import {
   replaceCalibration,
   type NoiseMetric,
 } from '@pairrun/config';
-import { flagOffSpeed, UsageError } from '@pairrun/runner';
+import { UsageError } from '@pairrun/runner';
 import { CHECKPOINTS } from '@pairrun/stats';
 
 import { badgeJson, blockingSafety, formatCalibrationPr, type Safety } from './calibration-pr.js';
 import { ConfigError, floorsFrom, noiseFrom, type CompareIo } from './compare-command.js';
+import { offSpeedPairs } from './run-analysis.js';
 
 export const CALIBRATE_USAGE = `Usage: pairrun calibrate-report <folder or result.json>… [options]
 
@@ -374,6 +375,7 @@ interface RawResult {
     readonly flow: string;
     readonly pair: number;
     readonly ms: number;
+    readonly machine?: number;
   }[];
   readonly mode?: string;
   readonly baseUrl?: string;
@@ -413,10 +415,7 @@ export function readInput(file: string): NoiseInput | undefined {
           // As compare does (C13), but with only the checks a run stopped at n pairs had.
           droppedPairsAt: (n: number) => {
             const sofar = checks.filter((check) => check.pair < n);
-            const flagged = flagOffSpeed(sofar.map((check) => check.ms));
-            return sofar
-              .filter((_, i) => flagged[i] === true)
-              .map(({ flow, pair }) => ({ flow, pair }));
+            return offSpeedPairs(sofar);
           },
         }),
   };

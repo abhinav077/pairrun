@@ -4,7 +4,7 @@
  */
 
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import { type ComposeInfo, composeServices, HEALTH_PATHS, type OtherStack } from './detect.js';
 import { isRecord, listFiles, readText, readTextUpTo } from './files.js';
@@ -88,12 +88,18 @@ export function laravelApp(
       'Laravel: the app has Octane. If production runs on it, set app.start to its server, like php artisan octane:start --host=127.0.0.1 --port=$PORT',
     );
   }
-  const traced = findPhp(dir, 'app').some((path) => readText(path).includes('code.stacktrace'));
-  notes.push(
-    traced || Object.keys(packages).some((name) => name.startsWith('open-telemetry/'))
-      ? "Laravel: the app sends OpenTelemetry spans already. If its query spans carry the app's own lines (guide/laravel.md), set app.database.queries: false to have the queries counted from them"
-      : "Laravel: pairrun counts Postgres queries without any setup. To name the line behind each one, copy the guide's TracingServiceProvider.php into the app (guide/laravel.md)",
-  );
+  const tracing = tracingProvider(dir);
+  if (tracing === 'missing') {
+    notes.push(
+      Object.keys(packages).some((name) => name.startsWith('open-telemetry/'))
+        ? "Laravel: OpenTelemetry's packages don't say which line sent a query. To have pairrun name it, copy the guide's TracingServiceProvider.php into the app (guide/laravel.md)"
+        : "Laravel: pairrun counts Postgres queries without any setup. To name the line behind each one, copy the guide's TracingServiceProvider.php into the app (guide/laravel.md)",
+    );
+  } else if (tracing === 'unused') {
+    notes.push(
+      "Laravel: TracingServiceProvider isn't in bootstrap/providers.php, so it sends nothing. Add it there, then set app.database.queries: false (guide/laravel.md)",
+    );
+  }
 
   // What `artisan serve` runs. Not that command itself: it moves PHP's workers to a process group of
   // their own, where pairrun can't see their CPU time, pause them or be sure to stop them.
@@ -117,7 +123,14 @@ export function laravelApp(
       startFrom: "PHP's own server, as artisan serve runs it, with 8 workers",
       migrate: `${connection}php artisan migrate --force`,
       ...(seeder === '' ? {} : { seed: `${connection}php artisan db:seed --force` }),
-      ...(database.kind === 'pgsql' ? { postgres: { urlEnv: database.urlEnv } } : {}),
+      ...(database.kind === 'pgsql'
+        ? {
+            postgres: {
+              urlEnv: database.urlEnv,
+              ...(tracing === 'used' ? { fromSpans: true } : {}),
+            },
+          }
+        : {}),
       ...(health === undefined ? {} : { health }),
     },
     compose: compose.filter((file) => !runsOnlyPartOfTheApp(dir, file)),
@@ -320,6 +333,16 @@ export function allowsPhp(constraint: string | undefined, [major, minor]: Versio
         }
       }),
   );
+}
+
+/** The guide's provider, which sends each query with its line, and whether the app loads it. */
+function tracingProvider(dir: string): 'used' | 'unused' | 'missing' {
+  const file = findPhp(dir, 'app').find((path) => readText(path).includes("'code.stacktrace'"));
+  if (file === undefined) return 'missing';
+  const loaded = ['bootstrap/providers.php', 'config/app.php', 'bootstrap/app.php']
+    .map((path) => withoutComments(readText(join(dir, path))))
+    .join('\n');
+  return loaded.includes(`${basename(file, '.php')}::class`) ? 'used' : 'unused';
 }
 
 // ---------------------------------------------------------------------------

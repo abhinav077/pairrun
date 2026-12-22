@@ -54,7 +54,11 @@ export interface Detection {
    * The app talks to Postgres (a driver in its dependencies). `urlEnv` is the variable its
    * code reads the address from, like POSTGRES_URL; DATABASE_URL when none is seen.
    */
-  readonly postgres?: { readonly urlEnv: string };
+  readonly postgres?: {
+    readonly urlEnv: string;
+    /** The app's spans carry the line of each query, so they are counted from those (D6d). */
+    readonly fromSpans?: boolean;
+  };
   /** Variable names in .env.example (or .env.sample) other than the database's address. */
   readonly envExample: readonly string[];
   /** A health route the app has, like `/healthz`: a ready path that needs no data. */

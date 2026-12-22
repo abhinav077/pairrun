@@ -55,14 +55,33 @@ describe('Laravel (§13 M33)', () => {
       migrate: 'php artisan migrate --force',
       seed: 'php artisan db:seed --force',
       health: '/up',
-      postgres: { urlEnv: 'DB_URL' },
+      postgres: { urlEnv: 'DB_URL', fromSpans: true },
       envExample: [],
     });
     expect(isDevServer(found.start ?? '')).toBe(false);
-    expect(found.notes).toEqual([
-      expect.stringContaining("PHP's own small server"),
-      expect.stringContaining('app.database.queries: false'),
-    ]);
+    expect(found.notes).toEqual([expect.stringContaining("PHP's own small server")]);
+  });
+
+  it("counts queries from the app's spans only when the app loads the guide's provider", async () => {
+    const provider = {
+      'app/Providers/TracingServiceProvider.php': "<?php ['code.stacktrace' => 1];",
+    };
+    const load = '<?php return [TracingServiceProvider::class];';
+    const loaded = { ...APP, ...provider, 'bootstrap/providers.php': load };
+    const setup = await guessSetup({
+      dir: folder(loaded),
+      configPath: 'pairrun.yml',
+      baseFiles: Object.keys(loaded),
+      prFiles: Object.keys(loaded),
+    });
+    expect(setup.config.app.database).toMatchObject({ queries: false });
+    const unused = app({
+      ...provider,
+      'bootstrap/providers.php': `<?php return [\n// ${load}\n];`,
+    });
+    expect(unused.postgres).toEqual({ urlEnv: 'DB_URL' });
+    expect(notes(unused)).toContain("isn't in bootstrap/providers.php");
+    expect(notes(app())).toContain("copy the guide's TracingServiceProvider.php");
   });
 
   it('works out a whole setup with nobody to ask', async () => {

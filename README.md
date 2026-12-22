@@ -432,7 +432,7 @@ pnpm pairrun compare --base-url http://localhost:3011 --pr-url http://localhost:
 
 It prints `⛔ LCP regression in "browse"`, and lists the swapped image requests.
 
-Three smaller ones show other back ends, each with an N+1 and a slow page you can plant: [`examples/express-library`](examples/express-library) (Express and Postgres), [`examples/django-tasks`](examples/django-tasks) (Django and Postgres) and [`examples/laravel-recipes`](examples/laravel-recipes) (Laravel and Postgres; needs PHP with `pdo_pgsql`, and Composer). With Docker running:
+Four smaller ones show other back ends, each with an N+1 and a slow page you can plant: [`examples/express-library`](examples/express-library) (Express and Postgres), [`examples/django-tasks`](examples/django-tasks) (Django and Postgres), [`examples/laravel-recipes`](examples/laravel-recipes) (Laravel and Postgres; needs PHP with `pdo_pgsql`, and Composer) and [`examples/rails-events`](examples/rails-events) (Rails and Postgres; needs Ruby 3.4 with Bundler). With Docker running:
 
 ```bash
 git switch -c slow-page
@@ -449,6 +449,7 @@ pnpm pairrun compare --base main --pr slow-page --config examples/django-tasks/p
 - [Settings for real apps](guide/real-apps.md)
 - [Django apps](guide/django.md)
 - [Laravel apps](guide/laravel.md)
+- [Rails apps](guide/rails.md)
 - [Error codes and exit codes](guide/errors.md)
 - [AI coding agents (MCP)](guide/agents.md)
 - [pairrun, Lighthouse CI and perfgate](guide/comparison.md)

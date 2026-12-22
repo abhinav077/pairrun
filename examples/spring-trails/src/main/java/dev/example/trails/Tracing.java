@@ -1,10 +1,9 @@
 package dev.example.trails;
 
-import jakarta.servlet.Filter;
+import jakarta.servlet.AsyncEvent;
+import jakarta.servlet.AsyncListener;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
-import jakarta.servlet.ServletRequest;
-import jakarta.servlet.ServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
@@ -35,6 +34,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Pattern;
@@ -56,8 +56,14 @@ import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.util.ClassUtils;
+import org.springframework.web.context.request.NativeWebRequest;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.async.CallableProcessingInterceptor;
+import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.HandlerMapping;
+import org.springframework.web.servlet.config.annotation.AsyncSupportConfigurer;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 /**
  * OpenTelemetry spans for this app: one for each request and one for each database query, each with
@@ -71,15 +77,23 @@ import org.springframework.web.servlet.HandlerMapping;
  *
  * <p>For Spring Boot 3 or later with Spring MVC, Java 17 or later, and any database with a JDBC
  * driver. For Spring Boot 2, write javax.servlet for jakarta.servlet.
+ *
+ * <p>Queries count for the thread that answers the request, and for one that Spring MVC answers it
+ * on instead (a method that returns a Callable, a WebAsyncTask or a StreamingResponseBody). Those on
+ * threads the app starts itself aren't seen: `@Async`, a CompletableFuture, a DeferredResult. Such a
+ * request still has its status and its time, up to the end of its answer.
  */
 @Component
 @ConditionalOnProperty("PAIRRUN_OTEL_URL")
 @Order(Ordered.HIGHEST_PRECEDENCE)
-class Tracing implements Filter, BeanPostProcessor {
+class Tracing extends OncePerRequestFilter implements BeanPostProcessor, WebMvcConfigurer {
   /** At most this many queries are kept per request, and this many lines per query. */
   private static final int MAX_QUERIES = 2000;
 
   private static final int MAX_LINES = 8;
+
+  /** Where a request keeps what is known about it, for the next thread that works on it. */
+  private static final String REQUEST = Tracing.class.getName();
 
   /** At most this many requests wait to be sent; what comes on top is dropped. */
   private static final int MAX_WAITING = 200;
@@ -116,6 +130,7 @@ class Tracing implements Filter, BeanPostProcessor {
     /** A query is running: one made of another (a pool around a pool) counts once. */
     boolean inQuery;
 
+    boolean thrown;
     long end;
     int status;
     String route;
@@ -139,31 +154,95 @@ class Tracing implements Filter, BeanPostProcessor {
   // Requests
   // -------------------------------------------------------------------------------------------
 
+  /** Called again for the same request when another thread is done with its answer. */
   @Override
-  public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
+  protected void doFilterInternal(
+      HttpServletRequest http, HttpServletResponse response, FilterChain chain)
       throws IOException, ServletException {
-    if (current.get() != null || !(request instanceof HttpServletRequest http)) {
-      chain.doFilter(request, response);
-      return;
-    }
-    var traced = new Request(http);
+    var before = http.getAttribute(REQUEST) instanceof Request request ? request : null;
+    var traced = before == null ? new Request(http) : before;
+    http.setAttribute(REQUEST, traced);
     current.set(traced);
     var thrown = true;
     try {
-      chain.doFilter(request, response);
+      chain.doFilter(http, response);
       thrown = false;
     } finally {
       current.remove();
       try {
-        traced.end = now();
-        traced.status = thrown ? 500 : ((HttpServletResponse) response).getStatus();
+        traced.thrown |= thrown;
         describe(traced);
-        // Full: whoever receives the spans is too slow or gone. Then this one is dropped.
-        waiting.offer(traced);
+        if (!http.isAsyncStarted()) {
+          // After a second call, the listener of the first one sends it.
+          if (before == null) finish(traced, response);
+        } else if (before == null) {
+          http.getAsyncContext().addListener(new WhenComplete(traced, response));
+        }
       } catch (Throwable error) {
         failed(error);
       }
     }
+  }
+
+  @Override
+  protected boolean shouldNotFilterAsyncDispatch() {
+    return false;
+  }
+
+  private void finish(Request traced, HttpServletResponse response) {
+    traced.end = now();
+    traced.status = traced.thrown ? 500 : response.getStatus();
+    // Full: whoever receives the spans is too slow or gone. Then this one is dropped.
+    waiting.offer(traced);
+  }
+
+  /** Another thread answers: the request is over when that one is done. */
+  private class WhenComplete implements AsyncListener {
+    private final Request traced;
+    private final HttpServletResponse response;
+
+    WhenComplete(Request traced, HttpServletResponse response) {
+      this.traced = traced;
+      this.response = response;
+    }
+
+    @Override
+    public void onComplete(AsyncEvent event) {
+      try {
+        finish(traced, response);
+      } catch (Throwable error) {
+        failed(error);
+      }
+    }
+
+    @Override
+    public void onStartAsync(AsyncEvent event) {
+      event.getAsyncContext().addListener(this);
+    }
+
+    @Override
+    public void onTimeout(AsyncEvent event) {}
+
+    @Override
+    public void onError(AsyncEvent event) {}
+  }
+
+  /** On the other thread, the queries belong to the request too. */
+  @Override
+  public void configureAsyncSupport(AsyncSupportConfigurer async) {
+    async.registerCallableInterceptors(
+        new CallableProcessingInterceptor() {
+          @Override
+          public <T> void preProcess(NativeWebRequest web, Callable<T> task) {
+            if (web.getAttribute(REQUEST, RequestAttributes.SCOPE_REQUEST)
+                instanceof Request request) current.set(request);
+          }
+
+          @Override
+          public <T> void postProcess(NativeWebRequest web, Callable<T> task, Object result) {
+            current.remove();
+          }
+        });
   }
 
   /** The route (`/trails/{id}`) and the method that answered it. */

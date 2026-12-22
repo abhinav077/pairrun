@@ -102,7 +102,7 @@ export function renderConfig(answers: InitAnswers): string {
   if (app.database !== undefined) {
     lines.push(
       '  database:',
-      `    service: ${scalar(app.database.service)}  # Postgres 15+: reset between runs, queries counted`,
+      `    service: ${scalar(app.database.service)}  # Postgres 15+: reset between runs${app.database.fromSpans === true ? '' : ', queries counted'}`,
       `    url_env: ${app.database.urlEnv}  # pairrun sets it to each side's database`,
     );
     if (app.database.fromSpans === true) {

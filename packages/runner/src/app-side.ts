@@ -193,9 +193,11 @@ export function withDatabase(
   url: string,
 ): NodeJS.ProcessEnv {
   const primary = 'PRIMARY_DATABASE_URL' in env ? { PRIMARY_DATABASE_URL: url } : {};
-  const { PGHOSTADDR: _address, PGSERVICE: _service, ...others } = env;
+  const others = Object.entries(env).filter(
+    ([name]) => name !== 'PGHOSTADDR' && name !== 'PGSERVICE',
+  );
   return {
-    ...others,
+    ...Object.fromEntries(others),
     ...primary,
     PAIRRUN_DATABASE_URL: url,
     [urlEnv]: isJdbcName(urlEnv) ? jdbcUrl(url) : url,

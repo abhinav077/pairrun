@@ -268,6 +268,22 @@ runs:
       run: |
         source "$GITHUB_ACTION_PATH/scripts/action-ruby.sh"
         pairrun_ruby "$GITHUB_WORKSPACE/$(dirname "$CONFIG")" "$GITHUB_WORKSPACE/$CONFIG" "$MERGE_BASE" >> "$GITHUB_PATH"
+    # §13 M35: GitHub's machines have several Javas and one on PATH. An app built or started with Java
+    # gets the one its files ask for, unless a step of the workflow set one up. Other apps get nothing.
+    - name: 'pairrun: Java, for a Java app'
+      id: java
+      if: steps.refs.outputs.urls != 'true' && inputs.mode != 'combine'
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        MERGE_BASE: ${{ steps.refs.outputs.merge-base }}
+      run: |
+        source "$GITHUB_ACTION_PATH/scripts/action-java.sh"
+        home=$(pairrun_java "$GITHUB_WORKSPACE/$(dirname "$CONFIG")" "$GITHUB_WORKSPACE/$CONFIG" "$MERGE_BASE")
+        if [ -n "$home" ]; then
+          echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
+          echo "$home/bin" >> "$GITHUB_PATH"
+        fi
 
     # C1: package downloads (pairrun's and the app's), keyed on the lockfiles, and Playwright's browser.
     - if: inputs.cache == 'true' && inputs.mode != 'combine'
@@ -282,14 +298,26 @@ runs:
         key: pairrun-deps-${{ runner.os }}-${{ steps.refs.outputs.pairrun-lock }}-${{ hashFiles('**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock') }}
         restore-keys: |
           pairrun-deps-${{ runner.os }}-
+    # What Maven and Gradle download, in an entry of its own, so the keys of other apps stay as they were.
+    - if: inputs.cache == 'true' && steps.java.outputs.key != ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.m2/repository
+          ~/.m2/wrapper
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: pairrun-java-deps-${{ runner.os }}-${{ hashFiles('**/pom.xml', '**/*.gradle', '**/*.gradle.kts', '**/libs.versions.toml', '**/gradle.properties', '**/*-wrapper.properties') }}
+        restore-keys: |
+          pairrun-java-deps-${{ runner.os }}-
     # C1: base's build, reused while the merge base stays the same (plain commands only).
-    # A Ruby app's key also has its Ruby: the gems in the build only work with the one that installed them.
+    # A Ruby app's key also has its Ruby: the gems in the build only work with the one that installed them. A Java app's has its Java.
     - if: inputs.cache == 'true' && steps.refs.outputs.urls != 'true' && inputs.mode != 'combine'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         # Not the commit builds of a bisection: they have an entry of their own (F7h, below).
         path: ~/.cache/pairrun-action/builds/base-*.tar
-        key: pairrun-base-build-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}-${{ hashFiles(inputs.config) }}${{ steps.ruby.outputs.key }}
+        key: pairrun-base-build-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}-${{ hashFiles(inputs.config) }}${{ steps.ruby.outputs.key }}${{ steps.java.outputs.key }}
     # B6: which files each flow loads, per commit. The merge base's own, or else the newest
     # (pairrun uses it only if its commit is an ancestor of the merge base).
     - if: inputs.cache == 'true' && steps.refs.outputs.urls != 'true' && inputs.mode != 'combine'

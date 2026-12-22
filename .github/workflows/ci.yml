@@ -1804,3 +1804,95 @@ jobs:
           { pgrep --list-full --full '[n]ext start|[n]ext-server' || [ $? -eq 1 ]; } | tee --append leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # M28 (E11): two machines measure half the pairs each; a third job puts them together.
+  machines:
+    name: machine ${{ matrix.machine }} of 2
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: A slow image, the same commit on both machines
+        id: plant
+        run: |
+          here=$(git rev-parse HEAD)
+          echo "base=$here" >> "$GITHUB_OUTPUT"
+          git switch --quiet --create slow-image
+          (cd examples/shop && node scripts/plant.ts slow-image)
+          GIT_COMMITTER_DATE='2026-01-01T00:00:00Z' git -c user.name=ci -c user.email=ci@example.invalid \
+            commit --all --quiet --message 'Use the original photo' --date='2026-01-01T00:00:00Z'
+          git switch --quiet --detach "$here"
+      - uses: ./
+        id: share
+        with:
+          pairrun-version: source
+          config: examples/shop/pairrun.yml
+          base: ${{ steps.plant.outputs.base }}
+          pr: slow-image
+          mode: full
+          pairs: '16'
+          machine: ${{ matrix.machine }}/2
+      - name: A share, not a result
+        env:
+          RESULT: ${{ steps.share.outputs.result-dir }}
+          CODE: ${{ steps.share.outputs.exit-code }}
+        run: |
+          [ "$CODE" = 0 ]
+          [ -z "$RESULT" ]
+
+  machines-combined:
+    name: two machines, one result
+    needs: machines
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pairrun-part-*
+          path: ${{ runner.temp }}/pairrun-parts
+      - uses: ./
+        id: combine
+        with:
+          pairrun-version: source
+          config: examples/shop/pairrun.yml
+          base: ${{ github.sha }}
+          pr: ${{ github.sha }}
+          mode: combine
+          parts: ${{ runner.temp }}/pairrun-parts
+          artifact-suffix: -machines
+      - name: Both machines' pairs are in it, and the slow image is found
+        env:
+          DIR: ${{ steps.combine.outputs.result-dir }}
+          OUTCOME: ${{ steps.combine.outputs.outcome }}
+        run: |
+          cat "$DIR/comment.md"
+          [ "$OUTCOME" = regression ]
+          jq --exit-status '
+            .pairs == 16 and .machines.of == 2 and ([.machines.used[].pairs] == [8, 8])
+            and .stop == null and .memory != null
+            and ([.runs[] | select(.kind == "timing") | .pair] | unique | length) == 16
+            and ([.runs[] | select(.kind == "diagnostic") | .machine] | unique) == [1]
+            and any(.results[]; .metric == "LCP" and .verdict == "regression" and (.cause.file != null))
+          ' "$DIR/result.json"
+          grep -F '2 machines at once, both runs of a pair always on the same one (8 pairs each' "$DIR/comment.md"
+          # The pictures came along from machine 1.
+          compgen -G "$DIR/machine-1/diagnostics/*.png" > /dev/null
+          grep -q 'data:image/png;base64' "$DIR/pairrun-report.html"
+          test -f "$RUNNER_TEMP/pairrun-report/report.json"

@@ -2201,6 +2201,36 @@ jobs:
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
 
+  # M35 (G12): a Java that actions/setup-java set up stays. It exports JAVA_HOME_25_X64 too, like the
+  # machine's own, so this needs the real step.
+  setup-java:
+    name: Java from setup-java stays
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The machine's own Java gives way to the one the app asks for
+        run: |
+          mkdir "$RUNNER_TEMP/app"
+          echo '<project><properties><java.version>17</java.version></properties></project>' > "$RUNNER_TEMP/app/pom.xml"
+          source scripts/action-java.sh
+          home=$(pairrun_java "$RUNNER_TEMP/app")
+          "$home/bin/java" -version 2>&1 | tee version
+          grep -F '"17.' version
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: The chosen one doesn't, whatever the app asks for
+        run: |
+          env | grep -E '^JAVA_HOME' | sort
+          source scripts/action-java.sh
+          [ -z "$(pairrun_java "$RUNNER_TEMP/app")" ]
+          echo '<project><properties><java.version>${jdk}</java.version></properties></project>' > "$RUNNER_TEMP/app/pom.xml"
+          [ -z "$(pairrun_java "$RUNNER_TEMP/app")" ]
+
   # M35 (A1, A7): Spring Boot without a hand-written setup: from `pairrun init --yes`, and with no
   # pairrun.yml at all, through the Action itself, which finds the app's Java.
   spring-setup:

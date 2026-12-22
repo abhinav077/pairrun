@@ -92,7 +92,7 @@ test_id_attribute: data-test
 - **`app.reset`** runs while the app is paused, after the database reset. If login sessions live in that service, delete only what a run changes (cache keys, queues), or the saved login stops working.
 - **`load: on`** adds a load run after the others (see [How pairrun measures](guide/how-it-measures.md#under-load)). It only warns. `load: { connections: 16, seconds: 5, pairs: 8, writes: false }` changes its settings; `writes: true` loads POST, PUT, PATCH and DELETE calls too, so only use it when repeating them is harmless.
 - **`network.third_party: replay`** replays other sites instead of blocking them: their answers are recorded once in the warm-up runs and served to both sides, so a PR that adds a third-party script shows what it costs (see [How pairrun measures](guide/how-it-measures.md#other-sites)).
-- **`run: { bisect: auto }`** looks for the commit behind every regression, in the same job, without anyone asking ([Which commit did it](guide/how-it-measures.md#which-commit-did-it)). It takes more runner minutes, so the default is `on-request`.
+- **`run: { bisect: auto }`** looks for the commit behind every regression, in the same job, without anyone asking ([Which commit did it](guide/how-it-measures.md#which-commit-did-it)). It takes more runner minutes, so the default is `on-request`. With several `machines`, ask with `/pairrun bisect` instead.
 - **The saved login** (`auth.setup`) keeps cookies, localStorage and IndexedDB, and every run starts from it. Data in the browser's private file system (OPFS) can't be saved: pairrun says so after logging in, and the flows must set that data up themselves.
 
 More on each of these, and on which `pairrun.yml` a pull request uses: [Settings for real apps](guide/real-apps.md).
@@ -325,19 +325,19 @@ pairrun answers with a 👍 (👀 while a measurement is still running: its repo
 
 ### Comments from your own bot
 
-pairrun comments as `github-actions[bot]`. To use a bot account or a GitHub App instead, give the report, command and trend stubs its token and its user name:
+pairrun comments as `github-actions[bot]`. To use a bot account instead, give the report, command and trend stubs its token and its user name:
 
 ```yaml
 jobs:
   report:
     uses: abhinav077/pairrun/.github/workflows/report.yml@v1
     with:
-      bot-login: my-bot # a GitHub App comments as my-app[bot]
+      bot-login: my-bot
     secrets:
       report-token: ${{ secrets.MY_BOT_TOKEN }}
 ```
 
-The token needs the permissions the stub lists. pairrun finds its own comment by that name, so set both, and the same in all three stubs. The trend stub keeps `secrets: inherit` (its app may need them): there, name the secret `PAIRRUN_REPORT_TOKEN` instead.
+The token needs the permissions the stub lists. (A GitHub App's token lasts an hour, so it can't be stored as a secret: make one in a job of your own, call `abhinav077/pairrun/report` there, and set `bot-login: my-app[bot]`.) pairrun finds its own comment by that name, so set both, and the same in all three stubs. The trend stub keeps `secrets: inherit` (its app may need them): there, name the secret `PAIRRUN_REPORT_TOKEN` instead.
 
 ### Slow creep across PRs
 
@@ -393,7 +393,7 @@ When the app doesn't start and its log says a variable is missing, the comment n
 
 - The report workflow never runs the PR's code. It downloads only `report.json` (refused above 5 MB), checks every field's type and length, and builds the comment itself with all text escaped, so a PR can't forge the comment's marker, ping people, or add links or HTML.
 - The command workflow never checks out or runs code. It checks each commenter's access with GitHub's API before acting, ignores bots, and reads only the `/pairrun` lines of a comment (not quoted ones or code blocks); a dismissal's reason is escaped like everything else.
-- A PR that changes `.github/workflows/pairrun*` or `pairrun.yml` is marked **not trusted**: its comment shows no numbers, and with `blocking: on` its status fails until a maintainer reviews the change. The exception is a PR that adds the first `pairrun.yml`: there's no check yet to weaken, so its result is shown.
+- A PR that changes `.github/workflows/pairrun*` or `pairrun.yml` is marked **not trusted**: its comment shows no numbers, and with `blocking: on` its status fails until a maintainer reviews the change. The exception is a PR that adds the first `pairrun.yml` and changes none of the workflows: there's no check yet to weaken, so its result is shown.
 - **pairrun is not a security gate.** The measure job runs the PR's code, so a hostile PR could change its own numbers. The checks above stop it from doing more than that.
 - App logs never go into comments or summaries, only the run log, and run logs are public on public repos.
 

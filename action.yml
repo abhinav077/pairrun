@@ -273,7 +273,8 @@ runs:
     - if: inputs.cache == 'true' && steps.refs.outputs.urls != 'true' && inputs.mode != 'combine'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ~/.cache/pairrun-action/builds
+        # Not the commit builds of a bisection: they have an entry of their own (F7h, below).
+        path: ~/.cache/pairrun-action/builds/base-*.tar
         key: pairrun-base-build-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}-${{ hashFiles(inputs.config) }}
     # B6: which files each flow loads, per commit. The merge base's own, or else the newest
     # (pairrun uses it only if its commit is an ancestor of the merge base).

@@ -26,6 +26,7 @@ import {
   type MetricResult,
   type NotRun,
   type TimingResult,
+  MAX_BISECT_COMMITS,
 } from '@pairrun/analysis';
 import { logShiftToPercent } from '@pairrun/stats';
 
@@ -345,6 +346,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
   } else if (
     commands !== undefined &&
     (context.prCommits ?? 0) > 1 &&
+    (context.prCommits ?? 0) <= MAX_BISECT_COMMITS &&
     analysis.appFailure === undefined &&
     problems(analysis).some((p) => p.verdict === 'regression')
   ) {

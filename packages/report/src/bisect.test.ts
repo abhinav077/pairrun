@@ -111,7 +111,7 @@ describe('bisectLines (F7g)', () => {
 
   it('says when it came in parts, or the search ended early', () => {
     expect(line({ parts: { index: 3, sha: sha('c'), shift: Math.log(2) } })).toContain(
-      'at least two parts: about +100 of +300 ms was there by `ccccccc` (commit 3 of 6)',
+      'could not be pinned to one commit: about +100 of +300 ms was there by `ccccccc` (commit 3 of 6)',
     );
     expect(line({ range: { from: 2, to: 5, why: 'noise' } })).toContain(
       'after commit 2 and up to commit 5 of 6: too noisy',

@@ -33,6 +33,7 @@ import {
 } from '@pairrun/report';
 
 import { readHistory } from './history.js';
+import { isLogin } from './login.js';
 import { REPORT_ARTIFACT, REPORT_FILE } from './report-file.js';
 import { lineComments, syncReviewComments, type PrFile } from './review-comments.js';
 import { MAX_REPORT_BYTES, parseReport } from './report-schema.js';
@@ -54,13 +55,14 @@ export const ACTIONS_BOT = 'github-actions[bot]';
 export function botLogin(text: string | undefined): string | undefined {
   const login = text?.trim() ?? '';
   if (login === '') return undefined;
-  if (!/^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$/.test(login)) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*(\[bot\])?$/.test(login)) {
     throw new Error(
       `bot-login must be a GitHub user name, like my-bot or my-app[bot]; got "${login.slice(0, 60)}"`,
     );
   }
   return login;
 }
+
 /**
  * The label `/pairrun bisect` adds and the measure workflow reads (§13 G8e). The report takes it
  * off again once the bisection is there, so later pushes aren't bisected.
@@ -203,7 +205,27 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
     comment: ReportOutcome['comment'],
   ): ReportOutcome => ({ kind, pr: pr.number, status, comment, log });
 
+  // §13 G8e: `/pairrun bisect` runs the same run again on the same commit, which has a result
+  // already. A bisection that gave none (cancelled, out of time, an error) must not replace it:
+  // that would turn a blocking ⛔ green.
+  const failedBisect =
+    (run.run_attempt ?? 1) > 1 && pr.labels?.some((l) => l.name === BISECT_LABEL) === true;
+  const keepEarlier = async (kind: ReportOutcome['kind'], why: string): Promise<ReportOutcome> => {
+    await bisectDone();
+    log.push(`The bisection gave no result (${why}): the earlier status and comment stay.`);
+    if (config.comment !== 'never') {
+      await api.request('POST', `/repos/${repo}/issues/${String(pr.number)}/comments`, {
+        body: `The bisection ended without an answer: ${why}. pairrun's earlier result stands. ([run](${runUrl}))`,
+      });
+    }
+    return { kind, pr: pr.number, comment: 'none', log };
+  };
+
+  if (failedBisect && (run.conclusion === 'cancelled' || run.conclusion === 'skipped')) {
+    return keepEarlier(run.conclusion, `its run was ${run.conclusion}`);
+  }
   if (run.conclusion === 'cancelled') {
+    await bisectDone();
     // Only a cancel without a newer push gets here: a newer push moves the PR's head.
     const status = await setStatus({ state: 'success', description: 'cancelled: no result' });
     return done('cancelled', status, 'none');
@@ -238,6 +260,9 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
   }
 
   const loaded = await loadReport(api, repo, run.id, log);
+  if (!loaded.ok && failedBisect) {
+    return keepEarlier(loaded.kind, 'its run ended in an error, see its log');
+  }
   // A result without a bisection was measured before the label: the next run still needs it.
   if (!loaded.ok || loaded.context.bisection !== undefined) await bisectDone();
   if (!loaded.ok) {
@@ -278,11 +303,13 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
           },
           log,
         );
+  // §13 A7: a guessed setup never blocks, also when only the default branch has a pairrun.yml.
+  const blocking = config.blocking && loaded.context.guess === undefined;
   const context: CommentContext = {
     ...loaded.context,
     ...(history === undefined ? {} : { history }),
     github: {
-      blocking: config.blocking,
+      blocking,
       runUrl,
       ...runnerMinutes(event, loaded.context.machines),
       ...(addsConfig ? { addsConfig } : {}),
@@ -304,7 +331,7 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
       : config.comment === 'changes' && (await comments.exists())
         ? await comments.write(body, sha)
         : 'none';
-  const status = await setStatus(statusFor(analysis, config.blocking, dismissed.length));
+  const status = await setStatus(statusFor(analysis, blocking, dismissed.length));
   // §13 G9: notes on the changed lines, on the commit the result is for.
   if (config.comment !== 'never' && config.reviewComments && analysis.notRun === undefined) {
     if (await stillAt(api, repo, pr.number, sha)) {
@@ -401,6 +428,19 @@ export async function hasAccess(
     : (answer?.permission ?? '');
   const rank = (LEVELS as readonly string[]).indexOf(named);
   return rank >= 0 && rank >= LEVELS.indexOf(level);
+}
+
+/** The dismissals written on a PR, read from its comments. */
+export async function dismissalsOn(
+  api: GithubApi,
+  repo: string,
+  pr: number,
+  bot: string | undefined,
+  level: Exclude<AccessLevel, 'read' | 'triage'>,
+  log: string[],
+): Promise<DismissCommand[]> {
+  const comments = new Comments(api, repo, pr, bot ?? ACTIONS_BOT);
+  return dismissCommands(api, repo, await comments.all(), level, log);
 }
 
 /**
@@ -764,7 +804,7 @@ class Comments {
       this.#all.push(...list);
       for (const c of list) {
         // Anyone can write the marker; only pairrun's own comment counts.
-        if (c.user?.login === this.bot && (c.body ?? '').startsWith(COMMENT_MARKER)) {
+        if (isLogin(c.user, this.bot) && (c.body ?? '').startsWith(COMMENT_MARKER)) {
           found ??= { id: c.id };
         }
       }

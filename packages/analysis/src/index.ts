@@ -160,6 +160,7 @@ export {
   SLOW_QUERY_MIN_PAIRS,
   SLOW_QUERY_RATIO,
   slowQueryFindings,
+  type ComparedShape,
 } from './slow-queries.js';
 export {
   analyzeLoad,

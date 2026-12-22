@@ -23,11 +23,15 @@ import {
   judgeShift,
   MAX_BISECT_COMMITS,
   pairedDifferences,
+  SLOW_QUERY_MIN_PAIRS,
+  slowQueryFindings,
   type Bisection,
   type BisectStep,
   type BisectTarget,
+  type ComparedShape,
   type ComparisonAnalysis,
   type NothingToBisect,
+  type SampleRun,
   type StepVerdict,
 } from '@pairrun/analysis';
 import { bisectTargets, findingKey, nothingToBisect, type CommentContext } from '@pairrun/report';
@@ -134,7 +138,7 @@ export async function bisectResult(
   }
   const commits = plan.commits.length;
   if (commits <= 1) return nothing('one-commit', commits);
-  if (commits > MAX_BISECT_COMMITS) return nothing('too-many-commits');
+  if (commits > MAX_BISECT_COMMITS) return nothing('too-many-commits', commits);
   if (!wanted) return { prCommits: commits };
   return { prCommits: commits, bisection: await search(options, plan, targets) };
 }
@@ -157,6 +161,17 @@ export async function bisectFrom(
     throw new ConfigError(`--from: ${file} isn't the result of comparing two commits`);
   }
   const { base, pr } = report.context.compared;
+  const setup = report.configFrom === 'pr' || report.context.guess !== undefined;
+  if (setup) {
+    // Neither commit may have a pairrun.yml to read: say why there's nothing to do instead.
+    const extra = await bisectResult({
+      ...settings,
+      analysis: report.analysis,
+      setup,
+      wanted: true,
+    });
+    return { analysis: report.analysis, context: { ...report.context, ...extra } };
+  }
   const plan = await bisectPlan({ ...settings, maxCommits: 0 });
   if (base.sha !== plan.baseSha || pr.sha !== plan.headSha) {
     throw new ConfigError(
@@ -166,7 +181,7 @@ export async function bisectFrom(
   const extra = await bisectResult({
     ...settings,
     analysis: report.analysis,
-    setup: report.configFrom === 'pr' || report.context.guess !== undefined,
+    setup,
     wanted: true,
   });
   return { analysis: report.analysis, context: { ...report.context, ...extra } };
@@ -182,7 +197,9 @@ async function search(
   const finder = new BisectSearch(plan.commits, targets);
   const steps: BisectStep[] = [];
   const total = plan.commits.length;
-  let slowest = options.firstStepMs ?? UNKNOWN_STEP_MS;
+  // The first guess, then the slowest commit measured so far, as if it took every pair.
+  let longest = options.firstStepMs ?? UNKNOWN_STEP_MS;
+  let measured = 0;
   let stopped: Bisection['stopped'];
   // Base's build is worth keeping between steps even when nothing is kept afterwards.
   const scratch =
@@ -195,7 +212,7 @@ async function search(
   );
   try {
     for (let next = finder.next(); next !== undefined; next = finder.next()) {
-      if (options.deadline !== undefined && Date.now() + slowest > options.deadline) {
+      if (options.deadline !== undefined && Date.now() + longest > options.deadline) {
         log('pairrun: the next commit would not fit in the time budget, stopping the search');
         stopped = 'time';
         break;
@@ -224,7 +241,6 @@ async function search(
         return undefined;
       });
       const durationMs = Date.now() - began;
-      slowest = steps.length === 0 ? durationMs : Math.max(slowest, durationMs);
       if (outcome === undefined) {
         stopped = 'error';
         break;
@@ -235,6 +251,8 @@ async function search(
         log(`pairrun: commit ${String(index)} is skipped: it failed (${outcome.skipped})`);
         continue;
       }
+      const most = durationMs * outcome.couldTake;
+      longest = measured++ === 0 ? most : Math.max(longest, most);
       finder.record(index, outcome.results);
       steps.push({ ...about, pairs: outcome.pairs, durationMs, results: outcome.results });
       for (const result of outcome.results) {
@@ -258,7 +276,12 @@ async function search(
 
 type Measured =
   | { readonly skipped: Exclude<BisectStep['skipped'], undefined> }
-  | { readonly pairs: number; readonly results: readonly StepVerdict[] };
+  | {
+      readonly pairs: number;
+      /** How many times longer a step with every pair could take, at most. */
+      readonly couldTake: number;
+      readonly results: readonly StepVerdict[];
+    };
 
 /** One step (F7d): the commit against its merge base, on the targets' flows. */
 async function measure(
@@ -329,7 +352,8 @@ async function measure(
     join(dir, 'result.json'),
     `${JSON.stringify({ base: result.base, pr: result.pr, pairs: comparison.pairs, results, flows: comparison.flows, speedChecks: comparison.speedChecks, runs: comparison.runs }, null, 2)}\n`,
   );
-  return { pairs: comparison.pairs, results };
+  const couldTake = quick ? 1 : Math.max(1, last / Math.max(1, comparison.pairs));
+  return { pairs: comparison.pairs, couldTake, results };
 }
 
 /**
@@ -353,7 +377,9 @@ export function stepVerdicts(
     }
     if (timing === undefined) {
       if (found.has(key)) return { key, verdict: 'bad' as const };
-      return { key, verdict: couldSee(target, result) ? ('good' as const) : ('unclear' as const) };
+      if (!couldSee(target, result)) return { key, verdict: 'unclear' as const };
+      if (target.finding !== 'slow-query') return { key, verdict: 'good' as const };
+      return { key, verdict: notSlower(target, samples, dropPairs, how) };
     }
     const differences = pairedDifferences(samples, target.flow, timing.metric, dropPairs);
     const shift = analysis.results.find(
@@ -365,6 +391,44 @@ export function stepVerdicts(
       ...(shift?.kind === 'timing' ? { shift: shift.shift } : {}),
     };
   });
+}
+
+/**
+ * A slower query that wasn't found is `good` only when it's clearly not slower enough, or the
+ * commit doesn't run it: 8 pairs often can't prove what the PR's own 20 to 40 did, and a wrong
+ * "good" would blame a later commit. Undefined while more pairs could tell.
+ */
+function notSlower(
+  target: BisectTarget,
+  samples: readonly SampleRun[],
+  dropPairs: readonly { readonly flow: string; readonly pair: number }[],
+  how: { readonly seed: string; readonly final: boolean },
+): 'good' | 'unclear' | undefined {
+  const { flow } = target;
+  const dropped = new Set(dropPairs.filter((d) => d.flow === flow).map((d) => d.pair));
+  const of = (side: 'base' | 'pr'): Map<number, SampleRun['metrics']> =>
+    new Map(
+      samples
+        .filter((s) => s.flow === flow && s.side === side && !dropped.has(s.pair))
+        .filter((s) => s.metrics.queries !== undefined)
+        .map((s) => [s.pair, s.metrics]),
+    );
+  const [base, pr] = [of('base'), of('pr')];
+  const pairs = [...base.keys()].filter((pair) => pr.has(pair)).sort((a, b) => a - b);
+  const pick = (side: typeof base) => pairs.flatMap((pair) => side.get(pair) ?? []);
+  const unsure = how.final ? 'unclear' : undefined;
+  if (pairs.length < SLOW_QUERY_MIN_PAIRS) return unsure;
+  const shapes: ComparedShape[] = [];
+  slowQueryFindings(flow, pick(base), pick(pr), {
+    seed: how.seed,
+    onShape: (shape) => shapes.push(shape),
+  });
+  const own = shapes.filter(
+    (s) =>
+      findingKey({ type: 'slow-query', flow, verdict: 'warning', base: '', pr: '', ...s }) ===
+      target.key,
+  );
+  return own.every((s) => s.clear || (how.final && s.small)) ? 'good' : unsure;
 }
 
 /** Whether a finding that isn't there could have been seen: the probe it needs worked on both sides. */

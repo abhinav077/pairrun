@@ -141,11 +141,13 @@ describe('branchCommits and exportCommit (spec §13 F7)', () => {
     const first = await commit({ 'one.txt': '1\n' }, 'One | with \u00e9 and "quotes"');
     await git(['merge', '--quiet', '--no-edit', commits.d], repo);
     const merge = await git(['rev-parse', 'HEAD'], repo);
-    const last = await commit({ 'two.txt': '2\n' }, 'Two');
+    // git joins a message's whole first paragraph into the subject: it's cut.
+    const last = await commit({ 'two.txt': '2\n' }, 'Two\n'.repeat(900));
     await git(['switch', '--quiet', before], repo);
     const listed = await branchCommits(repo, commits.d, last);
     expect(listed.map((c) => c.sha)).toEqual([first, merge, last]);
     expect(listed[0]?.subject).toBe('One | with \u00e9 and "quotes"');
+    expect(listed[2]?.subject).toHaveLength(200);
     expect(listed[1]?.parents).toEqual([first, commits.d]);
     await git(['branch', '--quiet', '-D', 'long'], repo);
   });

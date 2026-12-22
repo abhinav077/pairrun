@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import type { AppConfig } from '@pairrun/config';
 import { describe, expect, it } from 'vitest';
@@ -31,6 +31,8 @@ describe("reusing base's build (C1)", () => {
       baseBuildFile('/c', 'a'.repeat(40), { ...app, build: 'make' } as AppConfig, 'shop'),
     ).not.toBe(file);
     expect(baseBuildFile('/c', 'a'.repeat(40), app, '.')).not.toBe(file);
+    // A secret set since the build was saved may go into it (§13 A7b: "add it and run again").
+    expect(baseBuildFile('/c', 'a'.repeat(40), app, 'shop', ['APP_SECRET'])).not.toBe(file);
   });
 
   it('saves a built worktree without its .git link, and unpacks it into a fresh one', async () => {
@@ -40,13 +42,15 @@ describe("reusing base's build (C1)", () => {
     writeFileSync(join(built, 'node_modules', 'x', 'index.js'), 'built');
     writeFileSync(join(built, '.git'), 'gitdir: /somewhere/else');
     const dir = join(root, 'cache');
-    const older = join(dir, 'base-0000000000000000.tar');
     mkdirSync(dir);
-    writeFileSync(older, 'old');
+    for (const [i, name] of ['oldest', 'older'].entries()) {
+      writeFileSync(join(dir, `base-${name}.tar`), 'old');
+      utimesSync(join(dir, `base-${name}.tar`), 1000 + i, 1000 + i);
+    }
     const file = baseBuildFile(dir, 'a'.repeat(40), app, '.');
     await saveBuild(file, built);
-    // Only the newest build is kept, and no half-written file is left.
-    expect(readdirSync(dir)).toEqual([file.split('/').at(-1)]);
+    // The newest two are kept (a bisection can have two merge bases), and no half-written file.
+    expect(readdirSync(dir).sort()).toEqual([basename(file), 'base-older.tar'].sort());
 
     const fresh = join(root, 'fresh');
     mkdirSync(fresh);

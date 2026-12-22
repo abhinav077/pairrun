@@ -252,6 +252,8 @@ export interface BranchCommit {
   readonly parents: readonly string[];
 }
 
+const MAX_SUBJECT = 200;
+
 /**
  * The commits `head` has and `base` doesn't, oldest first, along the branch's own line of
  * history (first parents): what a merge brought in is one commit, the merge.
@@ -282,7 +284,8 @@ export async function branchCommits(
       return {
         sha,
         parents: parents.split(' ').filter((p) => p !== ''),
-        subject: subject.join(' '),
+        // git joins a message's whole first paragraph; only its start is ever shown.
+        subject: Array.from(subject.join(' ')).slice(0, MAX_SUBJECT).join(''),
       };
     });
 }

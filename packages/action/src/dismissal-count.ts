@@ -7,6 +7,7 @@
 
 import { COMMENT_MARKER, DATA_MARKER, type TimingEntry } from '@pairrun/report';
 
+import { isLogin } from './login.js';
 import { ACTIONS_BOT, type GithubApi } from './report-workflow.js';
 
 interface DataProblem {
@@ -141,7 +142,7 @@ async function pairrunData(
       ? (json as { body?: string; user?: { login?: string } | null }[])
       : [];
     for (const c of list) {
-      if (c.user?.login === bot && (c.body ?? '').startsWith(COMMENT_MARKER)) {
+      if (isLogin(c.user, bot) && (c.body ?? '').startsWith(COMMENT_MARKER)) {
         return parseCommentData(c.body ?? '');
       }
     }

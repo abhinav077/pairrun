@@ -75,6 +75,6 @@ function pagesRoute(parts: readonly string[]): string[] | undefined {
 
 /** A literal `basePath: '/docs'` in next.config's text; `''` when there's none. */
 export function nextBasePath(config: string): string {
-  const path = /^\s*basePath\s*:\s*['"`](\/[\w./-]*)['"`]/m.exec(config)?.[1] ?? '';
+  const path = /(?:^|[{,])\s*basePath\s*:\s*['"`](\/[\w./-]*)['"`]/m.exec(config)?.[1] ?? '';
   return path.replace(/\/+$/, '');
 }

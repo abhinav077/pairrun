@@ -34,10 +34,14 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
     );
   }
 
-  const { pages, newPages } = guessPages(input, lhci?.paths ?? []);
+  const next = detection.framework === 'Next.js';
+  const basePath = next ? readBasePath(dir) : '';
+  const { pages, newPages } = guessPages(input, lhci?.paths ?? [], next, basePath);
+  // Next.js serves everything below its basePath, and answers 404 above it.
+  const ready = detection.health === undefined ? pages[0] : `${basePath}${detection.health}`;
   const text = renderConfig({
     app,
-    ready: detection.health ?? '/',
+    ready: ready ?? '/',
     flows: pages.map((url) => ({ url })),
     schedule: 'every-push',
     configPath,
@@ -62,14 +66,12 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
 function guessPages(
   input: GuessInput,
   lhciPaths: readonly string[],
+  next: boolean,
+  basePath: string,
 ): { readonly pages: readonly string[]; readonly newPages: readonly string[] } {
   if (lhciPaths.length > 0) return { pages: lhciPaths.slice(0, MAX_PAGES), newPages: [] };
-  const config = ['ts', 'js', 'mjs', 'mts', 'cjs']
-    .map((extension) => join(input.dir, `next.config.${extension}`))
-    .find((file) => existsSync(file));
-  // Without next.config, an app/ folder may be anything (Rails has one): only Next.js apps
-  // have page files in it, and nextPages asks for those.
-  const basePath = config === undefined ? '' : nextBasePath(readFileSync(config, 'utf8'));
+  // Other apps have app/ and pages/ folders too, of components and anything else.
+  if (!next) return { pages: ['/'], newPages: [] };
   const base = nextPages(input.baseFiles, basePath);
   const pr = nextPages(input.prFiles, basePath);
   const both = base.filter((page) => pr.includes(page));
@@ -77,4 +79,11 @@ function guessPages(
     pages: both.length === 0 ? [basePath === '' ? '/' : basePath] : both.slice(0, MAX_PAGES),
     newPages: pr.filter((page) => !base.includes(page)).slice(0, MAX_PAGES),
   };
+}
+
+function readBasePath(dir: string): string {
+  const config = ['ts', 'js', 'mjs', 'mts', 'cjs']
+    .map((extension) => join(dir, `next.config.${extension}`))
+    .find((file) => existsSync(file));
+  return config === undefined ? '' : nextBasePath(readFileSync(config, 'utf8'));
 }

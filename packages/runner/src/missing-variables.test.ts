@@ -20,6 +20,9 @@ describe('missingVariables (§13 A7b)', () => {
       'level=warning msg="The \\"APP_SECRET\\" variable is not set. Defaulting to a blank string."',
       ['APP_SECRET'],
     ],
+    ['  → at APP_SECRET', ['APP_SECRET']],
+    ['ImproperlyConfigured: Set the SECRET_KEY environment variable', ['SECRET_KEY']],
+    ['ZodError: [{ "path": ["APP_SECRET"], "message": "Required" }]', ['APP_SECRET']],
     ['\u001b[31mAPP_SECRET is required\u001b[0m', ['APP_SECRET']],
   ])('reads %s', (line, names) => {
     expect(missingVariables([line])).toEqual(names);
@@ -47,8 +50,22 @@ describe('missingVariables (§13 A7b)', () => {
     'APP_SECRET=hunter2',
     'Listening on http://localhost:3000',
     'the file CONTRIBUTING was read',
+    "TypeError: Cannot read properties of undefined (reading 'API_KEY')",
+    'license key not found: AKIAIOSFODNN7EXAMPLE',
+    'You must provide a valid key, got ABCD1234EFGH5678',
   ])('finds nothing in %s', (line) => {
     expect(missingVariables([line])).toEqual([]);
+  });
+
+  it('reads an issue list printed over several lines', () => {
+    const lines = ['    "path": [', '      "APP_SECRET"', '    ],', '    "message": "Required"'];
+    expect(missingVariables(lines)).toEqual(['APP_SECRET']);
+  });
+
+  it("drops anything that is a secret's value", () => {
+    const isValue = (text: string): boolean => 'postgres://TOP_SECRET@db'.includes(text);
+    const lines = ['Missing variable: TOP_SECRET', 'APP_KEY is not set'];
+    expect(missingVariables(lines, isValue)).toEqual(['APP_KEY']);
   });
 
   it('never returns a value, keeps order, drops repeats and stops at the cap', () => {

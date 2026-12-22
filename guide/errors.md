@@ -17,13 +17,13 @@ Every `pairrun` command ends with one of these. Scripts and AI agents can rely o
 
 ## Statuses on a pull request
 
-| Status                             | Meaning                                                                                                                                                                     |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pairrun` ✅ "pass" / "N warnings" | Nothing blocking.                                                                                                                                                           |
-| `pairrun` ❌ "N regressions"       | Only with `blocking: on` in the default branch's `pairrun.yml`. Warn-only setups show regressions in the description but pass.                                              |
-| "skipped"                          | A draft PR, or a PR that only changed ignored files (Markdown, `docs/`, tests).                                                                                             |
-| "not trusted"                      | The PR changes `pairrun.yml` or the pairrun workflows. Its comment shows no numbers; a maintainer should review the change. Not for a PR that adds the first `pairrun.yml`. |
-| "pairrun error"                    | pairrun's own failure. It never blocks a merge. "upgrade pairrun on the default branch" means the measure and report workflows run different major versions.                |
+| Status                             | Meaning                                                                                                                                                                                                     |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pairrun` ✅ "pass" / "N warnings" | Nothing blocking.                                                                                                                                                                                           |
+| `pairrun` ❌ "N regressions"       | Only with `blocking: on` in the default branch's `pairrun.yml`. Warn-only setups show regressions in the description but pass.                                                                              |
+| "skipped"                          | A draft PR, or a PR that only changed ignored files (Markdown, `docs/`, tests).                                                                                                                             |
+| "not trusted"                      | The PR changes `pairrun.yml` or the pairrun workflows. Its comment shows no numbers; a maintainer should review the change. Not for a PR that adds the first `pairrun.yml` and changes no pairrun workflow. |
+| "pairrun error"                    | pairrun's own failure. It never blocks a merge. "upgrade pairrun on the default branch" means the measure and report workflows run different major versions.                                                |
 
 When the app doesn't start and its log names a missing environment variable, the comment names it too, with where to set it: [App secrets](../README.md#app-secrets).
 

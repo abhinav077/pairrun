@@ -11,6 +11,14 @@
 /** The variable the Action puts the repository's secrets in, as JSON. */
 export const SECRETS_VARIABLE = 'PAIRRUN_SECRETS_JSON';
 
+/** Every secret this process was handed, so nothing read from a log can show one. */
+const VALUES = new Set<string>();
+
+/** Whether the text is one of the secrets pairrun was handed, or a part of one. */
+export function isSecretValue(text: string): boolean {
+  return [...VALUES].some((value) => value.includes(text));
+}
+
 /**
  * Removes `PAIRRUN_SECRETS_JSON` from `env` and returns its string values.
  * Anything that isn't a JSON object of strings gives no secrets.
@@ -29,7 +37,9 @@ export function takeSecrets(env: NodeJS.ProcessEnv): Record<string, string> {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
   const secrets: Record<string, string> = {};
   for (const [name, value] of Object.entries(parsed)) {
-    if (typeof value === 'string') secrets[name] = value;
+    if (typeof value !== 'string') continue;
+    secrets[name] = value;
+    if (value !== '') VALUES.add(value);
   }
   return secrets;
 }
@@ -55,13 +65,18 @@ export function prefixedSecrets(
 /**
  * The apps' environment: `env` plus each secret pairrun.yml names. A name
  * already in `env` (set by hand, or locally) is kept when there's no secret
- * for it. Returns the names that are set nowhere, for a note.
+ * for it. Returns the names that are set, for the saved builds' key (C1), and those that are set
+ * nowhere, for a note.
  */
 export function withSecrets(
   env: NodeJS.ProcessEnv,
   names: readonly string[],
   secrets: Readonly<Record<string, string>>,
-): { readonly env: NodeJS.ProcessEnv; readonly missing: readonly string[] } {
+): {
+  readonly env: NodeJS.ProcessEnv;
+  readonly set: readonly string[];
+  readonly missing: readonly string[];
+} {
   const added: Record<string, string> = {};
   const missing: string[] = [];
   for (const name of names) {
@@ -69,5 +84,6 @@ export function withSecrets(
     if (value !== undefined) added[name] = value;
     else if (env[name] === undefined) missing.push(name);
   }
-  return { env: { ...env, ...added }, missing };
+  const set = names.filter((name) => !missing.includes(name)).toSorted();
+  return { env: { ...env, ...added }, set, missing };
 }

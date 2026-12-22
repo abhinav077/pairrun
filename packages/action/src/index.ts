@@ -20,6 +20,7 @@ export {
   REPORT_FILE,
   REPORT_SCHEMA,
   reportDir,
+  saveReport,
   writeReportFile,
   type ErrorReport,
   type ReportFile,
@@ -34,6 +35,7 @@ export {
   type KindCount,
 } from './dismissal-count.js';
 export { restApi } from './report-main.js';
+export { parseReport, type ParsedReport } from './report-schema.js';
 export { botLogin } from './report-workflow.js';
 export {
   errorSummary,

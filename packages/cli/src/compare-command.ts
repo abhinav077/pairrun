@@ -14,9 +14,8 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
-import { reportToGithub } from '@pairrun/action';
+import { reportToGithub, saveReport } from '@pairrun/action';
 import {
-  analyzeComparison,
   appFailureAnalysis,
   attachCauses,
   checkpointDecision,
@@ -30,11 +29,12 @@ import {
   parseDiff,
   totalQueries,
   type AnalyzeComparisonOptions,
+  type Bisection,
   type ComparisonAnalysis,
   type FlowEvidence,
+  type NothingToBisect,
   type Outcome,
   type PrDiff,
-  type SampleRun,
   type TimingMetricName,
 } from '@pairrun/analysis';
 import {
@@ -60,7 +60,6 @@ import {
   AppStageError,
   compareRefs,
   compareUrls,
-  flagOffSpeed,
   ignorePatterns,
   matchesAny,
   MEMORY_LOOPS,
@@ -84,7 +83,11 @@ import { percentToLogShift } from '@pairrun/stats';
 
 import { ConfigError } from './config-error.js';
 import { guessSetup } from './init/guess.js';
+import { bisectFrom, bisectResult } from './bisect-command.js';
+import { analyzeRuns } from './run-analysis.js';
 import { rememberSetup } from './setup-help.js';
+
+export { analyzeRuns };
 
 /** Exit codes (spec J7), plus the usual 130 for a run stopped with Ctrl-C. */
 export const EXIT = {
@@ -152,6 +155,11 @@ export interface RefArgs extends CommonArgs {
   readonly coverageCache?: string;
   /** `--all-flows`: run every flow, whatever the PR changed (B6g). */
   readonly allFlows: boolean;
+  /**
+   * `--bisect`, or `pairrun bisect` (spec §13 F7): after a ⛔, find the commit. `from`: a saved
+   * result to start from instead of measuring again.
+   */
+  readonly bisect?: { readonly from?: string };
   /** `--config-from`: whose pairrun.yml (§13 J3a). `pr` only for comparisons you trust. */
   readonly configFrom: 'base' | 'pr';
 }
@@ -180,6 +188,9 @@ Two commits (builds, starts and seeds both, as pairrun.yml says):
                      whose pairrun.yml to use (default base, so a PR can't
                      change how it's judged); pr for a comparison you trust,
                      like your last release against main
+  --bisect           after a blocking regression, find the commit that introduced
+                     it: measures a few of the PR's commits against base, only
+                     the flows that regressed (same as "pairrun bisect")
   --coverage-cache <dir>
                      keep which files each flow loads in this folder (default:
                      pairrun's cache folder); pairrun runs only the flows a PR
@@ -256,6 +267,8 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
         'build-cache': { type: 'string' },
         'coverage-cache': { type: 'string' },
         'all-flows': { type: 'boolean' },
+        bisect: { type: 'boolean' },
+        from: { type: 'string' },
         'config-from': { type: 'string' },
         study: { type: 'string' },
         'base-url': { type: 'string' },
@@ -343,6 +356,8 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
       'build-cache',
       'coverage-cache',
       'all-flows',
+      'bisect',
+      'from',
     ] as const
   ).filter((k) => v[k] !== undefined);
   if (urlFlags.length > 0 && refFlags.length > 0) {
@@ -374,9 +389,13 @@ export function parseCompareArgs(argv: readonly string[]): CompareArgs | 'help' 
       'Missing --base: the branch to compare against, e.g. "pairrun compare --base main"',
     );
   }
+  if (v.from !== undefined && v.bisect !== true) {
+    throw new ConfigError('--from is for "pairrun bisect": the saved result to start from');
+  }
   return {
     mode: 'refs',
     ...common,
+    ...(v.bisect === true ? { bisect: v.from === undefined ? {} : { from: v.from } } : {}),
     base: v.base,
     pr: v.pr ?? 'HEAD',
     configFile: v.config ?? 'pairrun.yml',
@@ -437,7 +456,10 @@ export async function runCompare(
   io: CompareIo,
   signal?: AbortSignal,
 ): Promise<number> {
-  return args.mode === 'urls' ? runUrls(args, io, signal) : runRefs(args, io, signal);
+  if (args.mode === 'urls') return runUrls(args, io, signal);
+  return args.bisect?.from === undefined
+    ? runRefs(args, io, signal)
+    : bisectSaved(args, args.bisect.from, io, signal);
 }
 
 async function runUrls(args: UrlArgs, io: CompareIo, signal?: AbortSignal): Promise<number> {
@@ -641,7 +663,8 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
       reason: result.selection.reason === 'ignored' ? 'ignored' : 'not-covered',
       files: result.selection.files ?? [],
     });
-    const json = { ...setup, pairs: 0, durationMs, ...analysisJson(analysis) };
+    const bisection = nothingFound(args, 'no-regression');
+    const json = { ...setup, pairs: 0, durationMs, ...analysisJson(analysis), ...bisection };
     const rawPath = shownPath(args, saveResult(dir, json));
     const context: CommentContext = {
       pairs: 0,
@@ -651,6 +674,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
       compared,
       ...(selection === undefined ? {} : { selection }),
       ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
+      ...bisection,
     };
     return print(args, io, analysis, context, json, dir, result.configFrom);
   }
@@ -661,7 +685,14 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
       message: result.message,
       ...(result.missing === undefined ? {} : { missing: result.missing }),
     });
-    const json = { ...setup, pairs: result.pairs, durationMs, ...analysisJson(analysis) };
+    const bisection = nothingFound(args, 'app-failed');
+    const json = {
+      ...setup,
+      pairs: result.pairs,
+      durationMs,
+      ...analysisJson(analysis),
+      ...bisection,
+    };
     const rawPath = shownPath(args, saveResult(dir, json));
     const context: CommentContext = {
       pairs: result.pairs,
@@ -671,6 +702,7 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
       compared,
       ...guessed,
       ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
+      ...bisection,
     };
     return print(args, io, analysis, context, json, dir, result.configFrom);
   }
@@ -747,7 +779,83 @@ async function runRefs(args: RefArgs, io: CompareIo, signal?: AbortSignal): Prom
     ...(selection === undefined ? {} : { selection }),
     ...(result.calibration === undefined ? {} : { calibration: result.calibration }),
   };
-  return print(args, io, analysis, context, json, dir, result.configFrom);
+  // F7: which commit did it, when asked (or run.bisect: auto). The result is saved already.
+  const wanted = args.bisect !== undefined || result.config.run.bisect === 'auto';
+  const extra = await bisectResult({
+    ...bisectSettings(args, io, secrets, dir, started),
+    analysis,
+    setup: result.guessed !== undefined || result.configFrom === 'pr',
+    wanted: wanted && (args.bisect !== undefined || analysis.outcome === 'regression'),
+    firstStepMs: (result.buildMs.pr ?? 0) + FIRST_STEP_MS,
+    ...(signal === undefined ? {} : { signal }),
+  });
+  const full = { ...json, ...extra };
+  if (extra.bisection !== undefined) saveResult(dir, full);
+  return print(args, io, analysis, { ...context, ...extra }, full, dir, result.configFrom);
+}
+
+/** When a bisection was asked for and there is nothing to search (F7b). */
+function nothingFound(args: RefArgs, nothing: NothingToBisect): { readonly bisection?: Bisection } {
+  if (args.bisect === undefined) return {};
+  return { bisection: { commits: 0, nothing, steps: [], answers: [], durationMs: 0 } };
+}
+
+/** What a step takes besides building the commit: two starts, two seeds, 8 pairs (F7f). */
+const FIRST_STEP_MS = 90_000;
+
+/** What every bisection needs, from the command's arguments. */
+function bisectSettings(
+  args: RefArgs,
+  io: CompareIo,
+  secrets: Readonly<Record<string, string>>,
+  dir: string,
+  started: number,
+) {
+  return {
+    cwd: process.cwd(),
+    base: args.base,
+    pr: args.pr,
+    configFile: args.configFile,
+    secrets,
+    outDir: dir,
+    privateRepo: args.privateRepo,
+    study: args.study,
+    ...(args.thirdParty === undefined ? {} : { thirdParty: args.thirdParty }),
+    ...(args.buildCache === undefined ? {} : { buildCache: args.buildCache }),
+    ...(args.timeBudgetMinutes === undefined
+      ? {}
+      : { deadline: started + args.timeBudgetMinutes * 60_000 }),
+    log: (line: string): void => {
+      io.stderr(`${line}\n`);
+    },
+    onRun: (plan: { readonly mode: RunMode; readonly pairs: number }) => progress(io, () => plan),
+  };
+}
+
+/** `pairrun bisect --from <result>` (F7, I2b): the search alone, for a result already there. */
+async function bisectSaved(
+  args: RefArgs,
+  from: string,
+  io: CompareIo,
+  signal?: AbortSignal,
+): Promise<number> {
+  const started = Date.now();
+  const dir = resultDir(args.outDir);
+  const { analysis, context } = await bisectFrom(from, {
+    ...bisectSettings(args, io, takeSecrets(process.env), dir, started),
+    ...(signal === undefined ? {} : { signal }),
+  });
+  const json = {
+    schema: RESULT_SCHEMA,
+    mode: 'bisect',
+    from,
+    compared: context.compared,
+    durationMs: Date.now() - started,
+    ...analysisJson(analysis),
+    bisection: context.bisection,
+  };
+  saveResult(dir, json);
+  return print(args, io, analysis, context, json, dir, 'base');
 }
 
 /** A guessed setup (§13 A7), as the comment shows it. */
@@ -839,55 +947,6 @@ export function otelContext(runs: readonly RunRecord[]): OtelContext | undefined
     };
   };
   return { base: side('base'), pr: side('pr') };
-}
-
-/**
- * Leaves out the pairs whose CPU speed check was off (C13), then analyses the
- * timing runs that have numbers. Warm-ups and diagnostic runs never count (C4, C11).
- */
-export function analyzeRuns(
-  result: ComparisonResult,
-  seed: string,
-  runMode: RunMode,
-  floors?: Partial<Record<TimingMetricName, number>>,
-  noise?: AnalyzeComparisonOptions['noise'],
-  interim = false,
-): {
-  readonly analysis: ComparisonAnalysis;
-  readonly dropPairs: readonly { readonly flow: string; readonly pair: number }[];
-} {
-  // Counts don't depend on the machine's speed, so quick mode leaves no pair out.
-  const flagged =
-    runMode === 'quick' ? [] : flagOffSpeed(result.speedChecks.map((check) => check.ms));
-  const dropPairs = result.speedChecks
-    .filter((_, index) => flagged[index] === true)
-    .map(({ flow, pair }) => ({ flow, pair }));
-  const samples: SampleRun[] = result.runs.flatMap((run) =>
-    run.kind === 'timing' && run.metrics !== undefined
-      ? [
-          {
-            flow: run.flow,
-            side: run.side,
-            pair: run.pair,
-            sequence: run.sequence,
-            metrics: run.metrics,
-          },
-        ]
-      : [],
-  );
-  const analysis = analyzeComparison(samples, {
-    seed,
-    flows: result.flows,
-    dropPairs,
-    mode: runMode,
-    ...(result.memory === undefined ? {} : { memory: result.memory }),
-    ...(result.load === undefined ? {} : { load: result.load }),
-    ...(floors === undefined ? {} : { floors }),
-    ...(noise === undefined ? {} : { noise }),
-    ...(interim ? { interim } : {}),
-    ...(result.queryPlans === undefined ? {} : { queryPlans: result.queryPlans }),
-  });
-  return { analysis, dropPairs };
 }
 
 /**
@@ -1185,6 +1244,10 @@ function print(
   // Next to result.json, so the uploaded raw files have the comment too (I4).
   writeFileSync(join(dir, 'comment.md'), comment);
   writeHtml(dir, comment, analysis, json);
+  // F7: `pairrun bisect --from` starts from this.
+  if (context.compared.kind === 'commits') {
+    saveReport(dir, analysis, context, configFrom);
+  }
   const exitCode = exitCodeFor(analysis.outcome);
   if (args.json) {
     io.stdout(`${hideCredentials(JSON.stringify(json, null, 2))}\n`);

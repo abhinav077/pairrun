@@ -308,6 +308,75 @@ export const sideOtel = z.object({
   from: optional(z.enum(['app', 'pairrun', 'both'])),
 });
 
+/** §13 F7: which commit introduced each regression. */
+const commitNumber = z.number().int().positive().max(100_000);
+const bisectSkip = z.enum(['build', 'start', 'seed', 'login', 'run']);
+const bisectTiming = z.object({
+  metric: text(100),
+  scale: z.enum(['log', 'diff']),
+  base: z.number(),
+  shift: z.number(),
+});
+const bisection = z.object({
+  commits: count(),
+  nothing: optional(
+    z.enum(['no-regression', 'app-failed', 'one-commit', 'setup', 'too-many-commits']),
+  ),
+  steps: list(
+    z.object({
+      index: commitNumber,
+      sha: text(64),
+      subject: text(),
+      skipped: optional(bisectSkip),
+      pairs: optional(count()),
+      durationMs: z.number().nonnegative(),
+      results: list(
+        z.object({
+          key: text(LONG_TEXT + TEXT),
+          verdict: z.enum(['good', 'bad', 'partial', 'unclear', 'skipped']),
+          shift: optional(z.number()),
+        }),
+        200,
+      ),
+    }),
+    50,
+  ),
+  answers: list(
+    z.object({
+      key: text(LONG_TEXT + TEXT),
+      id: text(100),
+      name: text(LONG_TEXT),
+      timing: optional(bisectTiming),
+      found: optional(
+        z.object({
+          index: commitNumber,
+          sha: text(64),
+          subject: text(),
+          merge: optional(z.literal(true)),
+        }),
+      ),
+      others: optional(
+        list(
+          z.object({
+            index: commitNumber,
+            sha: text(64),
+            why: z.enum(['merge', 'build', 'start', 'seed', 'login', 'run', 'unclear']),
+          }),
+        ),
+      ),
+      before: optional(z.number()),
+      after: optional(z.number()),
+      parts: optional(z.object({ index: commitNumber, sha: text(64), shift: z.number() })),
+      range: optional(
+        z.object({ from: count(), to: commitNumber, why: z.enum(['noise', 'stopped']) }),
+      ),
+    }),
+    200,
+  ),
+  stopped: optional(z.enum(['time', 'steps', 'error'])),
+  durationMs: z.number().nonnegative(),
+});
+
 const contextSchema = z.object({
   pairs: count(),
   stop: optional(
@@ -372,6 +441,8 @@ const contextSchema = z.object({
   ),
   queryPlans: optional(z.object({ shapes: count() })),
   guess: optional(guess),
+  prCommits: optional(count()),
+  bisection: optional(bisection),
   selection: optional(
     z.object({
       reason: z.enum(['off', 'no-coverage', 'all-unknown', 'selected', 'not-covered', 'ignored']),

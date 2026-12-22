@@ -19,6 +19,7 @@ export {
   stopWords,
 } from './comment.js';
 export { escape } from './escape.js';
+export { bisectDetails, bisectLines, bisectTargets, nothingToBisect } from './bisect.js';
 export {
   ENV_PREFIX,
   missingLines,

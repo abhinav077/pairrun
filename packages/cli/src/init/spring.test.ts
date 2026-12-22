@@ -613,6 +613,39 @@ describe('a Spring Boot app stays away from other databases (§13 M35)', () => {
     ],
     ['a dependency from a variable', gradle('implementation store\n')],
     [
+      'a dependency from a map',
+      gradle(
+        "ext.names = [redis: 'org.springframework.boot:spring-boot-starter-data-redis:4']\nimplementation names.redis\n",
+      ),
+    ],
+    [
+      'dependencies made in a loop',
+      gradle(
+        '[\'data-redis\'].each { implementation "org.springframework.boot:spring-boot-starter-$it" }\n',
+      ),
+    ],
+    [
+      'a dependency in the middle of a line',
+      gradle(
+        "if (live) { runtimeOnly 'org.springframework.boot:spring-boot-starter-data-redis' }\n",
+      ),
+    ],
+    [
+      "a client of another store, from another library's library",
+      java('class C { Object a() { return MongoClients.create(System.getenv("LIVE")); } }'),
+    ],
+    [
+      'beans in XML, deeper down',
+      {
+        'src/main/resources/ctx/db/beans.xml':
+          '<beans><bean class="org.x.BasicDataSource"><property name="url" value="${LIVE}"/></bean></beans>',
+      },
+    ],
+    [
+      'jOOQ with an address',
+      java('class C { Object a = DSL.using(System.getenv("LIVE"), u, p); }'),
+    ],
+    [
       'a persistence unit of its own',
       java('class C { Object a() { return Persistence.createEntityManagerFactory("b", map); } }'),
     ],
@@ -709,7 +742,7 @@ describe('a Spring Boot app stays away from other databases (§13 M35)', () => {
       'libraries and plugins that everybody has',
       {
         ...gradle(
-          "plugins {\n  id 'java'\n  id 'org.sonarqube' version '6'\n  alias(libs.plugins.boot)\n}\nimplementation libs.starter.web\nimplementation fileTree(dir: 'libs', include: ['*.jar'])\n",
+          "plugins {\n  id 'java'\n  id 'org.sonarqube' version '6'\n  alias(libs.plugins.boot)\n}\nimplementation libs.starter.web\nimplementation platform(SpringBootPlugin.BOM_COORDINATES)\nimplementation fileTree(dir: 'libs', include: ['*.jar'])\n",
         ),
         'gradle/libs.versions.toml':
           '[libraries]\nstarter-web = "org.springframework.boot:spring-boot-starter-web:4"\n[plugins]\nboot = { id = "org.springframework.boot", version = "4.2.1" }\n',

@@ -116,10 +116,13 @@ const OWN_CONNECTION = new RegExp(
     String.raw`\b\w*DataSource(Properties)?\s+\w+\s*\([^;{]*\)\s*(throws[\w\s,.]+)?\{`,
     String.raw`\bfun\s+\w+\s*\([^{=]*\)\s*:\s*\w*DataSource(Properties)?\b`,
     String.raw`\bDriver\s*\(\s*\)|\bdriver\.connect\s*\(|\bClass\.forName\s*\(\s*"[\w.]*(Driver|jdbc)`,
-    String.raw`\bFlyway\s*\.\s*configure\b|\bJdbi\s*\.\s*create\b|\bPersistence\s*\.\s*createEntityManagerFactory\b|\bSql\s*\.\s*(newInstance|withInstance)\b|\bDatabase\s*\.\s*connect\s*\(|\bDSL\s*\.\s*using\s*\(\s*["\w.]*url`,
+    String.raw`\bFlyway\s*\.\s*configure\b|\bJdbi\s*\.\s*create\b|\bPersistence\s*\.\s*createEntityManagerFactory\b|\bSql\s*\.\s*(newInstance|withInstance)\b|\bDatabase\s*\.\s*connect\s*\(|\bDSL\s*\.\s*using\s*\(\s*(?!(this\.)?\w*(DataSource|conn(ection)?|config(uration)?|SQLDialect|ctx|context|trx|transaction)\b)`,
   ].join('|'),
   'i',
 );
+/** The client of another store, made in code. Its library can come with another one. */
+const OTHER_CLIENT =
+  /\b(MongoClients?|MongoClientSettings|Jedis(Pool|Cluster|Pooled)?|RedisClient|RedisClusterClient|LettuceConnectionFactory|JedisConnectionFactory|CqlSession|GraphDatabase\s*\.\s*driver|KafkaProducer|KafkaConsumer|RestHighLevelClient|InfluxDBClientFactory)\b/;
 /** Code that changes the settings before the app reads them. */
 const OWN_SETTINGS =
   /\b(EnvironmentPostProcessor|ApplicationContextInitializer|PropertySourceLoader|PropertySourceLocator|ConfigDataLoader|ApplicationEnvironmentPreparedEvent|Dotenv\w*)\b|\bSystem\s*\.\s*(setProperty|setProperties|getProperties)\b|\.\s*(addFirst|addBefore|setEnvironment|setAddCommandLineProperties)\s*\(|\bgetPropertySources\b|["']--\w[\w.-]*(=|["'])|\b(setDefaultProperties|setDefaultProperty|\w*PropertySourceFactory|(Map|Properties|Resource|SystemEnvironment|CommandLine|Composite)PropertySource|SpringApplicationJson\w*)\b|\bSpringApplicationBuilder\b[\s\S]*\.\s*(properties|environment|initializers|listeners)\s*\(|\b(DataSource|Flyway|Liquibase)Properties\b[\s\S]*(\.\s*setUrl\s*\(|\burl\s*=[^=])|["']spring\.(?!(security|mail|web|mvc)\.)[\w.-]*(url|uri|uris|host|import|location)["'=]|@ImportResource\s*\([^)]*(?:file:|\$\{|https?:)|\.\s*(setJdbcUrl|setDataSourceUrl|setDataSourceJNDI|setDataSourceClassName|setDataSourceProperties|addDataSourceProperty)\s*\(|\bjdbcUrl\s*=[^=]/;
@@ -325,13 +328,14 @@ function inCode(build: SpringBuild, dir: string): string | undefined {
       if (OWN_CONNECTION.test(code) || ADDRESS.test(code)) {
         return `${shown(path)} connects to a database in its own way`;
       }
+      if (OTHER_CLIENT.test(code)) return `${shown(path)} connects to another store in its own way`;
       if (OWN_SETTINGS.test(code)) return `${shown(path)} changes the app's settings by itself`;
       if (RUNS_PROGRAMS.test(code) && DATABASE_PROGRAM.test(code)) {
         return `${shown(path)} runs a database program`;
       }
     }
     const xml = xmlFiles(part).find((path) =>
-      /\bDataSource\b|\bjdbc\b|<jee:jndi|ConnectionFactory\b/i.test(
+      /DataSource\b|\bjdbc\b|<jee:jndi|Connection(Factory|Source)\b/i.test(
         readText(path)
           .replace(/<!--[\s\S]*?-->/g, '')
           .replace(/<!DOCTYPE[^>]*>|xmlns(:\w+)?="[^"]*"|[\w:]+="http[^"]*"/g, ''),

@@ -226,6 +226,9 @@ function ownTag(xml: string, name: string): string | undefined {
 // Gradle
 // ---------------------------------------------------------------------------
 
+/** Kinds of dependency that add something to an app. */
+const ADDS = /^(\w*([iI]mplementation|[aA]pi|Only|[cC]ompile|[rR]untime))$/;
+
 /** Kinds of dependency that aren't in the app that is built. */
 const NOT_IN_THE_APP =
   /^test|Test[A-Z]|Test$|^(developmentOnly|testAndDevelopmentOnly|annotationProcessor|kapt|ksp|checkstyle|spotbugs|pmd|errorprone|classpath|liquibaseRuntime|jooqGenerator|flywayMigration|asciidoctor\w*)$/;
@@ -289,10 +292,24 @@ function readGradle(app: string): SpringBuild {
       if (name === undefined) unseen ??= 'a dependency that a build script looks up';
       else fromCatalog(how === 'Bundle' ? `bundles.${name}` : name, builds);
     }
+    // Also in the middle of a line, or as `dependencies.add("implementation", …)`.
+    for (const [, kind = '', group = '', name = ''] of text.matchAll(
+      /\b(\w+)["']?\s*[(,]?\s*["']([\w.-]+):([\w.-]+)(?::[^"']*)?["']/g,
+    )) {
+      if (ADDS.test(kind) && !NOT_IN_THE_APP.test(kind)) {
+        dependencies.set(`${group}:${name}`, { group, name });
+      }
+    }
+    // A name put together while the build runs: "org.springframework.boot:spring-boot-starter-$it".
+    const made =
+      /["']((?:[\w.-]*\$[^"'\s:]*:[\w.${}-]+|[\w-]+\.[\w.-]+:[\w.-]*\$)[^"'\s]*)["']/.exec(
+        text,
+      )?.[1] ?? /\badd\(\s*["']\w+["']\s*,\s*([a-zA-Z]\w*)\s*\)/.exec(text)?.[1];
+    if (!builds && made !== undefined) unseen ??= `the dependency ${made}`;
     for (const line of dependencyLines(text)) {
       const kind = /^\s*(?:add\(\s*)?["']?(\w+)/.exec(line)?.[1] ?? '';
       if (NOT_IN_THE_APP.test(kind)) continue;
-      if (!builds && unknownDependency(line, dir)) {
+      if (!builds && unknownDependency(line, dir, accessor)) {
         unseen ??= `the dependency in "${line.trim().slice(0, 80)}"`;
       }
       for (const [, group = '', name = ''] of line.matchAll(
@@ -385,7 +402,7 @@ function dependencyLines(text: string): string[] {
 }
 
 /** A line that adds something to the app without saying what: a variable, or a file. */
-function unknownDependency(line: string, dir: string): boolean {
+function unknownDependency(line: string, dir: string, accessor: RegExp): boolean {
   const [, rest = ''] =
     /^\s*(?:add\(\s*)?["']?(?:\w*[iI]mplementation|\w*[aA]pi|(?:provided)?[cC]ompile|(?:provided)?[rR]untime|\w*(?:runtime|compile|Runtime|Compile)Only)["']?\s*[(\s,]\s*(.*)$/.exec(
       line,
@@ -397,14 +414,79 @@ function unknownDependency(line: string, dir: string): boolean {
     const path = join(dir, files.replace(/\/\*.*$/, ''));
     return /\.(jar|aar)$/.test(path) || listFiles(path).some((name) => name.endsWith('.jar'));
   }
-  return !/["'][\w.-]+:[\w.-]+|\bgroup\s*[:=]\s*["'][\w.-]+["']|\bproject\s*\(|\bprojects\.|\bkotlin\s*\(|\b\w+\.[a-zA-Z][\w.]*|\b(gradleApi|localGroovy|gradleKotlinDsl|npm|sourceSets)\b/.test(
-    rest,
-  );
+  const known =
+    /["'][\w.-]+:[\w.-]+|\bgroup\s*[:=]\s*["'][\w.-]+["']|\bproject\s*\(|\bprojects\.|\bkotlin\s*\(|\b(platform|enforcedPlatform|gradleApi|localGroovy|gradleKotlinDsl|npm|sourceSets)\b/.test(
+      rest,
+    );
+  return !known && rest.search(accessor) < 0;
 }
 
-/** Plugins that everybody can look up, which bring no database of their own. */
-const PUBLIC_PLUGINS =
-  /^((java|java-library|application|war|ear|groovy|scala|kotlin|idea|eclipse(-wtp)?|jacoco(-report-aggregation)?|jvm-test-suite|checkstyle|pmd|codenarc|distribution|base|maven|maven-publish|ivy-publish|signing|project-report(s)?|build-dashboard|help-tasks|version-catalog|java-platform|java-test-fixtures|java-gradle-plugin|java-gradle-plugin|kotlin-\w+|groovy-gradle-plugin|visual-studio|antlr|test-report-aggregation|test-suite-base|jvm-toolchains|jib|docker|com\.jfrog\..*)$|(org\.(springframework|springdoc|jetbrains|graalvm|sonarqube|owasp|flywaydb|liquibase|jooq|openapi|hibernate|asciidoctor|cyclonedx|gradle|ajoberstar|jlleitschuh|barfuin|unbroken-dome|gretty|siouan|jreleaser|kordamp|beryx|javamodularity|checkerframework|ec4j|aspectj|nosphere|mapstruct|panteleyev|openrewrite|cadixdev|hidetake|akhikhl|zeroturnaround|kt3k|jmailen|javacc|xbib|moditect|gradlex)|io\.(spring|freefair|github|gitlab|openliberty|quarkus|micronaut|sentry|swagger|snyk|ebean|kotest|qameta|codearte|franzbecker|morethan|wusa|miret|deepmedia|objectbox|vacco|fuchs|toolebox|gatling)|com\.(google|diffplug|github|gorylenko|gradle|gradleup|netflix|bmuschko|palantir|autonomousapps|avast|vaadin|expediagroup|apollographql|moowork|adarshr|vanniktech|dorongold|jetbrains|heroku|commercehub|osacky|coditory|dipien|jaredsburrows|linkedin|microsoft|moesif|novoda|revolut|intershop|epages|intuit|squareup|patdouble|craigburke|eden|savvasdalkitsis|thinkimi|marcnuri|dorkbox|dynatrace|datadog|javiersc|ncorti|kncept|soundcloud|sourceallies|tngtech|terrafno|citi|rohanprabhu)|net\.(ltgt|researchgate|saliman|nemerosa|razvan|linguica|minecraftforge|serenity-bdd|swiftzer|saliman|bytebuddy)|me\.(champeau|qoomon|lucko)|info\.solidsoft|dev\.(detekt|monosoul|jacomet|vankka|schlaubi)|gg\.jte|de\.(undercouch|marcphilipp|mannodermaus|skuzzle|jansauer|jjohannes)|nu\.studer|nebula(-\w+)*|name\.remal|ca\.cutterslade|cz\.habarta|pl\.(allegro|droidsonroids)|se\.(patrikerdes|bjurr)|ru\.vyarus|fr\.brouillard|au\.com|be\.vbgn|gradle\.plugin|cn\.bestwu|one\.wabbit|codes\.jakob|it\.nicolasfarabegoli|tech\.(yanand|medivh)|es\.iti|app\.cash)(\.|$))/;
+/** Gradle's own plugins, by their short names. */
+const GRADLE_PLUGINS =
+  /^(java(-library|-platform|-test-fixtures|-gradle-plugin)?|application|war|ear|groovy(-gradle-plugin)?|scala|antlr|kotlin(-\w+)*|idea|eclipse(-wtp)?|jacoco(-report-aggregation)?|test-report-aggregation|jvm-test-suite|checkstyle|pmd|codenarc|distribution|base|maven|maven-publish|ivy-publish|signing|project-reports?|build-dashboard|help-tasks|version-catalog)$/;
+
+/** Public plugins that are common in Spring builds, by the beginning of their names. */
+const PUBLIC_PLUGINS = [
+  'org.springframework',
+  'org.springdoc',
+  'io.spring',
+  'org.jetbrains',
+  'org.gradle',
+  'com.gradle',
+  'com.gradleup',
+  'org.graalvm',
+  'org.sonarqube',
+  'org.owasp',
+  'org.flywaydb',
+  'org.liquibase',
+  'org.jooq',
+  'nu.studer',
+  'org.openapi',
+  'org.hibernate',
+  'org.asciidoctor',
+  'org.cyclonedx',
+  'org.openrewrite',
+  'org.jlleitschuh',
+  'org.kordamp',
+  'org.ajoberstar',
+  'org.siouan',
+  'org.barfuin',
+  'org.unbroken-dome',
+  'org.aspectj',
+  'com.google',
+  'com.diffplug',
+  'com.github',
+  'com.gorylenko',
+  'com.netflix',
+  'com.bmuschko',
+  'com.palantir',
+  'com.autonomousapps',
+  'com.avast',
+  'com.vaadin',
+  'com.apollographql',
+  'com.expediagroup',
+  'com.adarshr',
+  'com.jfrog',
+  'io.franzbecker',
+  'io.freefair',
+  'io.gatling',
+  'io.github',
+  'io.gitlab',
+  'io.sentry',
+  'io.swagger',
+  'io.snyk',
+  'net.ltgt',
+  'net.researchgate',
+  'me.champeau',
+  'me.qoomon',
+  'info.solidsoft',
+  'dev.detekt',
+  'gg.jte',
+  'de.undercouch',
+  'de.thetaphi',
+  'se.patrikerdes',
+  'nebula',
+];
 
 /**
  * A plugin of the company's own can add libraries and settings to the app. One that's in the
@@ -443,7 +525,9 @@ function unknownPlugin(
       if (here.has(id) || [...here].some((name) => id.endsWith(`.${name}`))) continue;
       const company =
         own.includes('.') && own !== 'org.springframework' && `${id}.`.startsWith(`${own}.`);
-      if (company || !PUBLIC_PLUGINS.test(id)) return `the Gradle plugin ${id}`;
+      const known =
+        GRADLE_PLUGINS.test(id) || PUBLIC_PLUGINS.some((name) => `${id}.`.startsWith(`${name}.`));
+      if (company || !known) return `the Gradle plugin ${id}`;
     }
   }
   return undefined;

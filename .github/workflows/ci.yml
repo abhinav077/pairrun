@@ -1899,8 +1899,8 @@ jobs:
           grep -q 'data:image/png;base64' "$DIR/pairrun-report.html"
           test -f "$RUNNER_TEMP/pairrun-report/report.json"
 
-  # M29, M33 (A11): more back ends. Express counts its queries in Postgres's log, Django and Laravel
-  # in their own OpenTelemetry spans; in each, a planted N+1 and a planted slow handler must be found with
+  # M29, M33, M34 (A11): more back ends. Express counts its queries in Postgres's log, Django, Laravel
+  # and Rails in their own OpenTelemetry spans; in each, a planted N+1 and a planted slow handler must be found with
   # their file and line (the slow one through the CPU profile, and the view's span).
   stacks:
     name: more stacks (${{ matrix.app }})
@@ -1926,6 +1926,11 @@ jobs:
             file: app/Http/Controllers/RecipeController.php
             database: N+1 queries (Postgres)
             how: handler
+          - app: rails-events
+            plant: ruby plant.rb
+            file: app/controllers/events_controller.rb
+            database: N+1 queries (Postgres)
+            how: handler
     env:
       APP: examples/${{ matrix.app }}
       FILE: examples/${{ matrix.app }}/${{ matrix.file }}
@@ -1944,6 +1949,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm exec playwright install --with-deps chromium
+      # The machine's own Ruby has no Bundler. This is what the Action does for a Ruby app.
+      - name: Ruby, for Rails
+        run: |
+          source scripts/action-ruby.sh
+          pairrun_ruby "$APP" >> "$GITHUB_PATH"
       - name: Plant the N+1 and the slow handler, each on a branch
         env:
           PLANT: ${{ matrix.plant }}
@@ -1993,7 +2003,7 @@ jobs:
         run: |
           set -o pipefail
           docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
-          { pgrep --list-full --full '[g]unicorn|[n]ode server.js|[p]hp -S' || [ $? -eq 1 ]; } | tee --append leftovers
+          { pgrep --list-full --full '[g]unicorn|[n]ode server.js|[p]hp -S|[p]uma' || [ $? -eq 1 ]; } | tee --append leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
 
@@ -2079,5 +2089,97 @@ jobs:
           set -o pipefail
           docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
           { pgrep --list-full --full '[p]hp -S' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # M34 (A1, A7): Rails without a hand-written setup: from `pairrun init --yes`, and with no
+  # pairrun.yml at all, through the Action itself, which finds the app's Ruby.
+  rails-setup:
+    name: Rails setup (init, no config file)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      APP: examples/rails-events
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Take pairrun.yml away, let init write one, and plant an N+1 on each
+        id: branches
+        run: |
+          commit() { git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message "$1"; }
+          here=$(git rev-parse HEAD)
+          git switch --quiet --create init
+          git rm --quiet "$APP/pairrun.yml" && commit 'No pairrun.yml'
+          (cd "$APP" && node ../../packages/cli/dist/bin.js init --yes)
+          cat "$APP/pairrun.yml"
+          git add "$APP" && commit 'pairrun init --yes'
+          git switch --quiet --create init-pr
+          (cd "$APP" && ruby plant.rb n-plus-one) && commit 'Plant an N+1'
+          git clean --quiet --force -d .github
+          # The no-config app also has no tracing: its queries come from Postgres's log.
+          git switch --quiet --create no-config "$here"
+          git rm --quiet "$APP/pairrun.yml" "$APP/config/initializers/tracing.rb"
+          commit 'No pairrun.yml, no tracing'
+          git switch --quiet --create no-config-pr
+          (cd "$APP" && ruby plant.rb n-plus-one) && commit 'Plant an N+1'
+          git switch --quiet --detach "$here"
+          for name in init init-pr no-config no-config-pr; do
+            echo "$name=$(git rev-parse "$name")" >> "$GITHUB_OUTPUT"
+          done
+      - uses: ./
+        id: init
+        with:
+          pairrun-version: source
+          config: ${{ env.APP }}/pairrun.yml
+          base: ${{ steps.branches.outputs.init }}
+          pr: ${{ steps.branches.outputs.init-pr }}
+          mode: quick
+          pairs: '2'
+          artifact-suffix: '-init'
+      - name: The setup init wrote runs, and finds the N+1 with its line
+        env:
+          CODE: ${{ steps.init.outputs.exit-code }}
+          DIR: ${{ steps.init.outputs.result-dir }}
+        run: |
+          cat "$DIR/comment.md"
+          [ "$CODE" = 1 ]
+          jq --exit-status --arg file "$APP/app/controllers/events_controller.rb" '
+            .appFailure == null
+            and any(.findings[]; .type == "query-n-plus-one" and .verdict == "regression" and .cause.file == $file)
+          ' "$DIR/result.json"
+      - uses: ./
+        id: none
+        with:
+          pairrun-version: source
+          config: ${{ env.APP }}/pairrun.yml
+          base: ${{ steps.branches.outputs.no-config }}
+          pr: ${{ steps.branches.outputs.no-config-pr }}
+          artifact-suffix: '-none'
+      - name: Without pairrun.yml it works too
+        env:
+          CODE: ${{ steps.none.outputs.exit-code }}
+          DIR: ${{ steps.none.outputs.result-dir }}
+        run: |
+          cat "$DIR/comment.md"
+          [ "$CODE" = 1 ]
+          jq --exit-status '
+            .appFailure == null and .guessed.framework == "Rails" and .guessed.pages == ["/"]
+            and any(.findings[]; .type == "query-n-plus-one" and .verdict == "regression")
+          ' "$DIR/result.json"
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          { pgrep --list-full --full '[p]uma' || [ $? -eq 1 ]; } | tee --append leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

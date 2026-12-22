@@ -223,7 +223,10 @@ describe('AppSide without Docker', () => {
 
 describe('withDatabase', () => {
   it("gives the app pairrun's database, whatever the shell has", () => {
-    expect(withDatabase({ A: '1' }, 'DATABASE_URL', 'own')).toEqual({ A: '1', DATABASE_URL: 'own' });
+    expect(withDatabase({ A: '1' }, 'DATABASE_URL', 'own')).toEqual({
+      A: '1',
+      DATABASE_URL: 'own',
+    });
     const shell = { DATABASE_URL: 'live', PRIMARY_DATABASE_URL: 'live' };
     expect(withDatabase(shell, 'DATABASE_URL', 'own')).toEqual({
       DATABASE_URL: 'own',

@@ -99,8 +99,8 @@ export function detectProject(dir: string): Detection {
   const compose = findCompose(dir);
   const playwright = findPlaywright(dir);
   const lhci = findLhci(dir);
-  const health = findHealthPath(dir);
-  const postgres = pkg === undefined ? undefined : findPostgres(dir, pkg);
+  const health = other.health ?? findHealthPath(dir);
+  const postgres = pkg === undefined ? other.postgres : findPostgres(dir, pkg);
   const envExample = exampleVariables(dir).filter((name) => name !== postgres?.urlEnv);
   return {
     ...(packageManager === undefined ? {} : { packageManager }),
@@ -287,7 +287,12 @@ const DEV_SERVERS: readonly RegExp[] = [
 // Other stacks: just enough to suggest a start command
 // ---------------------------------------------------------------------------
 
-function otherStacks(dir: string, notes: string[]): Pick<Detection, 'framework' | 'start'> {
+type OtherStack = Pick<
+  Detection,
+  'framework' | 'build' | 'start' | 'startFrom' | 'migrate' | 'seed' | 'postgres' | 'health'
+>;
+
+function otherStacks(dir: string, notes: string[]): OtherStack {
   if (existsSync(join(dir, 'Gemfile')) && existsSync(join(dir, 'config.ru'))) {
     notes.push(
       'Found a Rails app: app.start runs it in production mode; it may need SECRET_KEY_BASE (add it to app.secrets)',
@@ -297,13 +302,134 @@ function otherStacks(dir: string, notes: string[]): Pick<Detection, 'framework' 
       start: 'bundle exec rails server -e production -b 127.0.0.1 -p $PORT',
     };
   }
-  if (existsSync(join(dir, 'manage.py'))) {
-    notes.push(
-      "Found a Django app: Django's runserver is a dev server, so set app.start to your production server (gunicorn, say) listening on $PORT",
-    );
-    return { framework: 'Django' };
-  }
+  if (existsSync(join(dir, 'manage.py'))) return djangoApp(dir, notes);
   return {};
+}
+
+const VENV_PYTHON = '.venv/bin/python';
+
+/**
+ * A Django app (spec §13 M29). The packages go into `.venv` in the checkout, and everything runs
+ * as `.venv/bin/python -m …`: the scripts in `.venv/bin` hold the folder they were made in, which
+ * isn't the one a cached build is unpacked to.
+ */
+function djangoApp(dir: string, notes: string[]): OtherStack {
+  const settings = djangoSettings(dir);
+  const packages = ['requirements.txt', 'pyproject.toml', 'Pipfile', ...requirementFiles(dir)]
+    .map((name) => readText(join(dir, name)))
+    .join('\n')
+    .toLowerCase();
+  const has = (name: RegExp): boolean => name.test(packages);
+
+  const install = pythonInstall(dir);
+  const collect = /^\s*STATIC_ROOT\s*=/m.test(settings);
+  const build =
+    install === undefined || !collect
+      ? install
+      : `${install} && ${VENV_PYTHON} manage.py collectstatic --noinput`;
+
+  const wsgi =
+    /WSGI_APPLICATION\s*=\s*['"]([\w.]+)\.(\w+)['"]/.exec(settings) ??
+    /DJANGO_SETTINGS_MODULE['"]\s*,\s*['"](\w+)\./.exec(readText(join(dir, 'manage.py')));
+  const module =
+    wsgi === null ? undefined : wsgi[2] === undefined ? `${wsgi[1] ?? ''}.wsgi` : wsgi[1];
+  const gunicorn = has(/\bgunicorn\b/) && module !== undefined;
+  const object = wsgi?.[2] === undefined || wsgi[2] === 'application' ? '' : `:${wsgi[2]}`;
+  if (!gunicorn) {
+    notes.push(
+      "Django's runserver is a development server: pairrun would measure something your users never get. Add gunicorn to the app's packages and set app.start to it",
+    );
+  }
+  notes.push(
+    'Django: ALLOWED_HOSTS needs localhost and 127.0.0.1; a SECRET_KEY read from the environment goes under app.secrets',
+  );
+  if (!has(/\bopentelemetry/)) {
+    notes.push(
+      "Django: pairrun counts the queries without any setup. To name the line behind each one, copy the guide's 80 lines of tracing into the app (guide/django.md)",
+    );
+  }
+
+  const command = seedCommand(dir);
+  const urls = findPythonFiles(dir)
+    .filter((path) => path.endsWith('urls.py'))
+    .map(readText)
+    .join('\n');
+  const health = HEALTH_PATHS.find((path) =>
+    new RegExp(`path\\(\\s*r?['"]\\^?${path.slice(1)}/?\\$?['"]`).test(urls),
+  );
+  const slash = health !== undefined && urls.includes(`${health.slice(1)}/`) ? '/' : '';
+  return {
+    framework: 'Django',
+    ...(build === undefined ? {} : { build }),
+    start: gunicorn
+      ? `${VENV_PYTHON} -m gunicorn ${module}${object} --bind 127.0.0.1:$PORT`
+      : `${VENV_PYTHON} manage.py runserver --noreload 127.0.0.1:$PORT`,
+    startFrom: gunicorn ? "gunicorn and the settings' WSGI_APPLICATION" : 'manage.py',
+    migrate: `${VENV_PYTHON} manage.py migrate --noinput`,
+    ...(command === undefined ? {} : { seed: `${VENV_PYTHON} manage.py ${command}` }),
+    ...(has(/\bpsycopg/) ? { postgres: { urlEnv: djangoDatabaseVariable(settings) } } : {}),
+    ...(health === undefined ? {} : { health: `${health}${slash}` }),
+  };
+}
+
+/** Installs the app's packages into `.venv`, with what a bare GitHub machine has (Python, pipx). */
+function pythonInstall(dir: string): string | undefined {
+  const has = (name: string): boolean => existsSync(join(dir, name));
+  if (has('uv.lock')) return 'pipx run uv sync --frozen --no-dev';
+  if (has('poetry.lock')) {
+    return 'POETRY_VIRTUALENVS_IN_PROJECT=true pipx run poetry install --only main --no-root';
+  }
+  const pip = `python3 -m venv .venv && ${VENV_PYTHON} -m pip install`;
+  const requirements = has('requirements.txt') ? 'requirements.txt' : requirementFiles(dir)[0];
+  if (requirements !== undefined) return `${pip} -r ${requirements}`;
+  return has('pyproject.toml') ? `${pip} .` : undefined;
+}
+
+/** `requirements/production.txt` and the like, the production ones first. */
+function requirementFiles(dir: string): string[] {
+  const names = ['production', 'prod', 'base', 'common'];
+  return names
+    .map((name) => `requirements/${name}.txt`)
+    .filter((path) => existsSync(join(dir, path)));
+}
+
+/** The app's settings as one text: `settings.py`, or a settings folder's files. */
+function djangoSettings(dir: string): string {
+  return findPythonFiles(dir)
+    .filter((path) => /(^|[\\/])settings(\.py$|[\\/])/.test(relative(dir, path)))
+    .map(readText)
+    .join('\n');
+}
+
+function findPythonFiles(dir: string): string[] {
+  return sourceFiles(dir).filter((path) => path.endsWith('.py'));
+}
+
+/** The variable the settings read the database's address from. */
+function djangoDatabaseVariable(settings: string): string {
+  return (
+    (/environ(?:\.get\(|\[)\s*['"]([A-Z_]*(?:DATABASE|POSTGRES|PG|DB)[A-Z_]*URL)['"]/.exec(
+      settings,
+    ) ??
+      /\b(?:env|config|getenv|db|db_url)\(\s*(?:env\s*=\s*)?['"]([A-Z_]*(?:DATABASE|POSTGRES|PG|DB)[A-Z_]*URL)['"]/.exec(
+        settings,
+      ))?.[1] ?? 'DATABASE_URL'
+  );
+}
+
+/** A management command that makes data, like `<app>/management/commands/seed.py`. */
+function seedCommand(dir: string): string | undefined {
+  return listDirs(dir)
+    .flatMap((app) => listFiles(join(dir, app, 'management/commands')))
+    .map((name) => /^(seed\w*|populate\w*|create_demo\w*|load_demo\w*)\.py$/.exec(name)?.[1])
+    .filter((name): name is string => name !== undefined)
+    .toSorted()[0];
+}
+
+function listDirs(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map((entry) => entry.name);
 }
 
 // ---------------------------------------------------------------------------
@@ -490,6 +616,7 @@ function sourceFiles(dir: string, depth = 0): string[] {
   if (depth > 3) return [];
   const skip = new Set([
     'node_modules',
+    'venv',
     'dist',
     'build',
     '.next',

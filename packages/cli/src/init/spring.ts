@@ -259,8 +259,8 @@ function startVariables(
     for (const library of ['FLYWAY', 'LIQUIBASE']) {
       if (!has(new RegExp(library.toLowerCase()))) continue;
       own.push(
-        `SPRING_${library}_USER='\${spring.datasource.username:sa}'`,
-        `SPRING_${library}_PASSWORD='\${spring.datasource.password:}'`,
+        `SPRING_${library}_USER='\${spring.datasource.hikari.username:\${spring.datasource.username:sa}}'`,
+        `SPRING_${library}_PASSWORD='\${spring.datasource.hikari.password:\${spring.datasource.password:}}'`,
       );
     }
   }

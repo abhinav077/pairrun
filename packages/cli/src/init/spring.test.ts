@@ -346,7 +346,9 @@ describe('a Spring Boot app stays away from other databases (§13 M35)', () => {
       expect(start).toContain(`${name}='\${spring.datasource.url}'`);
     }
     // H2 lets in only the user that made the database.
-    expect(start).toContain("SPRING_FLYWAY_USER='${spring.datasource.username:sa}'");
+    expect(start).toContain(
+      "SPRING_FLYWAY_USER='${spring.datasource.hikari.username:${spring.datasource.username:sa}}'",
+    );
   });
 
   it.each<[string, Files]>([

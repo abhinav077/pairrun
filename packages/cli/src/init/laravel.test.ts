@@ -1,0 +1,292 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { type Detection, detectProject, isDevServer } from './detect.js';
+import { guessSetup } from './guess.js';
+import { allowsPhp } from './laravel.js';
+
+const ROOT = join(import.meta.dirname, '../../../..');
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function folder(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), 'pairrun-laravel-'));
+  dirs.push(dir);
+  for (const [path, text] of Object.entries({ '.git/HEAD': '', ...files })) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  }
+  return dir;
+}
+
+const composer = (extra: object = {}, require: object = {}): string =>
+  JSON.stringify({ require: { php: '^8.3', 'laravel/framework': '^13.17', ...require }, ...extra });
+const APP = {
+  artisan: '#!/usr/bin/env php\n',
+  'composer.json': composer(),
+  'composer.lock': JSON.stringify({ packages: [] }),
+  '.env.example': 'APP_KEY=\nDB_CONNECTION=pgsql\n',
+  'bootstrap/app.php':
+    "<?php return Application::configure()->withRouting(web: 'x', health: '/up')->create();",
+};
+/** Files of `APP`, with some changed, added, or (undefined) taken away. */
+function app(changes: Record<string, string | undefined> = {}): Detection {
+  const files: [string, string | undefined][] = Object.entries({ ...APP, ...changes });
+  return detectProject(
+    folder(Object.fromEntries(files.filter((e): e is [string, string] => e[1] !== undefined))),
+  );
+}
+const notes = (detection: Detection): string => detection.notes.join('\n');
+
+describe('Laravel (§13 M33)', () => {
+  it('reads the example', () => {
+    const found = detectProject(join(ROOT, 'examples/laravel-recipes'));
+    expect(found).toMatchObject({
+      framework: 'Laravel',
+      build:
+        "composer install --no-interaction --no-progress && ([ -f .env ] || cp .env.example .env) && (grep -q '^APP_KEY=.' .env || php artisan key:generate --force)",
+      start:
+        'cd public && APP_ENV=production APP_DEBUG=false XDEBUG_MODE=off PHP_CLI_SERVER_WORKERS=8 php -S 127.0.0.1:$PORT ../vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php',
+      migrate: 'php artisan migrate --force',
+      seed: 'php artisan db:seed --force',
+      health: '/up',
+      postgres: { urlEnv: 'DB_URL' },
+      envExample: [],
+    });
+    expect(isDevServer(found.start ?? '')).toBe(false);
+    expect(found.notes).toEqual([
+      expect.stringContaining("PHP's own small server"),
+      expect.stringContaining('app.database.queries: false'),
+    ]);
+  });
+
+  it('works out a whole setup with nobody to ask', async () => {
+    const dir = folder(APP);
+    const setup = await guessSetup({
+      dir,
+      configPath: 'pairrun.yml',
+      baseFiles: Object.keys(APP),
+      prFiles: Object.keys(APP),
+    });
+    expect(setup).toMatchObject({ framework: 'Laravel', pages: ['/'], envExample: [] });
+    expect(setup.config.app).toMatchObject({
+      mode: 'commands',
+      ready: '/up',
+      services: 'docker-compose.pairrun-db.yml',
+      seed: 'php artisan migrate --force',
+      database: { service: 'db', urlEnv: 'DB_URL' },
+    });
+    expect(setup.files.map((file) => file.path)).toEqual(['docker-compose.pairrun-db.yml']);
+  });
+
+  it('is only Laravel with artisan and laravel/framework', () => {
+    expect(app({ artisan: undefined })).not.toHaveProperty('framework');
+    const lumen = JSON.stringify({ require: { 'laravel/lumen-framework': '^10' } });
+    expect(app({ 'composer.json': lumen })).not.toHaveProperty('framework');
+    expect(app({ 'composer.json': '{ not json' })).not.toHaveProperty('framework');
+  });
+
+  it('says when there is no composer.lock, and works without .env.example', () => {
+    expect(notes(app())).not.toContain('composer.lock');
+    const bare = app({ 'composer.lock': undefined, '.env.example': undefined });
+    expect(notes(bare)).toContain('there is no composer.lock');
+    expect(bare.build).toContain("([ -f .env ] || echo 'APP_KEY=' > .env)");
+    expect(bare.build).toContain('php artisan key:generate');
+  });
+
+  it('installs development packages only when there is a seeder', () => {
+    expect(app().build).toContain('composer install --no-interaction --no-progress --no-dev &&');
+    const seeder = 'public function run() { User::factory(10)->create(); }';
+    const seeded = app({ 'database/seeders/DatabaseSeeder.php': seeder });
+    expect(seeded.build).not.toContain('--no-dev');
+    expect(seeded.seed).toBe('php artisan db:seed --force');
+    expect(notes(seeded)).toContain('fake()->seed(1);');
+    const fixed = seeder.replace('User', 'fake()->seed(1); User');
+    expect(notes(app({ 'database/seeders/DatabaseSeeder.php': fixed }))).not.toContain('random');
+  });
+
+  it("builds a package.json's assets, and never takes it for the app", () => {
+    const vite = JSON.stringify({
+      scripts: { build: 'vite build', dev: 'vite' },
+      devDependencies: { vite: '^8', 'laravel-vite-plugin': '^3' },
+    });
+    const skeleton = app({ 'package.json': vite });
+    expect(skeleton.framework).toBe('Laravel');
+    expect(skeleton).not.toHaveProperty('packageManager');
+    expect(skeleton.build).toMatch(/ && npm install && npm run build$/);
+    expect(app({ 'package.json': vite, 'package-lock.json': '{}' }).build).toMatch(
+      / && npm ci && npm run build$/,
+    );
+    expect(app({ 'package.json': vite, 'yarn.lock': '' }).build).toMatch(
+      / && yarn install --frozen-lockfile && yarn build$/,
+    );
+    const mix = JSON.stringify({ scripts: { production: 'mix --production' } });
+    expect(app({ 'package.json': mix }).build).toMatch(/ && npm install && npm run production$/);
+    expect(app({ 'package.json': '{}' }).build).not.toContain('npm');
+  });
+
+  it("finds the database's address: DB_URL, the older DATABASE_URL, or none", () => {
+    const config = (url: string): string =>
+      `<?php return [
+        'default' => env('DB_CONNECTION', 'pgsql'),
+        'connections' => [
+          'mysql' => ['driver' => 'mysql', 'url' => env('MYSQL_URL'), 'options' => [1 => [2]]],
+          'pgsql' => ['driver' => 'pgsql', ${url} 'host' => env('DB_HOST')],
+        ],
+      ];`;
+    const file = 'config/database.php';
+    const older = app({
+      '.env.example': 'APP_KEY=\n',
+      [file]: config("'url' => env('DATABASE_URL'),"),
+    });
+    expect(older.postgres).toEqual({ urlEnv: 'DATABASE_URL' });
+    const none = app({ [file]: config('') });
+    expect(none.postgres).toEqual({ urlEnv: 'DB_URL' });
+    expect(notes(none)).toContain("Add 'url' => env('DB_URL')");
+    const commented = app({ [file]: config("// 'url' => env('OLD_URL'),\n") });
+    expect(commented.postgres).toEqual({ urlEnv: 'DB_URL' });
+    const own = config("'url' => env('MAIN_URL'),")
+      .replaceAll('pgsql', 'main')
+      .replace("'driver' => 'main'", "'driver' => 'pgsql'");
+    expect(app({ '.env.example': 'DB_CONNECTION="main" # ours\n', [file]: own }).postgres).toEqual({
+      urlEnv: 'MAIN_URL',
+    });
+  });
+
+  it('says what SQLite and MySQL mean for the runs', () => {
+    const sqlite = app({ '.env.example': 'APP_KEY=\nDB_CONNECTION=sqlite\n# DB_HOST=x\n' });
+    expect(sqlite).not.toHaveProperty('postgres');
+    expect(sqlite.migrate).toBe('php artisan migrate --force');
+    expect(notes(sqlite)).toContain('SQLite');
+    const mysql = app({ '.env.example': 'DB_CONNECTION=mysql\n' });
+    expect(mysql).not.toHaveProperty('postgres');
+    expect(notes(mysql)).toContain('the app uses MySQL');
+  });
+
+  it("takes Sail's Postgres as the app's, and never starts Sail or PHP-FPM as the app", async () => {
+    const sail = {
+      '.env.example':
+        'APP_KEY=\nDB_CONNECTION=sqlite\nSTRIPE_SECRET=\nMAIL_HOST=null\nAPP_URL="http://x" # y\n',
+      'compose.yaml': `services:
+  laravel.test:
+    build: { context: ./vendor/laravel/sail/runtimes/8.5 }
+    image: sail-8.5/app
+    ports: ['\${APP_PORT:-80}:80']
+  pgsql:
+    image: postgres:18-alpine
+`,
+    };
+    const found = app(sail);
+    expect(found.compose).toEqual([]);
+    expect(found.start).toMatch(/^cd public && DB_CONNECTION=pgsql APP_ENV=production /);
+    expect(found.migrate).toBe('DB_CONNECTION=pgsql php artisan migrate --force');
+    expect(notes(found)).toContain('sets DB_CONNECTION=pgsql');
+    expect(found.envExample).toEqual(['STRIPE_SECRET', 'MAIL_HOST']);
+    const files = { ...APP, ...sail };
+    const setup = await guessSetup({
+      dir: folder(files),
+      configPath: 'pairrun.yml',
+      baseFiles: Object.keys(files),
+      prFiles: Object.keys(files),
+    });
+    expect(setup.config.app).toMatchObject({
+      mode: 'commands',
+      services: 'docker-compose.pairrun-db.yml',
+    });
+
+    const fpm =
+      'services:\n  app:\n    build: .\n    expose: [9000]\n  web:\n    image: nginx\n  db:\n    image: postgres:17\n';
+    expect(app({ 'docker-compose.yml': fpm }).compose).toEqual([]);
+    const whole = 'services:\n  app:\n    build: .\n    ports: ["8000:8000"]\n';
+    expect(app({ 'docker-compose.yml': whole }).compose).toHaveLength(1);
+  });
+
+  it('finds a health route, but not one behind a prefix it would have to guess', () => {
+    const health = (files: Record<string, string>): string | undefined =>
+      app({ 'bootstrap/app.php': "<?php // health: '/up',\n", ...files }).health;
+    expect(app({ 'bootstrap/app.php': "->withRouting(health: 'status')" }).health).toBe('/status');
+    const web = (text: string): string | undefined => health({ 'routes/web.php': text });
+    expect(web("Route::get('health', HealthController::class);")).toBe('/health');
+    expect(web("Route::get('/healthz', fn () => 'ok')->name('health');")).toBe('/healthz');
+    expect(web("Route::middleware('throttle')->get('/healthz', fn () => 'ok');")).toBe('/healthz');
+    expect(web("// Route::get('/health', 'x');")).toBeUndefined();
+    expect(web("Http::get('/health');")).toBeUndefined();
+    const inside = "{ if (true) { Route::get('/x', 'y'); } Route::get('/health', 'x'); }";
+    expect(web(`Route::prefix('admin')->group(function () ${inside});`)).toBeUndefined();
+    expect(
+      web(
+        `Route::middleware(['auth'])->prefix('/admin')->name('a.')->group(function () ${inside});`,
+      ),
+    ).toBeUndefined();
+    expect(web(`Route::group(['prefix' => 'admin'], function () ${inside});`)).toBeUndefined();
+    expect(web(`Route::middleware('web')->group(function () ${inside});`)).toBe('/health');
+    expect(web(`Route::prefix('a')->group(function () { });\nRoute::get('/health', 'x');`)).toBe(
+      '/health',
+    );
+    expect(health({ 'routes/api.php': "Route::get('/health', 'x');" })).toBe('/api/health');
+    // No route: a file the server sends by itself, since the tables aren't there yet.
+    expect(health({ 'public/robots.txt': '' })).toBe('/robots.txt');
+  });
+
+  it('says when the app needs a PHP or an extension GitHub does not have', () => {
+    expect(notes(app())).not.toContain('PHP ^');
+    const locked = (php: string): string =>
+      JSON.stringify({ packages: [{ name: 'acme/old', require: { php } }] });
+    const older = notes(app({ 'composer.lock': locked('>=8.1 <8.5') }));
+    expect(older).toContain('acme/old asks for PHP >=8.1 <8.5');
+    expect(older).toContain('runs-on: ubuntu-24.04');
+    expect(notes(app({ 'composer.lock': locked('^7.4') }))).toContain('app.compose');
+    const swoole = composer({}, { 'ext-swoole': '*', 'laravel/octane': '^2' });
+    expect(notes(app({ 'composer.json': swoole }))).toContain("machines don't have swoole");
+    expect(notes(app({ 'composer.json': swoole }))).toContain('octane:start');
+    const paid = composer({
+      repositories: [{ type: 'composer', url: 'https://nova.laravel.com' }],
+    });
+    expect(notes(app({ 'composer.json': paid }))).toContain('nova.laravel.com');
+  });
+
+  it("doesn't run as production when that forces HTTPS links", () => {
+    const provider = "if ($this->app->isProduction()) { URL::forceScheme('https'); }";
+    const found = app({ 'app/Providers/AppServiceProvider.php': provider });
+    expect(found.start).toContain('APP_ENV=staging ');
+    expect(notes(found)).toContain('forces HTTPS');
+  });
+
+  it.each([
+    ['^8.3', true],
+    ['^8.2|^8.3', true],
+    ['^7.4 || ^8.0', true],
+    ['>=8.2', true],
+    ['>= 8.4.1', true],
+    ['8.*', true],
+    ['*', true],
+    ['~8.4', true],
+    ['8.1 - 8.5', true],
+    ['<8.6', true],
+    ['~8.4.0', false],
+    ['8.3.*', false],
+    ['^7.4', false],
+    ['>=8.1 <8.5', false],
+    ['>=8.1,<8.5', false],
+    ['8.1 - 8.4', false],
+    ['^8.6', false],
+    [undefined, true],
+  ])('PHP 8.5 fits %s: %s', (constraint, fits) => {
+    expect(allowsPhp(constraint, [8, 5])).toBe(fits);
+  });
+
+  it('knows which of its servers are for development', () => {
+    expect(isDevServer('php artisan serve --port=$PORT')).toBe(true);
+    expect(isDevServer('php artisan serve --port=$PORT --no-reload')).toBe(true);
+    expect(app({ 'server.php': '' }).start).toMatch(
+      / php -S 127\.0\.0\.1:\$PORT \.\.\/server\.php$/,
+    );
+    expect(isDevServer('php artisan octane:start --watch')).toBe(true);
+    expect(isDevServer('php artisan octane:start')).toBe(false);
+  });
+});

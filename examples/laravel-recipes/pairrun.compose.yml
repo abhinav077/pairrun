@@ -1,0 +1,20 @@
+# pairrun's settings for the recipes app with Docker Compose (spec §13 M33): a real PHP server
+# (FrankenPHP), and any PHP version.
+#
+#   pairrun compare --base main --pr my-branch --config examples/laravel-recipes/pairrun.compose.yml
+version: 1
+app:
+  compose: docker-compose.yml
+  service: web
+  port: 8000
+  ready: /up
+  seed: php artisan migrate --force && php artisan db:seed --force
+  database:
+    service: db
+    # Count the queries from the app's spans: only they know the line (see pairrun.yml).
+    queries: false
+flows:
+  - list.flow.ts
+  - account.flow.ts
+auth:
+  setup: login.setup.ts

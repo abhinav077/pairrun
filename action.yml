@@ -270,12 +270,13 @@ runs:
         restore-keys: |
           pairrun-deps-${{ runner.os }}-
     # C1: base's build, reused while the merge base stays the same (plain commands only).
+    # The Ruby files are in the key because a build's gems only work with the Ruby that installed them.
     - if: inputs.cache == 'true' && steps.refs.outputs.urls != 'true' && inputs.mode != 'combine'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         # Not the commit builds of a bisection: they have an entry of their own (F7h, below).
         path: ~/.cache/pairrun-action/builds/base-*.tar
-        key: pairrun-base-build-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}-${{ hashFiles(inputs.config) }}
+        key: pairrun-base-build-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}-${{ hashFiles(inputs.config, '**/.ruby-version', '**/.tool-versions', '**/mise.toml', '**/Gemfile') }}
     # B6: which files each flow loads, per commit. The merge base's own, or else the newest
     # (pairrun uses it only if its commit is an ancestor of the merge base).
     - if: inputs.cache == 'true' && steps.refs.outputs.urls != 'true' && inputs.mode != 'combine'
@@ -326,6 +327,16 @@ runs:
           echo "report-main=$PAIRRUN_REPORT_MAIN"
           echo "mode=$(node "$PAIRRUN_APP_MODE" "$GITHUB_WORKSPACE/$CONFIG")"
         } >> "$GITHUB_OUTPUT"
+    # §13 M34: GitHub's machines have no Bundler on PATH. A Ruby app started with plain commands gets
+    # the Ruby its files name; an app with no Gemfile next to pairrun.yml gets nothing.
+    - name: 'pairrun: Ruby, for a Ruby app'
+      if: steps.install.outputs.mode != 'compose' && steps.refs.outputs.urls != 'true' && inputs.mode != 'combine'
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+      run: |
+        source "$GITHUB_ACTION_PATH/scripts/action-ruby.sh"
+        pairrun_ruby "$GITHUB_WORKSPACE/$(dirname "$CONFIG")" >> "$GITHUB_PATH"
     # C1: Docker's build cache in GitHub's cache, for Compose apps. buildx needs its own builder
     # to export a cache, and GitHub's cache address and token, which only actions can read.
     - if: inputs.cache == 'true' && steps.install.outputs.mode == 'compose' && inputs.mode != 'combine'

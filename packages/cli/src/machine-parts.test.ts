@@ -452,7 +452,8 @@ createServer((request, response) => {
     expect(JSON.stringify(report)).toContain('"machines":{"of":2');
     const [folder] = readdirSync(join(root, 'combined'));
     const comment = readFileSync(join(root, 'combined', folder ?? '', 'comment.md'), 'utf8');
-    expect(comment).toContain('machines at once');
+    expect(comment).toContain('2 machines at once');
+    expect(comment).toContain(', every second machine starting with the PR, one warm-up');
   });
 
   it('needs one machine in quick mode', { timeout: 60_000 }, async () => {

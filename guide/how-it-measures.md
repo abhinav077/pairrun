@@ -22,7 +22,7 @@ The comment says how many pairs ran and why it stopped ("30 pairs (checked at 20
 
 ## Several machines
 
-With `machines: 2` to `4` in the measure workflow, that many GitHub machines each build both sides and run a share of the pairs (40 in all, 24 on private repositories) at the same time. Both runs of a pair are always on the same machine, so a slow machine slows both sides alike. Then one job puts the pairs together:
+With `machines: 2` to `4` in the measure workflow, that many GitHub machines each build both sides and run a share of the pairs (about 40 in all, 24 on private repositories) at the same time. Both runs of a pair are always on the same machine, so a slow machine slows both sides alike. Then one job puts the pairs together:
 
 - **All pairs are judged once.** The machines can't see each other's results while they run, so there's no early stop.
 - **Every second machine starts with the PR.** The run that starts a pair can be a little slower, whatever the code. Half the machines start with base and half with the PR, so that cancels out.

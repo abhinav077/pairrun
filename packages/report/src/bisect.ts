@@ -121,7 +121,10 @@ function answerText(answer: BisectAnswer, bisection: Bisection): string {
   if (found === undefined) return 'could not be traced to a commit.';
   const merge = found.merge === true ? ', a merge commit' : '';
   let text = `introduced in ${commitRef(found.sha)} (commit ${String(found.index)} of ${String(total)}${merge}): *${escape(cut(found.subject, MAX_SUBJECT_CHARS)).trim() || 'no message'}*`;
-  if (answer.others !== undefined && answer.others.length > 0) {
+  const [only, ...rest] = answer.others ?? [];
+  if (only !== undefined && rest.length === 0) {
+    text += `, or in ${commitRef(only.sha)} just before it, which couldn't be measured (${SKIP_WORDS[only.why]})`;
+  } else if (answer.others !== undefined && answer.others.length > 0) {
     const shown = answer.others
       .slice(-5)
       .map((o) => `${commitRef(o.sha)} (${SKIP_WORDS[o.why]})`)

@@ -95,7 +95,16 @@ describe('bisectLines (F7g)', () => {
       before: Math.log(1.9),
       after: Math.log(1.25),
     });
-    expect(text).toContain("couldn't be measured: `bbbbbbb` (didn't build).");
+    expect(text).toContain(
+      "or in `bbbbbbb` just before it, which couldn't be measured (didn't build).",
+    );
+    const two = [
+      { index: 2, sha: sha('c'), why: 'merge' as const },
+      { index: 3, sha: sha('b'), why: 'build' as const },
+    ];
+    expect(line({ found, others: two })).toContain(
+      "or in one of these just before it, which couldn't be measured: `ccccccc` (merge commit), `bbbbbbb` (didn't build).",
+    );
     expect(text).toContain('Earlier commits had already added about +90 of +300 ms.');
     expect(text).toContain('Later commits added the rest: about +80 of +300 ms.');
   });

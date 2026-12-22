@@ -14,6 +14,7 @@ import {
   DatabaseSnapshots,
   postgresSettings,
   postgresUrl,
+  jdbcUrl,
   setStatement,
   splitList,
   templateName,
@@ -262,6 +263,22 @@ describe('postgresSettings', () => {
     expect(
       postgresSettings({ POSTGRES_HOST_AUTH_METHOD: 'trust', POSTGRES_PASSWORD: 'pw' }).password,
     ).toBe('pw');
+  });
+});
+
+describe('jdbcUrl', () => {
+  it('puts user and password behind the address, still encoded', () => {
+    const access = { ...ACCESS, user: 'me@corp', password: 'p@ss:w/rd&x' };
+    expect(jdbcUrl(postgresUrl(access))).toBe(
+      'jdbc:postgresql://127.0.0.1:55432/shop?user=me%40corp&password=p%40ss%3Aw%2Frd%26x',
+    );
+    expect(jdbcUrl(postgresUrl({ ...ACCESS, password: '' }))).toBe(
+      'jdbc:postgresql://127.0.0.1:55432/shop?user=shop',
+    );
+    expect(jdbcUrl('postgres://a:b@[::1]:1/d?sslmode=disable')).toBe(
+      'jdbc:postgresql://[::1]:1/d?sslmode=disable&user=a&password=b',
+    );
+    expect(jdbcUrl(postgresUrl({ ...ACCESS, database: 'a+b' }))).toContain('/a%2Bb?user=');
   });
 });
 

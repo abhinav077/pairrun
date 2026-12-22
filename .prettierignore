@@ -6,3 +6,4 @@ packages/stats/fixtures/
 **/package-lock.json
 examples/shop/drizzle/
 **/vendor/
+**/target/

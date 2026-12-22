@@ -53,6 +53,8 @@ import {
   DatabaseSnapshots,
   postgresSettings,
   postgresUrl,
+  isJdbcName,
+  jdbcUrl,
   type PostgresAccess,
 } from './database.js';
 import { cgroupCpuMs, cgroupDirOf, processGroupSnapshot, type CpuSnapshot } from './cpu-time.js';
@@ -179,8 +181,11 @@ const UP_TIMEOUT_SEC = 300;
 const POSTGRES_PORT = 5432;
 
 /**
- * The app's environment with the address of its database. Rails takes PRIMARY_DATABASE_URL before
- * DATABASE_URL: one in a developer's shell would lead the app to a real database.
+ * The app's environment with the address of its database, in the form the variable's name asks for
+ * (`isJdbcName`), and always as PAIRRUN_DATABASE_URL too, for a seed that calls `psql`. Rails takes
+ * PRIMARY_DATABASE_URL before DATABASE_URL: one in a developer's shell would lead the app to a real
+ * database. PGHOSTADDR, and a PGSERVICE with one, win over the host in an address for everything that
+ * uses Postgres's own library (psql, Rails, Django, Laravel), so the app doesn't get them.
  */
 export function withDatabase(
   env: NodeJS.ProcessEnv,
@@ -188,7 +193,36 @@ export function withDatabase(
   url: string,
 ): NodeJS.ProcessEnv {
   const primary = 'PRIMARY_DATABASE_URL' in env ? { PRIMARY_DATABASE_URL: url } : {};
-  return { ...env, ...primary, [urlEnv]: url };
+  const others = Object.entries(env).filter(
+    ([name]) => name !== 'PGHOSTADDR' && name !== 'PGSERVICE',
+  );
+  return {
+    ...Object.fromEntries(others),
+    ...primary,
+    PAIRRUN_DATABASE_URL: url,
+    [urlEnv]: isJdbcName(urlEnv) ? jdbcUrl(url) : url,
+  };
+}
+
+/**
+ * The environment without the variables `app.unset` names (spec §13 M35). Capitals don't matter,
+ * since Spring reads `spring_datasource_url` too. What `app.secrets` names stays.
+ */
+export function withoutVariables(
+  env: NodeJS.ProcessEnv,
+  { unset = [], secrets }: Pick<AppConfig, 'unset' | 'secrets'>,
+): NodeJS.ProcessEnv {
+  if (unset.length === 0) return env;
+  const patterns = unset.map((name) => name.toUpperCase());
+  const goes = (name: string): boolean =>
+    patterns.some((pattern) =>
+      pattern.endsWith('*')
+        ? name.toUpperCase().startsWith(pattern.slice(0, -1))
+        : name.toUpperCase() === pattern,
+    );
+  return Object.fromEntries(
+    Object.entries(env).filter(([name]) => secrets.includes(name) || !goes(name)),
+  );
 }
 
 export class AppSide {
@@ -243,7 +277,7 @@ export class AppSide {
 
   constructor(options: AppSideOptions) {
     this.side = options.side;
-    this.#options = options;
+    this.#options = { ...options, env: withoutVariables(options.env, options.app) };
   }
 
   /** Why `ANALYZE` failed before the snapshot (D3.4b), when it did. */

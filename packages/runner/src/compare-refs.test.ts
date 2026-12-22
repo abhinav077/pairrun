@@ -532,17 +532,21 @@ describe('compareRefs', () => {
 describe('compareRefs without a pairrun.yml (§13 A7)', () => {
   /** Stands in for init's detection, which lives in the CLI. */
   const seen: GuessInput[] = [];
-  const guess = (input: GuessInput): Promise<GuessedSetup> => {
+  const guess = async (input: GuessInput): Promise<GuessedSetup> => {
     seen.push(input);
     expect(readdirSync(input.dir)).toContain('server.mjs');
-    return Promise.resolve({
+    // The PR's own files, for a guess that has to look at both (M35).
+    const prDir = (await input.prDir?.()) ?? '';
+    expect(prDir).not.toBe(input.dir);
+    expect(readdirSync(prDir)).toContain('server.mjs');
+    return {
       config: parseConfig(CONFIG, 'pairrun.yml'),
       text: CONFIG,
       pages: ['/'],
       newPages: [],
       envExample: [],
       files: [],
-    });
+    };
   };
   const secrets = { PAIRRUN_ENV_APP_SECRET: 'test', APP_SECRET: 'production' };
 

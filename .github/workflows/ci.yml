@@ -1931,9 +1931,17 @@ jobs:
             file: app/controllers/events_controller.rb
             database: N+1 queries (Postgres)
             how: handler
+          # The N+1 is in the repository's method, the slow part in the controller.
+          - app: spring-trails
+            plant: java Plant.java
+            file: src/main/java/dev/example/trails/TrailRepository.java
+            slow: src/main/java/dev/example/trails/TrailController.java
+            database: N+1 queries (Postgres)
+            how: handler
     env:
       APP: examples/${{ matrix.app }}
       FILE: examples/${{ matrix.app }}/${{ matrix.file }}
+      SLOW_FILE: examples/${{ matrix.app }}/${{ matrix.slow || matrix.file }}
       HOW: ${{ matrix.how }}
       LABEL: ${{ matrix.database }}
     steps:
@@ -1954,6 +1962,15 @@ jobs:
         run: |
           source scripts/action-ruby.sh
           pairrun_ruby "$APP" >> "$GITHUB_PATH"
+      # The machine has several Javas, and this app asks for 21.
+      - name: Java, for Spring Boot
+        run: |
+          source scripts/action-java.sh
+          home=$(pairrun_java "$APP" "$APP/pairrun.yml")
+          if [ -n "$home" ]; then
+            echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
+            echo "$home/bin" >> "$GITHUB_PATH"
+          fi
       - name: Plant the N+1 and the slow handler, each on a branch
         env:
           PLANT: ${{ matrix.plant }}
@@ -1991,7 +2008,7 @@ jobs:
           echo "pairrun exited with $code"
           cat "$RUNNER_TEMP"/slow/*/comment.md
           [ "$code" -eq 1 ]
-          jq --exit-status --arg file "$FILE" --arg how "$HOW" '
+          jq --exit-status --arg file "$SLOW_FILE" --arg how "$HOW" '
             any(.results[]; .metric == "LCP" and .flow == "list" and .verdict == "regression"
               and .cause.file == $file and .cause.how == $how)
             and any(.results[]; .metric == "Server CPU" and .flow == "list" and .cause.file == $file)
@@ -2003,7 +2020,7 @@ jobs:
         run: |
           set -o pipefail
           docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
-          { pgrep --list-full --full '[g]unicorn|[n]ode server.js|[p]hp -S|[p]uma' || [ $? -eq 1 ]; } | tee --append leftovers
+          { pgrep --list-full --full '[g]unicorn|[n]ode server.js|[p]hp -S|[p]uma|[j]ava .*-jar' || [ $? -eq 1 ]; } | tee --append leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
 
@@ -2181,5 +2198,127 @@ jobs:
           set -o pipefail
           docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
           { pgrep --list-full --full '[p]uma' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
+  # M35 (G12): a Java that actions/setup-java set up stays. It exports JAVA_HOME_25_X64 too, like the
+  # machine's own, so this needs the real step.
+  setup-java:
+    name: Java from setup-java stays
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The machine's own Java gives way to the one the app asks for
+        run: |
+          mkdir "$RUNNER_TEMP/app"
+          echo '<project><properties><java.version>17</java.version></properties></project>' > "$RUNNER_TEMP/app/pom.xml"
+          source scripts/action-java.sh
+          home=$(pairrun_java "$RUNNER_TEMP/app")
+          "$home/bin/java" -version 2>&1 | tee version
+          grep -F '"17.' version
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: The chosen one doesn't, whatever the app asks for
+        run: |
+          env | grep -E '^JAVA_HOME' | sort
+          source scripts/action-java.sh
+          [ -z "$(pairrun_java "$RUNNER_TEMP/app")" ]
+          echo '<project><properties><java.version>${jdk}</java.version></properties></project>' > "$RUNNER_TEMP/app/pom.xml"
+          [ -z "$(pairrun_java "$RUNNER_TEMP/app")" ]
+
+  # M35 (A1, A7): Spring Boot without a hand-written setup: from `pairrun init --yes`, and with no
+  # pairrun.yml at all, through the Action itself, which finds the app's Java.
+  spring-setup:
+    name: Spring Boot setup (init, no config file)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      APP: examples/spring-trails
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Take pairrun.yml away, let init write one, and plant an N+1 on each
+        id: branches
+        run: |
+          commit() { git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message "$1"; }
+          here=$(git rev-parse HEAD)
+          git switch --quiet --create init
+          git rm --quiet "$APP/pairrun.yml" && commit 'No pairrun.yml'
+          (cd "$APP" && node ../../packages/cli/dist/bin.js init --yes)
+          cat "$APP/pairrun.yml"
+          git add "$APP" && commit 'pairrun init --yes'
+          git switch --quiet --create init-pr
+          (cd "$APP" && java Plant.java n-plus-one) && commit 'Plant an N+1'
+          git clean --quiet --force -d .github
+          # The no-config app also has no tracing: its queries come from Postgres's log.
+          git switch --quiet --create no-config "$here"
+          git rm --quiet "$APP/pairrun.yml" "$APP/src/main/java/dev/example/trails/Tracing.java"
+          commit 'No pairrun.yml, no tracing'
+          git switch --quiet --create no-config-pr
+          (cd "$APP" && java Plant.java n-plus-one) && commit 'Plant an N+1'
+          git switch --quiet --detach "$here"
+          for name in init init-pr no-config no-config-pr; do
+            echo "$name=$(git rev-parse "$name")" >> "$GITHUB_OUTPUT"
+          done
+      - uses: ./
+        id: init
+        with:
+          pairrun-version: source
+          config: ${{ env.APP }}/pairrun.yml
+          base: ${{ steps.branches.outputs.init }}
+          pr: ${{ steps.branches.outputs.init-pr }}
+          mode: quick
+          pairs: '2'
+          artifact-suffix: '-init'
+      - name: The setup init wrote runs, and finds the N+1 with its line
+        env:
+          CODE: ${{ steps.init.outputs.exit-code }}
+          DIR: ${{ steps.init.outputs.result-dir }}
+        run: |
+          cat "$DIR/comment.md"
+          [ "$CODE" = 1 ]
+          jq --exit-status --arg file "$APP/src/main/java/dev/example/trails/TrailRepository.java" '
+            .appFailure == null
+            and any(.findings[]; .type == "query-n-plus-one" and .verdict == "regression" and .cause.file == $file)
+          ' "$DIR/result.json"
+      - uses: ./
+        id: none
+        with:
+          pairrun-version: source
+          config: ${{ env.APP }}/pairrun.yml
+          base: ${{ steps.branches.outputs.no-config }}
+          pr: ${{ steps.branches.outputs.no-config-pr }}
+          artifact-suffix: '-none'
+      - name: Without pairrun.yml it works too
+        env:
+          CODE: ${{ steps.none.outputs.exit-code }}
+          DIR: ${{ steps.none.outputs.result-dir }}
+        run: |
+          cat "$DIR/comment.md"
+          [ "$CODE" = 1 ]
+          jq --exit-status '
+            .appFailure == null and .guessed.framework == "Spring Boot" and .guessed.pages == ["/"]
+            and any(.findings[]; .type == "query-n-plus-one" and .verdict == "regression")
+          ' "$DIR/result.json"
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          { pgrep --list-full --full '[j]ava .*-jar' || [ $? -eq 1 ]; } | tee --append leftovers
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

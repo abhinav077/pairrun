@@ -38,6 +38,8 @@ const PATTERNS: readonly RegExp[] = [
     `(?<![\\w-])(${NAME}): (?:unbound variable|parameter (?:not set|null or not set))`,
     'g',
   ),
+  // Spring: "Could not resolve placeholder 'APP_SECRET' in value "${APP_SECRET}"".
+  new RegExp(`\\bCould not resolve placeholder ["'](${NAME})["']`, 'g'),
   // zod and t3-env: `APP_SECRET: [ 'Required' ]`, `"APP_SECRET": ["Required"]`.
   new RegExp(`(?<![\\w-])["']?(${NAME})["']?:\\s*\\[\\s*["'](?:Required|Invalid input)`, 'g'),
 ];

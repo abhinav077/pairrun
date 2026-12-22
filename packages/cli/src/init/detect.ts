@@ -13,6 +13,7 @@ import { parse } from 'yaml';
 import { isDirectory, isRecord, listDirs, listFiles, readText } from './files.js';
 import { isLaravel, laravelApp } from './laravel.js';
 import { isRails, railsApp } from './rails.js';
+import { isSpring, isSpringApp, springApp } from './spring.js';
 
 export type PackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun';
 
@@ -65,6 +66,15 @@ export interface Detection {
    * it isn't Postgres. Then nothing that changes a database is written for plain commands.
    */
   readonly foreignDatabase?: boolean;
+  /**
+   * Why no start command is written, when starting the app could already change a database pairrun
+   * didn't start (spec §13 M35), or when there are several apps to choose from.
+   */
+  readonly noStart?: string;
+  /** Variables of the shell that the app must not get (`app.unset`, spec §13 M35). */
+  readonly unset?: readonly string[];
+  /** The path the whole app is served under, like `/shop`; missing for `/`. */
+  readonly basePath?: string;
   /** Variable names in .env.example (or .env.sample) other than the database's address. */
   readonly envExample: readonly string[];
   /** A health route the app has, like `/healthz`: a ready path that needs no data. */
@@ -95,12 +105,16 @@ export function detectProject(dir: string): Detection {
   const notes: string[] = [];
   const json = readJson(join(dir, 'package.json'));
   const allCompose = findCompose(dir);
-  // A Laravel or Rails app's package.json only builds its CSS and scripts (spec §13 M33, M34).
+  // A Laravel, Rails or Spring app's package.json only builds its CSS and scripts (spec §13 M33–M35).
   const whole = isLaravel(dir)
     ? laravelApp(dir, allCompose, json && assetsBuild(dir, json), notes)
     : isRails(dir)
       ? railsApp(dir, allCompose, json && assetsInstall(dir, json), json, notes)
-      : undefined;
+      : // One in a folder below doesn't make a Next.js app in this one a Spring app.
+        isSpring(dir) &&
+          (isSpringApp(dir) || json === undefined || findFramework(json) === undefined)
+        ? springApp(dir, allCompose, json !== undefined, notes)
+        : undefined;
   // A Django app often has a package.json too, only to build its CSS or scripts.
   const assetsOnly = json !== undefined && isDjangoWithAssets(dir, json);
   const pkg = assetsOnly || whole !== undefined ? undefined : json;
@@ -349,6 +363,8 @@ const DEV_SERVERS: readonly RegExp[] = [
   // `rails server` alone is development mode; with RAILS_ENV or -e it's what they say.
   /^(?!.*(?:\b(?:RAILS|RACK)_ENV=|\s-e|--environment)[ =]?(?![ =]|dev)).*\brails\s+s(?:erver)?\b/s,
   /\b(?:RAILS|RACK)_ENV=dev|\bbin\/dev(?![\w-])/,
+  // They compile and reload while they run, and Maven or Gradle stays around the app.
+  /\bspring-boot:(run|start)\b|\bbootRun\b|\bbootTestRun\b/,
   /\bflask\s+run\b.*--debug|\bFLASK_DEBUG=1\b/,
 ];
 
@@ -366,6 +382,9 @@ export type OtherStack = Pick<
   | 'seed'
   | 'postgres'
   | 'foreignDatabase'
+  | 'noStart'
+  | 'unset'
+  | 'basePath'
   | 'health'
 >;
 

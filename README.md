@@ -432,7 +432,7 @@ pnpm pairrun compare --base-url http://localhost:3011 --pr-url http://localhost:
 
 It prints `⛔ LCP regression in "browse"`, and lists the swapped image requests.
 
-Four smaller ones show other back ends, each with an N+1 and a slow page you can plant: [`examples/express-library`](examples/express-library) (Express and Postgres), [`examples/django-tasks`](examples/django-tasks) (Django and Postgres), [`examples/laravel-recipes`](examples/laravel-recipes) (Laravel and Postgres; needs PHP with `pdo_pgsql`, and Composer) and [`examples/rails-events`](examples/rails-events) (Rails and Postgres; needs Ruby 3.4 with Bundler). With Docker running:
+Five smaller ones show other back ends, each with an N+1 and a slow page you can plant: [`examples/express-library`](examples/express-library) (Express and Postgres), [`examples/django-tasks`](examples/django-tasks) (Django and Postgres), [`examples/laravel-recipes`](examples/laravel-recipes) (Laravel and Postgres; needs PHP with `pdo_pgsql`, and Composer), [`examples/rails-events`](examples/rails-events) (Rails and Postgres; needs Ruby 3.4 with Bundler) and [`examples/spring-trails`](examples/spring-trails) (Spring Boot and Postgres; needs Java 21). With Docker running:
 
 ```bash
 git switch -c slow-page
@@ -450,6 +450,7 @@ pnpm pairrun compare --base main --pr slow-page --config examples/django-tasks/p
 - [Django apps](guide/django.md)
 - [Laravel apps](guide/laravel.md)
 - [Rails apps](guide/rails.md)
+- [Spring Boot apps](guide/spring.md)
 - [Error codes and exit codes](guide/errors.md)
 - [AI coding agents (MCP)](guide/agents.md)
 - [pairrun, Lighthouse CI and perfgate](guide/comparison.md)

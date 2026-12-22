@@ -119,6 +119,8 @@ export interface GuessInput {
   /** Paths from that folder. */
   readonly baseFiles: readonly string[];
   readonly prFiles: readonly string[];
+  /** The same folder in a checkout of the PR, made when it is asked for. */
+  readonly prDir?: () => Promise<string>;
 }
 
 /** A setup worked out at run time, because neither commit has a pairrun.yml (spec §13 A7). */
@@ -1443,7 +1445,10 @@ async function guessConfig(
   }
   const appPath = posix.dirname(configPath);
   // Its own folder per process: the lock on pairrun's work folder isn't taken yet.
-  const checkout = join(cacheRoot(at.env), `guess-${baseSha.slice(0, 12)}-${String(process.pid)}`);
+  const folder = (sha: string): string =>
+    join(cacheRoot(at.env), `guess-${sha.slice(0, 12)}-${String(process.pid)}`);
+  const checkout = folder(baseSha);
+  let prCheckout: string | undefined;
   try {
     await addWorktree(root, checkout, baseSha);
     const guess = await options.guess({
@@ -1451,11 +1456,18 @@ async function guessConfig(
       configPath,
       baseFiles: await filesAtCommit(root, baseSha, appPath),
       prFiles: await filesAtCommit(root, prSha, appPath),
+      prDir: async () => {
+        if (prSha === baseSha) return join(checkout, appPath);
+        prCheckout = folder(prSha);
+        await addWorktree(root, prCheckout, prSha);
+        return join(prCheckout, appPath);
+      },
     });
     options.onGuess?.(guess);
     return guess;
   } finally {
     await removeWorktree(root, checkout);
+    if (prCheckout !== undefined) await removeWorktree(root, prCheckout);
   }
 }
 

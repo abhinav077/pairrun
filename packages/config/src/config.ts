@@ -162,6 +162,11 @@ interface AppCommon {
   /** Names of environment variables the app needs (I5). Default none. */
   readonly secrets: readonly string[];
   /**
+   * From `unset` (spec §13 M35): variables of the shell or workflow pairrun runs in that the app's
+   * commands don't get: names, or their beginnings, like `SPRING*`. Left out when the file has none.
+   */
+  readonly unset?: readonly string[];
+  /**
    * From `reset` (C5b): Compose service name → a shell command run in that service's
    * container before every run, right after the database reset (a Redis `FLUSHALL`, say).
    * Left out when the file has none: only the database is reset.
@@ -326,6 +331,7 @@ const APP_KEYS = [
   'seed',
   'seed_scale',
   'secrets',
+  'unset',
   'database',
   'reset',
   'query_source',
@@ -703,12 +709,14 @@ function readAppCommon(r: Reader, app: AppFields): AppCommon {
   const seedScale = r.wholeNumber(app.get('seed_scale'), 1, 10_000);
   const database = readDatabase(r, app.get('database'));
   const reset = readReset(r, app.get('reset'), database?.service);
+  const unset = readUnset(r, app.get('unset'));
   return {
     ready: readAppPath(r, app.get('ready'), '/healthz') ?? DEFAULT_READY,
     ...(seed === undefined ? {} : { seed }),
     ...(seedScale === undefined ? {} : { seedScale }),
     ...(database === undefined ? {} : { database }),
     secrets: readEnvNames(r, app.get('secrets')) ?? [],
+    ...(unset === undefined || unset.length === 0 ? {} : { unset }),
     ...(hasKeys(reset) ? { reset } : {}),
     ...(readBlocking(r, app.get('query_source')) === false ? { querySource: false as const } : {}),
     ...(readBlocking(r, app.get('otel')) === false ? { otel: false as const } : {}),
@@ -862,6 +870,19 @@ function readAttributeName(r: Reader, entry: Entry | undefined): string | undefi
   if (ATTRIBUTE_NAME.test(text)) return text;
   r.wrongValue(entry, ATTRIBUTE);
   return undefined;
+}
+
+function readUnset(r: Reader, entry: Entry | undefined): string[] | undefined {
+  const expected = 'a list of variable names, or their beginnings with a *, like [SPRING*]';
+  return r
+    .list(entry, expected)
+    ?.map((item) => {
+      const text = r.text(item, expected);
+      if (text === undefined || /^[A-Za-z_][A-Za-z0-9_]*\*?$/.test(text)) return text;
+      r.wrongValue(item, expected);
+      return undefined;
+    })
+    .filter(isDefined);
 }
 
 function readEnvNames(r: Reader, entry: Entry | undefined): string[] | undefined {

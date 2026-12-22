@@ -54,7 +54,7 @@ export async function chooseApp(
   );
   const composeApp = whole ?? detection.compose.find((file) => file.appServices.length > 0);
   let start = detection.start;
-  if (start === undefined && lhciStart !== undefined) {
+  if (start === undefined && lhciStart !== undefined && detection.noStart === undefined) {
     start = lhciStart;
     said.push(`app.start from Lighthouse CI's startServerCommand`);
     if (isDevServer(start)) {
@@ -100,8 +100,11 @@ export async function chooseApp(
     }
   }
 
+  if (detection.noStart !== undefined && prompt.ask === undefined) {
+    throw new ConfigError(`pairrun writes no command that starts the app: ${detection.noStart}`);
+  }
   start ??= await prompt.text(
-    'How do you start the built app? The command must make it listen on the port in $PORT',
+    `${detection.noStart === undefined ? '' : `pairrun writes no command that starts the app: ${detection.noStart}.\n`}How do you start the built app? The command must make it listen on the port in $PORT`,
   );
   if (start === undefined || start === '') {
     throw new ConfigError(
@@ -131,6 +134,7 @@ export async function chooseApp(
     ...(dbFile === undefined ? {} : { services: dbFile }),
     ...(dbService === undefined ? {} : { database: databaseOf(dbService, detection) }),
     ...(detection.foreignDatabase === true || seed === undefined ? {} : { seed }),
+    ...(detection.unset === undefined ? {} : { unset: detection.unset }),
   };
 }
 

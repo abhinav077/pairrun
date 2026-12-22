@@ -283,7 +283,7 @@ export async function runReport(api: GithubApi, settings: ReportSettings): Promi
     github: {
       blocking: config.blocking,
       runUrl,
-      ...runnerMinutes(event),
+      ...runnerMinutes(event, loaded.context.machines),
       ...(addsConfig ? { addsConfig } : {}),
       commands: config.commands,
     },
@@ -852,13 +852,22 @@ export function statusFor(
   };
 }
 
-/** The measure run's runner minutes, and on a private repo their approximate cost (I3). */
-function runnerMinutes(event: WorkflowRunEvent): { minutes?: number; costUsd?: number } {
+/**
+ * The measure run's runner minutes, and on a private repo their approximate cost (I3). Several
+ * machines (§13 E11) each count: how long each measured, and what the run took around that.
+ */
+function runnerMinutes(
+  event: WorkflowRunEvent,
+  machines: CommentContext['machines'],
+): { minutes?: number; costUsd?: number } {
   const { run_started_at: started, updated_at: ended } = event.workflow_run;
   if (started === undefined || ended === undefined) return {};
   const ms = Date.parse(ended) - Date.parse(started);
   if (!Number.isFinite(ms) || ms < 0) return {};
-  const minutes = Math.max(1, Math.ceil(ms / 60_000));
+  const measured = (machines?.used ?? []).map((machine) => machine.durationMs ?? 0);
+  const around = Math.max(0, ms - Math.max(0, ...measured));
+  const jobs = measured.length === 0 ? [ms] : measured.map((own) => own + around);
+  const minutes = jobs.reduce((sum, job) => sum + Math.max(1, Math.ceil(job / 60_000)), 0);
   return event.repository.private
     ? { minutes, costUsd: Math.round(minutes * USD_PER_MINUTE * 100) / 100 }
     : { minutes };

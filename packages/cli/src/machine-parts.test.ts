@@ -445,6 +445,8 @@ createServer((request, response) => {
       findings: [{ type: 'new-error', verdict: 'regression' }],
     });
     expect(json).not.toHaveProperty('stop');
+    // One commit: nothing to bisect, but it was counted.
+    expect(combined.stderr).not.toContain("couldn't list");
     // The report workflow accepts it, machines and all.
     const report = parseReport(readFileSync(join(temp, 'pairrun-report/report.json')));
     expect(JSON.stringify(report)).toContain('"machines":{"of":2');

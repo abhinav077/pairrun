@@ -429,7 +429,15 @@ const contextSchema = z.object({
   machines: optional(
     z.object({
       of: count(),
-      used: list(z.object({ machine: count(), pairs: count(), cpuModel: text() }), 10),
+      used: list(
+        z.object({
+          machine: count(),
+          pairs: count(),
+          cpuModel: text(),
+          durationMs: optional(z.number().nonnegative()),
+        }),
+        10,
+      ),
     }),
   ),
   calibration: optional(

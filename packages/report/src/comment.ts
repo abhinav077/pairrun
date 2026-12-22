@@ -90,6 +90,7 @@ export interface CommentContext {
       readonly machine: number;
       readonly pairs: number;
       readonly cpuModel: string;
+      readonly durationMs?: number;
     }[];
   };
   /** B6f: which flows ran and why, when pairrun chose them from the PR's changes. */

@@ -12,6 +12,8 @@ import {
   type CompareIo,
   type PrintArgs,
 } from './compare-command.js';
+import { bisectResult } from './bisect-command.js';
+import { findRepo } from '@pairrun/runner';
 import { poolParts, readParts } from './machine-parts.js';
 import { rememberSetup } from './setup-help.js';
 
@@ -89,6 +91,8 @@ export async function runCombine(args: CombineArgs, io: CompareIo): Promise<numb
       'pairrun: note: with several machines, run.bisect: auto waits for "/pairrun bisect" on the PR\n',
     );
   }
+  // The repository, when this runs inside it: only to count the PR's commits on a ⛔.
+  const repo = await findRepo(process.cwd()).catch(() => undefined);
   const fixed = found.some(({ part }) => part.pairsFixed === true);
   return finishRefs(result, {
     args: {
@@ -100,6 +104,28 @@ export async function runCombine(args: CombineArgs, io: CompareIo): Promise<numb
     dir,
     durationMs,
     pooled: rest,
+    // Only how many commits the PR has, so a ⛔ can offer "/pairrun bisect" (E11i).
+    ...(repo === undefined
+      ? {}
+      : {
+          bisect: (analysis) =>
+            bisectResult({
+              cwd: repo.root,
+              base: result.base.sha,
+              pr: result.pr.sha,
+              configFile: result.configPath,
+              secrets: {},
+              outDir: dir,
+              privateRepo: false,
+              study: result.study,
+              analysis,
+              setup: result.guessed !== undefined || result.configFrom === 'pr',
+              wanted: false,
+              log: (line) => {
+                io.stderr(`${line}\n`);
+              },
+            }),
+        }),
   });
 }
 

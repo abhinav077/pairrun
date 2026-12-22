@@ -33,7 +33,7 @@ export {
   type StorageState,
   type TestFunction,
 } from './flow-api.js';
-export { changedLockfiles, changedPaths, prDiff } from './git.js';
+export { changedLockfiles, changedPaths, findRepo, prDiff } from './git.js';
 export { matchesAny } from './glob.js';
 export {
   machineDuties,

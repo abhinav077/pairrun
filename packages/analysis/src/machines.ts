@@ -14,17 +14,36 @@ export interface MachineTest extends OddMachineTest {
   readonly floor: number;
 }
 
-/** One sentence per machine and metric that disagree, after a Holm correction over all of them. */
+/**
+ * One sentence per metric the machines disagree on, after a Holm correction over all of them. It
+ * names the machine that stands out most: the others then differ from the average too, but only
+ * because that machine is in it. With two machines there's no telling which one is odd.
+ */
 export function oddMachineNotes(tests: readonly MachineTest[]): string[] {
   const adjusted = holm(tests.map((test) => test.p));
-  return tests
-    .filter(
-      (test, i) => (adjusted[i] ?? 1) < ALPHA && Math.abs(test.mean - test.others) > test.floor,
-    )
-    .map((test) => {
-      const words = (value: number): string => difference(value, test.scale);
-      return `Machine ${String(test.machine)} disagrees with the others on ${test.metric} in "${test.flow}": ${words(test.mean)} there (${String(test.pairs)} pairs), ${words(test.others)} on the rest. Its pairs are kept, and this metric needed a clearer difference because of it.`;
-    });
+  const odd = tests.filter(
+    (test, i) => (adjusted[i] ?? 1) < ALPHA && Math.abs(test.mean - test.others) > test.floor,
+  );
+  const worst = new Map<string, MachineTest>();
+  for (const test of odd) {
+    const key = `${test.flow}\u0000${test.metric}`;
+    const sofar = worst.get(key);
+    if (sofar === undefined || off(test) > off(sofar)) worst.set(key, test);
+  }
+  return [...worst.values()].map((test) => {
+    const words = (value: number): string => difference(value, test.scale);
+    const where = `${test.metric} in "${test.flow}"`;
+    const others = tests.filter((t) => t.flow === test.flow && t.metric === test.metric);
+    const what =
+      others.length === 2
+        ? `The two machines disagree on ${where}: ${words(test.mean)} on machine ${String(test.machine)}, ${words(test.others)} on the other.`
+        : `Machine ${String(test.machine)} disagrees with the others on ${where}: ${words(test.mean)} there (${String(test.pairs)} pairs), ${words(test.others)} on the rest.`;
+    return `${what} All pairs are kept, and this metric needed a clearer difference because of it.`;
+  });
+}
+
+function off(test: MachineTest): number {
+  return Math.abs(test.mean - test.others);
 }
 
 function difference(value: number, scale: Scale): string {

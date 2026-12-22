@@ -5,6 +5,7 @@ import {
   compareMachines,
   createRandom,
   decideVerdicts,
+  fTestP,
   machineSpread,
   normalSample,
   standardError,
@@ -19,7 +20,7 @@ describe('machineSpread (E11d)', () => {
     expect(machineSpread([1, 2, 3], [1, 2, 3])).toBeUndefined();
   });
 
-  it('takes the larger mean square of a one-way analysis of variance', () => {
+  it('takes the spread between machines that disagree (one-way analysis of variance)', () => {
     // Means 2, 5 and 8 around 5: between 27 per degree of freedom, within 1.
     const spread = machineSpread([1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 1, 1, 2, 2, 2, 3, 3, 3]);
     expect(spread?.within).toBeCloseTo(1);
@@ -27,13 +28,58 @@ describe('machineSpread (E11d)', () => {
     expect(spread?.standardError).toBeCloseTo(Math.sqrt(27 / 9));
   });
 
-  it('widens nothing when the machines agree', () => {
-    const spread = machineSpread([1, 3, 1, 3, 1, 3], [1, 1, 2, 2, 3, 3]);
-    expect(spread).toEqual({ within: 2, widen: 1, standardError: Math.sqrt(2 / 6) });
+  it('counts the pairs as one machine’s when the machines agree', () => {
+    const values = [1, 3, 1, 3, 1, 3];
+    const spread = machineSpread(values, [1, 1, 2, 2, 3, 3]);
+    expect(spread?.widen).toBe(1);
+    expect(spread?.within).toBe(2);
+    expect(spread?.standardError).toBeCloseTo(standardError(values), 12);
+  });
+
+  it('widens only for a difference chance doesn’t explain', () => {
+    // Three machines of three pairs: F(2, 6) is significant from 5.14.
+    const spread = (step: number) =>
+      machineSpread(
+        [0, 1, 2].flatMap((m) => [-1, 0, 1].map((v) => v + m * step)),
+        [1, 1, 1, 2, 2, 2, 3, 3, 3],
+      );
+    // Between = 3 · step², within = 1.
+    expect(spread(Math.sqrt(5 / 3))?.widen).toBe(1);
+    expect(spread(Math.sqrt(5.3 / 3))?.widen).toBeCloseTo(Math.sqrt(5.3));
   });
 
   it('refuses values without a machine', () => {
     expect(() => machineSpread([1, 2], [1])).toThrow('every value needs its machine');
+  });
+});
+
+describe('fTestP', () => {
+  it('agrees with tables of F at 5% and 1%', () => {
+    for (const [above, below, ratio, p] of [
+      [1, 10, 4.9646, 0.05],
+      [2, 30, 3.3158, 0.05],
+      [3, 20, 3.0984, 0.05],
+      [3, 36, 2.8663, 0.05],
+      [1, 38, 4.0982, 0.05],
+      [3, 20, 4.9382, 0.01],
+    ] as const) {
+      expect(fTestP(ratio, above, below)).toBeCloseTo(p, 4);
+    }
+  });
+
+  it('is exact where there is a formula: 2 degrees of freedom on top', () => {
+    for (const ratio of [0.01, 0.5, 1, 3, 40]) {
+      for (const below of [2, 7, 37]) {
+        const exact = (1 + (2 * ratio) / below) ** (-below / 2);
+        expect(fTestP(ratio, 2, below)).toBeCloseTo(exact, 10);
+      }
+    }
+  });
+
+  it('has an answer at the ends', () => {
+    expect(fTestP(0, 3, 36)).toBe(1);
+    expect(fTestP(Infinity, 3, 36)).toBe(0);
+    expect(fTestP(1, 0, 36)).toBeNaN();
   });
 });
 
@@ -48,6 +94,17 @@ describe('analyzePairs with machines', () => {
     );
     expect(plain.widen).toBe(1);
     expect(plain.standardError).toBe(standardError(plain.differences));
+  });
+
+  it('gives the same numbers as one machine when the machines agree', () => {
+    const plain = analyzePairs(base, pr, { scale: 'log', seed: 1 });
+    const pooled = analyzePairs(base, pr, {
+      scale: 'log',
+      seed: 1,
+      machines: [1, 1, 1, 1, 2, 2, 2, 2],
+    });
+    expect(pooled.standardError).toBeCloseTo(plain.standardError, 12);
+    expect({ ...pooled, standardError: 0 }).toEqual({ ...plain, standardError: 0 });
   });
 
   it('widens the interval around the same estimate when the machines disagree', () => {

@@ -17,6 +17,7 @@ import {
   stopWords,
   type CommentContext,
 } from './index.js';
+import { formatDelta } from './comment.js';
 
 const lcp = (overrides: Partial<TimingResult> = {}): TimingResult => ({
   kind: 'timing',
@@ -479,6 +480,19 @@ describe('calibration note (G6)', () => {
       formatComment(analysisWith({ results: [calibrated, lcp({ flow: 'cart' })] }), context),
     ).toContain('for 1 of 2 timing results.');
     expect(formatComment(analysisWith({ results: [lcp()] }), context)).not.toContain('calibration');
+  });
+
+  it('shows the margin a pass was judged by, and Δ on a regression (E11l)', () => {
+    const wide = { delta: Math.log(1.06), passDelta: Math.log(1.08) } as const;
+    const comment = (result: TimingResult): string =>
+      formatComment(analysisWith({ results: [result] }), context);
+    const passed = comment(lcp({ ...wide, verdict: 'pass', deltaFrom: 'calibration' }));
+    expect(passed).toContain('8.0%');
+    expect(passed).not.toContain('6.0%');
+    // The margin is the run's own noise, so it doesn't come from the calibration.
+    expect(passed).not.toContain('calibration');
+    expect(formatDelta(lcp({ ...wide, verdict: 'inconclusive' }))).toBe('8.0%');
+    expect(formatDelta(lcp({ ...wide, verdict: 'regression' }))).toBe('6.0%');
   });
 
   it('says when the calibration is old or the setup changed after it (G6c)', () => {

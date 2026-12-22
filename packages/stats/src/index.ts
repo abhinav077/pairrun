@@ -29,6 +29,7 @@ export {
 } from './checkpoints.js';
 export { benjaminiHochberg, holm } from './corrections.js';
 export { compareCounts, type CountComparison } from './exact-counts.js';
+export { fTestP } from './f-test.js';
 export { hodgesLehmann } from './hodges-lehmann.js';
 export {
   compareMachines,

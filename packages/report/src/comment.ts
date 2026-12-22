@@ -33,7 +33,7 @@ import { bisectDetails, bisectLines } from './bisect.js';
 import { problemId, type Dismissal } from './dismiss.js';
 import { escape, escapeCode } from './escape.js';
 import { historyLines, timingEntries, type HistorySignal } from './history.js';
-import { findingKey, metricKind, problems } from './problems.js';
+import { findingKey, metricKind, problems, shownDelta } from './problems.js';
 import { guessDetails, guessLines, missingLines, type GuessContext } from './setup.js';
 
 export const COMMENT_MARKER = '<!-- pairrun -->';
@@ -1492,7 +1492,9 @@ function calibrationLines(
   status: CommentContext['calibration'],
 ): string[] {
   const timings = analysis.results.filter((r): r is TimingResult => r.kind === 'timing');
-  const calibrated = timings.filter((r) => r.deltaFrom === 'calibration').length;
+  const calibrated = timings.filter(
+    (r) => r.deltaFrom === 'calibration' && shownDelta(r) === r.delta,
+  ).length;
   const which =
     calibrated === timings.length ? 'every' : `${String(calibrated)} of ${String(timings.length)}`;
   const lines =
@@ -1521,10 +1523,11 @@ function calibrationLines(
 /** G6c: a calibration older than this many days gets a note in the comment. */
 export const OLD_CALIBRATION_DAYS = 30;
 
-/** Δ in the metric's own terms: "5%" or "0.02". */
+/** That change in the metric's own terms: "5%" or "0.02". */
 export function formatDelta(result: TimingResult): string {
-  if (result.scale === 'diff') return result.delta.toFixed(3);
-  return `${logShiftToPercent(result.delta).toFixed(1)}%`;
+  const delta = shownDelta(result);
+  if (result.scale === 'diff') return delta.toFixed(3);
+  return `${logShiftToPercent(delta).toFixed(1)}%`;
 }
 
 export function formatValue(value: number, unit: 'ms' | 'score'): string {

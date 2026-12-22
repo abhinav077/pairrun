@@ -6,7 +6,7 @@
  * | regression   | blocking metric: significant after Holm, whole interval above +Δ     |
  * | warning      | other metric: significant after BH, estimate above +Δ                |
  * | improvement  | significantly faster (same correction), estimate below −Δ            |
- * | pass         | the interval's upper bound is below +Δ (one-sided)                   |
+ * | pass         | the interval's upper bound is below +Δ, or `passDelta` (one-sided)   |
  * | inconclusive | anything else                                                         |
  *
  * Exact-count findings are not tested here (see exact-counts.ts).
@@ -35,6 +35,8 @@ export interface MetricInput {
   readonly interval: Interval;
   /** Δ for this metric. */
   readonly delta: number;
+  /** What a pass must stay below, when that isn't Δ: pairs from several machines (§13 E11l). */
+  readonly passDelta?: number;
 }
 
 export interface MetricDecision {
@@ -88,7 +90,7 @@ export function decideVerdicts(
       verdict = 'warning';
     } else if (p.better < alpha && m.shift < -m.delta) {
       verdict = 'improvement';
-    } else if (m.interval.high < m.delta) {
+    } else if (m.interval.high < (m.passDelta ?? m.delta)) {
       verdict = 'pass';
     } else {
       verdict = 'inconclusive';

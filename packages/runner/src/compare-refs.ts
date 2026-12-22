@@ -98,7 +98,7 @@ import {
   type Side,
   type StrayErrors,
 } from './run-loop.js';
-import { machineDuties, pairsPerMachine, type MachineShare } from './machine-share.js';
+import { firstSide, machineDuties, pairsPerMachine, type MachineShare } from './machine-share.js';
 import { prefixedSecrets, withSecrets } from './secrets.js';
 
 /**
@@ -886,6 +886,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         sides: { base: sides.base.target(states.base), pr: sides.pr.target(states.pr) },
         pairs,
         mode,
+        firstSide: firstSide(share),
         allow: config.network.allow,
         block: settings.block,
         ...(replay === undefined ? {} : { replay }),

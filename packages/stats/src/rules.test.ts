@@ -48,6 +48,17 @@ describe('threshold Δ (E3)', () => {
   });
 });
 
+describe('the margin of a pass (E11l)', () => {
+  it('lets a pass reach further than Δ, and changes no other verdict', () => {
+    const wide = { shift: 0.02, interval: { low: -0.02, high: 0.06 } };
+    expect(verdictOf(metric(wide))).toBe('inconclusive');
+    expect(verdictOf(metric({ ...wide, passDelta: 0.07 }))).toBe('pass');
+    expect(verdictOf(metric({ ...wide, passDelta: 0.055 }))).toBe('inconclusive');
+    const slower = { pWorse: 0.001, shift: 0.1, interval: { low: 0.06, high: 0.14 } };
+    expect(verdictOf(metric({ ...slower, passDelta: 0.2 }))).toBe('regression');
+  });
+});
+
 describe('verdicts (E4)', () => {
   it('blocks only when significant and the whole interval is above Δ', () => {
     const slower = { pWorse: 0.001, shift: 0.1, interval: { low: 0.07, high: 0.13 } };

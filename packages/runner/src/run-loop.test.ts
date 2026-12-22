@@ -167,6 +167,30 @@ describe('runComparison', () => {
     expect(contexts[2]?.options).toMatchObject({ storageState: loggedOut });
   });
 
+  it('starts the warm-ups and every pair with the other side when asked (E11k)', async () => {
+    const { browser } = fakeBrowser();
+    const result = await runComparison({
+      settle: FAST_SETTLE,
+      browser,
+      flows: [flow('home', pass)],
+      sides: { base: { url: 'http://base.test:1' }, pr: { url: 'http://pr.test:1' } },
+      pairs: 2,
+      firstSide: 'pr',
+      diagnosticRuns: 1,
+    });
+    expect(result.runs.map((r) => `${r.kind} ${r.side} ${String(r.pair)}`)).toEqual([
+      'warm-up pr -1',
+      'warm-up base -1',
+      'timing pr 0',
+      'timing base 0',
+      'timing base 1',
+      'timing pr 1',
+      'diagnostic base 0',
+      'diagnostic pr 0',
+    ]);
+    expect(result.flows[0]?.status).toBe('measured');
+  });
+
   it('records other sites during the warm-ups only, and puts the summary in the result (§13 C7)', async () => {
     const { browser } = fakeBrowser();
     const events: string[] = [];

@@ -69,6 +69,9 @@ inputs:
   all-flows:
     description: 'Run every flow, even those the PR''s changes can''t reach (true or false). Default false: pairrun runs only the flows a PR reaches, and says "not covered" when it reaches none (B6).'
     default: 'false'
+  bisect:
+    description: "After a blocking regression, find the commit of the PR that introduced it, by measuring a few of them (true or false). It starts from this PR's last result when the cache has it. Default: pairrun.yml's run.bisect."
+    default: 'false'
   fail-on-regression:
     description: "Fail this job when pairrun finds a blocking regression. Default false: warn-only, the result is on the summary page and the changed lines. pairrun's own errors never fail the job."
     default: 'false'
@@ -150,6 +153,7 @@ runs:
           *) echo "::error title=pairrun::The config-from input must be base or pr, got \"$INPUT_CONFIG_FROM\"."; exit 1 ;;
         esac
         echo "pairrun-lock=$(sha256sum "$GITHUB_ACTION_PATH/pnpm-lock.yaml" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        echo "config-key=$(printf %s "$CONFIG" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
         mkdir -p ~/.cache/pairrun-action/builds ~/.cache/pairrun-action/coverage
         # C1b: one commit, built as base would be, so its caches fit the PRs that branch from it.
         if [ "$INPUT_MODE" = warm ]; then
@@ -262,6 +266,23 @@ runs:
         key: pairrun-coverage-${{ runner.os }}-${{ steps.refs.outputs.merge-base }}
         restore-keys: |
           pairrun-coverage-${{ runner.os }}-
+    # I2b: this PR's last result with a regression, so a bisection doesn't measure it again. A
+    # cache entry never changes, so each run saves its own and the newest is restored.
+    - if: inputs.cache == 'true' && inputs.bisect == 'true' && steps.refs.outputs.urls != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/pairrun-action/result/${{ steps.refs.outputs.config-key }}
+        key: pairrun-result-${{ steps.refs.outputs.pr }}-${{ steps.refs.outputs.merge-base }}-${{ steps.refs.outputs.config-key }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          pairrun-result-${{ steps.refs.outputs.pr }}-${{ steps.refs.outputs.merge-base }}-${{ steps.refs.outputs.config-key }}-
+    # F7h: the builds of the commits a bisection of this PR measured before.
+    - if: inputs.cache == 'true' && inputs.bisect == 'true' && steps.refs.outputs.urls != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/pairrun-action/builds/commit-*.tar
+        key: pairrun-commit-builds-${{ runner.os }}-${{ github.event.pull_request.number || steps.refs.outputs.pr }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          pairrun-commit-builds-${{ runner.os }}-${{ github.event.pull_request.number || steps.refs.outputs.pr }}-
 
     # pairrun itself: the npm release that matches this Action's version (about a
     # minute faster than building), or this checkout built from source when that
@@ -313,6 +334,8 @@ runs:
         ALLOW: ${{ inputs.allow }}
         ALL_FLOWS: ${{ inputs.all-flows }}
         CONFIG_FROM: ${{ inputs.config-from }}
+        CONFIG_KEY: ${{ steps.refs.outputs.config-key }}
+        BISECT: ${{ inputs.bisect }}
         # I5: pairrun takes this out of its own environment and passes on only app.secrets' names.
         PAIRRUN_SECRETS_JSON: ${{ inputs.secrets }}
       run: |
@@ -358,14 +381,50 @@ runs:
           args+=(--build-cache ~/.cache/pairrun-action/builds --coverage-cache ~/.cache/pairrun-action/coverage)
           if [ "$APP_MODE" = compose ]; then export PAIRRUN_DOCKER_CACHE=gha; fi
         fi
+        # F7, I2b: from this PR's last result when it's there, else after measuring it again.
+        saved=~/.cache/pairrun-action/result/"$CONFIG_KEY"/report.json
+        if [ "$BISECT" = true ] && [ "${URLS:-}" != true ]; then
+          if [ -f "$saved" ] && [ "$CONFIG_FROM" != pr ]; then
+            echo "pairrun: bisecting this commit's last result, without measuring it again."
+            args=(bisect --from "$saved" "${args[@]:1}")
+            echo "raw=pairrun-bisect" >> "$GITHUB_OUTPUT"
+          else
+            args+=(--bisect)
+          fi
+        fi
         node "$PAIRRUN_BIN" "${args[@]}"
-        echo "pairrun exited with $?"
+        code=$?
+        echo "pairrun exited with $code"
+        # I2b: a result with a regression is kept, in case someone asks to bisect it.
+        if [ "$CACHE" = true ] && [ "${URLS:-}" != true ]; then
+          if [ "$code" = 1 ] && [ -f "$RUNNER_TEMP/pairrun-report/report.json" ]; then
+            mkdir -p "$(dirname "$saved")"
+            cp "$RUNNER_TEMP/pairrun-report/report.json" "$saved"
+            echo "keep-result=true" >> "$GITHUB_OUTPUT"
+          fi
+          if compgen -G ~/.cache/pairrun-action/builds/commit-'*.tar' > /dev/null; then
+            echo "keep-builds=true" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+
+    # I2b and F7h: written only by a run that has something to keep.
+    - if: ${{ !cancelled() && steps.compare.outputs.keep-result == 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/pairrun-action/result/${{ steps.refs.outputs.config-key }}
+        key: pairrun-result-${{ steps.refs.outputs.pr }}-${{ steps.refs.outputs.merge-base }}-${{ steps.refs.outputs.config-key }}-${{ github.run_id }}-${{ github.run_attempt }}
+    - if: ${{ !cancelled() && steps.compare.outputs.keep-builds == 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/pairrun-action/builds/commit-*.tar
+        key: pairrun-commit-builds-${{ runner.os }}-${{ github.event.pull_request.number || steps.refs.outputs.pr }}-${{ github.run_id }}-${{ github.run_attempt }}
 
     # I4: one artifact with everything; no login state is ever saved to disk.
     - if: ${{ !cancelled() && steps.compare.outputs.result-dir != '' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: pairrun-results${{ inputs.artifact-suffix }}
+        # A bisection from a saved result has its own raw files; the result's are already there.
+        name: ${{ steps.compare.outputs.raw || 'pairrun-results' }}${{ inputs.artifact-suffix }}
         path: ${{ steps.compare.outputs.result-dir }}
         retention-days: ${{ inputs.retention-days || (github.event.repository.private && '7' || '30') }}
         if-no-files-found: warn

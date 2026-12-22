@@ -203,6 +203,37 @@ describe('pairrun init', () => {
     expect(out).toContain('guide/django.md');
   });
 
+  it("writes no seed for a Django app whose database may not be pairrun's", async () => {
+    const setup = async (
+      driver: string,
+      database: string,
+    ): Promise<{ yaml: string; out: string }> => {
+      const dir = repo({
+        'manage.py': "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shop.settings')\n",
+        'requirements.txt': `Django>=5\ngunicorn\n${driver}\n`,
+        'shop/settings.py': `WSGI_APPLICATION = 'shop.wsgi.application'\nDATABASES = {'default': ${database}}\n`,
+      });
+      const { code, out } = await init(dir);
+      expect(code, out).toBe(0);
+      return { yaml: read(dir, 'pairrun.yml'), out };
+    };
+    const engine = (name: string): string =>
+      `{'ENGINE': 'django.db.backends.${name}', 'HOST': 'db.example.com'}`;
+    for (const [driver, database] of [
+      ['psycopg', engine('postgresql')],
+      ['mysqlclient', engine('mysql')],
+      ['mysqlclient', "env.db('DATABASE_URL')"],
+    ] as const) {
+      const { yaml, out } = await setup(driver, database);
+      expect(yaml, database).not.toMatch(/^ {2}seed: /m);
+      expect(out).toContain('no app.seed');
+      expect(out).toContain('set it to: .venv/bin/python manage.py migrate --noinput');
+      expect(out).not.toContain('no seed command was found');
+    }
+    expect((await setup('psycopg', "env.db('DATABASE_URL')")).yaml).toMatch(/^ {2}seed: /m);
+    expect((await setup('', engine('sqlite3'))).yaml).toMatch(/^ {2}seed: /m);
+  });
+
   it("falls back to Django's own server, and says what that means", () => {
     const files = {
       'manage.py': "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'blog.settings')\n",

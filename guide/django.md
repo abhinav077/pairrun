@@ -21,6 +21,7 @@ app:
 - **Write `.venv/bin/python -m gunicorn`**, not `.venv/bin/gunicorn`: the scripts in `.venv/bin` hold the folder they were made in, and pairrun may reuse a build in another one.
 - **`ALLOWED_HOSTS`** needs `localhost` and `127.0.0.1`.
 - **`ready`** should be a route that doesn't touch the database, because pairrun seeds after the app answers.
+- **No `seed`?** `init` leaves it out when it can't be sure your app uses the database pairrun starts: the command would then change another one, like your own. Once the app reads its address from a variable, add the command `init` printed.
 
 ## The line behind a finding
 

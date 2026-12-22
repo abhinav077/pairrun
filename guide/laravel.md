@@ -23,6 +23,7 @@ app:
 - **`url_env`** is the variable the Postgres connection reads its address from: `DB_URL`, or `DATABASE_URL` in apps made before Laravel 11. The connection in `config/database.php` needs its `'url' => env('DB_URL')` line.
 - **No `config:cache` or `optimize` in `build`.** They would save the settings before pairrun gives the app its database, and the app would use another one.
 - **`ready`** should be a route that doesn't touch the database, because pairrun makes the tables after the app answers. `/up` is one. Without a health route, a file such as `/robots.txt` works.
+- **No `seed`?** `init` leaves it out when it can't be sure your app uses the database pairrun starts: the command would then change another one, like your own. Once the app reads its address from a variable, add the command `init` printed.
 - **The seeder** should make the same rows every time. With factories, put `fake()->seed(1);` at the top of `DatabaseSeeder`'s `run()`.
 - **PHP's version:** GitHub's `ubuntu-latest` has PHP 8.5, `ubuntu-24.04` has 8.3 (the workflows' `runs-on` input). For another version or a missing extension, use Docker Compose (below).
 - **Redis or Memcached:** if the app uses one, the Compose file in `services` has to start it too.

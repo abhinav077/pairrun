@@ -30,7 +30,7 @@ const PLANTS = {
       replace: `/** How well a title matches the reader's taste, one letter at a time. */
 function score(title) {
   let total = 0;
-  for (let round = 0; round < 1_200_000; round++) {
+  for (let round = 0; round < 500_000; round++) {
     total = (total * 31 + title.charCodeAt(round % title.length)) % 1_000_003;
   }
   return total;

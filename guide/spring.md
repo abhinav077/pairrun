@@ -57,7 +57,7 @@ For the exact line:
 1. copy one file, [`Tracing.java`](../examples/spring-trails/src/main/java/dev/example/trails/Tracing.java), next to your application class, and change its `package`;
 2. in `pairrun.yml`, set `app.database.queries: false`, so the queries are counted from its spans.
 
-It needs no library that a Spring MVC app doesn't have already. It was tried with Spring Boot 4.2 on Java 21. WebFlux isn't covered.
+It needs no library that a Spring MVC app doesn't have already. It needs Spring Boot 3 or later and Java 17 or later, and was tried with 3.5 on Java 17 and 4.2 on Java 21. WebFlux isn't covered.
 
 **In production it does nothing:** Spring only makes the bean when `PAIRRUN_OTEL_URL` is set, which only pairrun does. If you change that, know what it would send: every query's text and the line behind it, for every request.
 

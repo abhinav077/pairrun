@@ -188,9 +188,7 @@ class Tracing implements Filter, BeanPostProcessor {
       var factory = new ProxyFactory(bean);
       // A subclass of the pool's own class, so code that asks for a HikariDataSource gets one.
       factory.setProxyTargetClass(true);
-      factory.addAdvice(
-          (MethodInterceptor)
-              call -> call.proceed() instanceof Object result ? wrapConnection(result) : null);
+      factory.addAdvice((MethodInterceptor) call -> wrapConnection(call.proceed()));
       return factory.getProxy(bean.getClass().getClassLoader());
     } catch (Throwable error) {
       failed(error);

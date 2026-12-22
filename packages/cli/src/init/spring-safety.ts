@@ -129,7 +129,6 @@ export function otherStores(dependencies: readonly Dependency[]): string[] {
   return [
     ...new Set(
       dependencies.flatMap(({ group, name }) => {
-        // Hibernate's and Spring's helpers for a store are fine by themselves.
         const found = STORES.find(([pattern]) => pattern.test(`${group}:${name}`.toLowerCase()));
         return found === undefined ? [] : [found[1]];
       }),

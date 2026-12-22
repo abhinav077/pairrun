@@ -313,8 +313,8 @@ const DEV_SERVERS: readonly RegExp[] = [
   /\breact-scripts\s+start\b/,
   /\bng\s+serve\b/,
   /\bmanage\.py\s+runserver\b/,
-  // It watches .env, and PHP then gets only some of the environment.
-  /\bartisan\s+serve\b(?!.*--no-reload)|\bartisan\s+dev\b|\boctane:start\b.*--watch\b/,
+  // Its PHP workers leave the process group pairrun measures, pauses and stops.
+  /\bartisan\s+(serve|dev)\b|\boctane:start\b.*--watch\b/,
   /\bflask\s+run\b.*--debug|\bFLASK_DEBUG=1\b/,
 ];
 

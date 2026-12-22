@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { type ComposeInfo, composeServices, HEALTH_PATHS, type OtherStack } from './detect.js';
-import { isRecord, listFiles, readText } from './files.js';
+import { isRecord, listFiles, readText, readTextUpTo } from './files.js';
 
 /** PHP on GitHub's machines (ubuntu-latest, which is ubuntu-26.04), and on the older ones. */
 const GITHUB_PHP: Version = [8, 5];
@@ -81,7 +81,7 @@ export function laravelApp(
     );
   }
   notes.push(
-    "Laravel: artisan serve is PHP's own small server: the same PHP and opcache as in production, but now and then two requests at once wait for each other. If your pages send many at once, run your real server instead (guide/laravel.md)",
+    "Laravel: app.start uses PHP's own small server, as artisan serve does: the same PHP and opcache as in production, but now and then two requests at once wait for each other. If your pages send many at once, run your real server instead (guide/laravel.md)",
   );
   if ('laravel/octane' in required) {
     notes.push(
@@ -95,6 +95,11 @@ export function laravelApp(
       : "Laravel: pairrun counts Postgres queries without any setup. To name the line behind each one, copy the guide's TracingServiceProvider.php into the app (guide/laravel.md)",
   );
 
+  // What `artisan serve` runs. Not that command itself: it moves PHP's workers to a process group of
+  // their own, where pairrun can't see their CPU time, pause them or be sure to stop them.
+  const router = existsSync(join(dir, 'server.php'))
+    ? '../server.php'
+    : '../vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php';
   const health = healthRoute(dir) ?? staticFile(dir);
   return {
     stack: {
@@ -108,8 +113,8 @@ export function laravelApp(
         "(grep -q '^APP_KEY=.' .env || php artisan key:generate --force)",
         ...(assets === undefined ? [] : [assets]),
       ].join(' && '),
-      start: `${connection}APP_ENV=${environment} APP_DEBUG=false XDEBUG_MODE=off PHP_CLI_SERVER_WORKERS=8 php artisan serve --no-reload --host=127.0.0.1 --port=$PORT`,
-      startFrom: 'artisan serve, with 8 workers',
+      start: `cd public && ${connection}APP_ENV=${environment} APP_DEBUG=false XDEBUG_MODE=off PHP_CLI_SERVER_WORKERS=8 php -S 127.0.0.1:$PORT ${router}`,
+      startFrom: "PHP's own server, as artisan serve runs it, with 8 workers",
       migrate: `${connection}php artisan migrate --force`,
       ...(seeder === '' ? {} : { seed: `${connection}php artisan db:seed --force` }),
       ...(database.kind === 'pgsql' ? { postgres: { urlEnv: database.urlEnv } } : {}),
@@ -219,7 +224,7 @@ function phpNotes(
   withDev: boolean,
   notes: string[],
 ): void {
-  const lock = readObject(join(dir, 'composer.lock'), 5_000_000);
+  const lock = readObject(join(dir, 'composer.lock'));
   const packages: Package[] = [
     { name: 'composer.json', require: required },
     ...lockedPackages(lock['packages']),
@@ -397,9 +402,9 @@ function runsOnlyPartOfTheApp(dir: string, { file, appServices, prebuilt }: Comp
 // Files
 // ---------------------------------------------------------------------------
 
-function readObject(path: string, limit?: number): Record<string, unknown> {
+function readObject(path: string): Record<string, unknown> {
   try {
-    const value: unknown = JSON.parse(readText(path, limit));
+    const value: unknown = JSON.parse(readTextUpTo(path, 10_000_000));
     return isRecord(value) ? value : {};
   } catch {
     return {};

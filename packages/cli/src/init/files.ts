@@ -3,7 +3,12 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 
 /** A file's text; empty when it is missing, or too big to be source or settings. */
-export function readText(path: string, limit = 200_000): string {
+export function readText(path: string): string {
+  return readTextUpTo(path, 200_000);
+}
+
+/** The same with a limit of its own, for a file that is big by nature (a lock file). */
+export function readTextUpTo(path: string, limit: number): string {
   try {
     return statSync(path).size > limit ? '' : readFileSync(path, 'utf8');
   } catch {

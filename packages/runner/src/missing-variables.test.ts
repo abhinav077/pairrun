@@ -21,6 +21,7 @@ describe('missingVariables (§13 A7b)', () => {
       ['APP_SECRET'],
     ],
     ['  → at APP_SECRET', ['APP_SECRET']],
+    ['MissingAppKeyException: No application encryption key has been specified.', ['APP_KEY']],
     ['ImproperlyConfigured: Set the SECRET_KEY environment variable', ['SECRET_KEY']],
     ['ZodError: [{ "path": ["APP_SECRET"], "message": "Required" }]', ['APP_SECRET']],
     ['\u001b[31mAPP_SECRET is required\u001b[0m', ['APP_SECRET']],

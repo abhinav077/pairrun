@@ -16,7 +16,13 @@ import {
   type SpringBuild,
   springApps,
 } from './spring-build.js';
-import { ADDRESSES, otherStores, wayElsewhere } from './spring-safety.js';
+import {
+  ADDRESSES,
+  namedStores,
+  otherStores,
+  propertySources,
+  wayElsewhere,
+} from './spring-safety.js';
 import {
   Effective,
   plainKey,
@@ -53,6 +59,11 @@ export function isSpring(dir: string): boolean {
   return springApps(dir).length > 0;
 }
 
+/** Whether the app is this folder itself, not one below it. */
+export function isSpringApp(dir: string): boolean {
+  return springApps(dir)[0] === dir;
+}
+
 export interface SpringApp {
   readonly stack: OtherStack;
   readonly compose: readonly ComposeInfo[];
@@ -79,7 +90,7 @@ export function springApp(
     };
   }
   const build = readBuild(app);
-  const settings = readSettings(app, build.parts, dir);
+  const settings = readSettings(app, build.parts, dir, propertySources(build));
   // JHipster's build writes the profile into the settings; pairrun builds with -Pprod.
   const effective = new Effective(
     settings,
@@ -89,7 +100,8 @@ export function springApp(
     build.dependencies.some(({ group, name }) => pattern.test(`${group}:${name}`));
   const database = findDatabase(build, effective, has);
   const elsewhere = wayElsewhere(build, settings, dir);
-  const stores = otherStores(build.dependencies);
+  const known = otherStores(build.dependencies);
+  const stores = known.length > 0 ? known : namedStores(settings);
   const reason = foreignReason(database, elsewhere, stores, effective, settings);
 
   const usable = compose.filter((file) =>
@@ -165,7 +177,7 @@ function buildCommand(build: SpringBuild, dir: string): string {
     tool === 'maven'
       ? `${run} --batch-mode --no-transfer-progress${jhipster}${part === '' ? '' : ` --projects ${quoted(part)} --also-make`} package -DskipTests`
       : // No daemon: it would stay behind after the build.
-        `${run} --no-daemon${jhipster} ${quoted(`${part === '' ? '' : `:${part.replaceAll('/', ':')}:`}${build.war ? 'bootWar' : 'bootJar'}`)}`;
+        `${run} --no-daemon${jhipster} ${quoted(`${part === '' ? '' : `:${build.project ?? part.replaceAll('/', ':')}:`}${build.war ? 'bootWar' : 'bootJar'}`)}`;
   const from = relative(dir, root).split('\\').join('/');
   return from === '' ? command : `(cd ${quoted(from)} && ${command})`;
 }
@@ -175,7 +187,17 @@ function jarPath(build: SpringBuild, dir: string): string {
   const folder = join(relative(dir, build.app), build.tool === 'maven' ? 'target' : 'build/libs')
     .split('\\')
     .join('/');
-  return `${quoted(folder)}/${classifier(build)}.${build.war ? 'war' : 'jar'}`;
+  const jars = `${quoted(folder)}/${classifier(build)}.${build.war ? 'war' : 'jar'}`;
+  // Those with the sources or the Javadoc lie next to it, and `java -jar` takes the first.
+  const others =
+    build.tool === 'maven' &&
+    jars.endsWith('*.jar') &&
+    build.files.some(({ text }) =>
+      /maven-(source|javadoc|shade|assembly)-plugin|<goal>\s*test-jar/.test(text),
+    );
+  return others
+    ? `"$(ls ${jars} | grep -Ev -e '-(sources|javadoc|tests|test-sources|test-javadoc|plain)\\.jar$')"`
+    : jars;
 }
 
 /** `*`, or `*-exec` when Spring's plugin leaves the plain jar next to its own. */
@@ -214,15 +236,26 @@ function startVariables(
       own.push(`${name}=false`);
   }
   if (database.kind === 'none' || database.kind === 'other') return own;
-  // Where the files name one, whatever the profile: else its address would win.
   const address =
     database.kind === 'postgres' ? '"${SPRING_DATASOURCE_URL:?}"' : `'${database.url}'`;
   // With `:?` the shell stops when pairrun gave no address, so the settings' own is never used.
   own.push(`SPRING_DATASOURCE_URL=${address}`);
   // It would start or join the developer's own containers, and use their database.
   if (has(/:spring-boot-docker-compose$/)) own.push('SPRING_DOCKER_COMPOSE_ENABLED=false');
-  for (const [key, name] of Object.entries(ADDRESSES)) {
-    if (effectiveNames(settings, key)) own.push(`${name}=${address}`);
+  // Always, whatever the files say: one that they don't show can come from code or a library.
+  // Spring fills in the name of a setting itself; a missing address must stop the shell, though.
+  const same = database.kind === 'postgres' ? address : "'${spring.datasource.url}'";
+  for (const name of Object.values(ADDRESSES)) own.push(`${name}=${same}`);
+  if (/^'jdbc:(h2|hsqldb|derby)/.test(address)) {
+    // Only Postgres's address has the user in it. The first connection to a new database makes its
+    // user, and Spring fills these in with the app's own.
+    for (const library of ['FLYWAY', 'LIQUIBASE']) {
+      if (!has(new RegExp(library.toLowerCase()))) continue;
+      own.push(
+        `SPRING_${library}_USER='\${spring.datasource.username:sa}'`,
+        `SPRING_${library}_PASSWORD='\${spring.datasource.password:}'`,
+      );
+    }
   }
   for (const [key, name] of [
     ['spring.datasource.driverclassname', 'SPRING_DATASOURCE_DRIVERCLASSNAME'],
@@ -237,10 +270,6 @@ function startVariables(
   // In an empty database nothing else makes the tables.
   if (needsTables(app, database, effective, has)) own.push('SPRING_JPA_HIBERNATE_DDL_AUTO=update');
   return own;
-}
-
-function effectiveNames(settings: SpringSettings, key: string): boolean {
-  return settings.all.some((one) => one.key === key);
 }
 
 function needsTables(
@@ -301,6 +330,15 @@ function findDatabase(
       return plain
         ? { kind: 'memory', driver, url }
         : { kind: 'other', what: "its in-memory database's address runs commands" };
+    }
+    // SQLite makes a new one for every connection: one for Flyway, and another for the app.
+    if (/^jdbc:sqlite::memory:$/.test(url)) {
+      return has(/flyway|liquibase/)
+        ? {
+            kind: 'other',
+            what: `its database (${url}) is a new, empty one for each connection, so the tables would be made in one and looked for in another. Give it a file in the app's folder`,
+          }
+        : { kind: 'memory', driver: 'org.sqlite.JDBC', url };
     }
     if (driver !== undefined) {
       return plain && isOwnFile(url)
@@ -381,11 +419,6 @@ function foreignReason(
   if (stores.length > 0) {
     return `it also uses ${stores.join(' and ')}, and pairrun starts only Postgres with plain commands`;
   }
-  // Two addresses for a database in memory would be two databases.
-  const second = Object.keys(ADDRESSES).find((key) => effectiveNames(settings, key));
-  if ((database.kind === 'memory' || database.kind === 'file') && second !== undefined) {
-    return `its settings name an address in ${second} too`;
-  }
   if (
     database.kind === 'none' &&
     settings.all.some(({ key }) => key.startsWith('spring.datasource.'))
@@ -451,6 +484,20 @@ function composeIsOwn(
   const service: Readonly<Record<string, unknown>> = { ...services?.get(only.name) };
   const said = JSON.stringify([service['command'], service['entrypoint'], service['build']]);
   if (/spring-boot:run|bootRun/.test(said)) return false;
+  // Settings or an address as an argument win over everything else.
+  if (GIVES_SETTINGS.test(said) || said.includes('://')) return false;
+  // Any of these can put a settings file into the container. A volume with only a name starts empty.
+  if ('configs' in service || 'secrets' in service) return false;
+  const volumes: unknown[] = Array.isArray(service['volumes']) ? service['volumes'] : [];
+  if (
+    volumes.some((volume) =>
+      isRecord(volume)
+        ? volume['type'] !== 'volume' && volume['type'] !== 'tmpfs'
+        : !/^\w[\w.-]*:/.test(String(volume)),
+    )
+  ) {
+    return false;
+  }
   if (
     [
       'env_file',
@@ -472,14 +519,12 @@ function composeIsOwn(
     typeof context === 'string' && typeof dockerfile === 'string'
       ? readText(join(dir, context, dockerfile))
       : '';
-  if (
-    image === '' ||
-    /spring-boot:run|bootRun|SPRING_|JAVA_\w*OPT|jdbc:|-Dspring|--spring/.test(image)
-  )
-    return false;
-
-  const variables = environmentOf(service['environment']);
-  if (variables === undefined) return false;
+  const inImage =
+    typeof context === 'string' ? imageVariables(image, join(dir, context)) : undefined;
+  const args = isRecord(service['build']) ? environmentOf(service['build']['args']) : {};
+  const given = environmentOf(service['environment']);
+  if (inImage === undefined || args === undefined || given === undefined) return false;
+  const variables = { ...inImage, ...args, ...given };
   if (
     Object.keys(variables).some((name) =>
       /^(SPRING_APPLICATION_JSON|SPRING_CONFIG_|.*JAVA_.*OPT)/i.test(name),
@@ -507,6 +552,100 @@ function composeIsOwn(
       !/URL|URI|HOST|SERVER|NODES|ADDRESS/i.test(name) || /^https?:/.test(value) || isOwn(value),
   );
   return named && passed && build.unseen === undefined;
+}
+
+/** Arguments that set something: `--spring.x=y` or `-Dspring.x=y`. Those of Java itself are fine. */
+const GIVES_SETTINGS =
+  /(^|["'\s=])(--[a-zA-Z][\w-]*\.[\w.-]*|--server|-D(?!(java|file|user|sun|jdk|maven|org\.gradle)\.|skip))/;
+
+/** Images with a Java or a system in them, and no app's settings. */
+const PLAIN_IMAGE =
+  /(^|\/)([\w.-]*(temurin|openjdk|corretto|semeru|liberica|zulu|sapmachine|graalvm|jdk|jre)[\w.-]*|maven|gradle|java\d*[\w.-]*|ubuntu|debian|alpine|node|scratch|busybox|ubi\d+[\w./-]*|base-debian\d+)(:|@|$)/;
+
+/** What a Dockerfile copies from the repository: the code, the build and what it made. */
+const PLAIN_COPY =
+  /^(\.\/?)?(\/?|[\w./*${}-]*\.(jar|war)|(src|\.mvn|gradle|buildSrc|build-logic)(\/.*)?|mvnw(\.cmd)?|gradlew(\.bat)?|[\w./*-]*(pom\.xml|\.gradle(\.kts)?)|gradle\.properties|gradle\*|\*\.gradle\*?|lombok\.config|package(-lock|\*)?\.json|[\w./-]*(target|build)(\/[\w./*-]*)?)$/;
+
+/**
+ * The variables a Dockerfile sets (ENV, and ARG with a value); undefined when it does something
+ * that could bring other settings: a base image nobody knows, a file of settings, an argument.
+ */
+function imageVariables(image: string, context: string): Record<string, string> | undefined {
+  const lines = image
+    .replace(/^\s*#.*$/gm, '')
+    .replace(/\\\r?\n/g, ' ')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  if (lines.length === 0) return undefined;
+  if (
+    /spring-boot:run|bootRun|SPRING_|JAVA_\w*OPT|jdbc:|-Dspring|--spring|<<-?["'\w]/.test(image)
+  ) {
+    return undefined;
+  }
+  const stages = new Set<string>();
+  const variables: Record<string, string> = {};
+  for (const line of lines) {
+    const [, command = '', rest = ''] = /^(\w+)\s+(.*)$/.exec(line) ?? [];
+    const words = rest.split(/\s+/);
+    switch (command.toUpperCase()) {
+      case 'FROM': {
+        const [name = '', , stage] = words.filter((word) => !word.startsWith('--'));
+        if (!stages.has(name) && !PLAIN_IMAGE.test(name)) return undefined;
+        if (stage !== undefined) stages.add(stage);
+        break;
+      }
+      case 'ARG':
+      case 'ENV': {
+        // ENV name value, or name=value several times.
+        if (command.toUpperCase() === 'ENV' && !/^\w+=/.test(rest)) {
+          variables[words[0] ?? ''] = words.slice(1).join(' ');
+          break;
+        }
+        for (const [, name = '', value = ''] of rest.matchAll(
+          /(\w+)=("(?:\\.|[^"])*"|'[^']*'|\S*)/g,
+        )) {
+          variables[name] = value.replace(/^(["'])(.*)\1$/, '$2');
+        }
+        break;
+      }
+      case 'COPY':
+      case 'ADD': {
+        const from = /--from=(\S+)/.exec(rest)?.[1];
+        const files = (
+          rest.includes('[') ? [...rest.matchAll(/"([^"]*)"/g)].map(([, one = '']) => one) : words
+        )
+          .filter((word) => !word.startsWith('--'))
+          .slice(0, -1)
+          .map((word) =>
+            word.replace(/\$\{?(\w+)\}?/g, (all, name: string) => variables[name] ?? all),
+          );
+        // From another stage of this file: made by the lines that were looked at.
+        if (from !== undefined && !stages.has(from) && !/^\d+$/.test(from)) return undefined;
+        const plain = files.every((file) =>
+          from === undefined
+            ? PLAIN_COPY.test(file) ||
+              ['pom.xml', 'build.gradle', 'build.gradle.kts'].some((name) =>
+                existsSync(join(context, file, name)),
+              )
+            : !/(application|bootstrap)[\w*-]*\.(ya?ml|properties)|\/config\b/.test(file),
+        );
+        if (!plain) return undefined;
+        break;
+      }
+      case 'RUN':
+        if (/(application|bootstrap)[\w*-]*\.(ya?ml|properties|xml)|\/config\b/.test(rest))
+          return undefined;
+        break;
+      case 'CMD':
+      case 'ENTRYPOINT':
+        // A script can set anything.
+        if (GIVES_SETTINGS.test(rest) || /:\/\/|\.sh\b/.test(rest)) return undefined;
+        break;
+      default:
+    }
+  }
+  return variables;
 }
 
 /** A service's variables; undefined when one comes from the shell without a value here. */

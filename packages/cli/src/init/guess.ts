@@ -36,6 +36,26 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
     );
   }
 
+  // The command is made from base's files, but starts the PR's too: with what those bring, it could
+  // reach a database that pairrun didn't start (spec §13 M35).
+  if (detection.framework === 'Spring Boot' && input.prDir !== undefined) {
+    const pr = detectProject(await input.prDir());
+    const { mode } = app;
+    const composeFile = app.mode === 'compose' ? app.compose : undefined;
+    if (
+      mode === 'commands'
+        ? pr.foreignDatabase === true
+        : !pr.compose.some(
+            ({ file, appServices }) => file === composeFile && appServices.length > 0,
+          )
+    ) {
+      throw new ConfigError(
+        `There is no ${configPath}, and with this PR's files pairrun can't work out a safe way to start the app. The reason: ${pr.noStart ?? `${composeFile ?? 'the Compose file'} may name another database now`}. ` +
+          "Run `npx pairrun init` in the app's folder and commit what it writes",
+      );
+    }
+  }
+
   const next = detection.framework === 'Next.js';
   const basePath = next ? readBasePath(dir) : (detection.basePath ?? '');
   const { pages, newPages } = guessPages(input, lhci?.paths ?? [], next, basePath);

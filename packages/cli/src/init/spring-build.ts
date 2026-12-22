@@ -19,6 +19,8 @@ export interface SpringBuild {
   readonly root: string;
   /** The folder of the part that is the app. */
   readonly app: string;
+  /** Gradle's name for the app's part, where its folder has another: `web` in apps/web. */
+  readonly project?: string;
   /** The app's folder, and those of the build's other parts whose code goes into it. */
   readonly parts: readonly string[];
   /** What the app runs with; not what only its tests or development tools use. */
@@ -36,13 +38,17 @@ const MAIN =
 
 /** The Spring Boot apps in this folder's build: itself, or parts of it. */
 export function springApps(dir: string): string[] {
-  if (buildFile(dir) === undefined) return [];
+  // A Gradle build can have only its settings at the top.
+  if (buildFile(dir) === undefined && gradleSettings(dir) === undefined) return [];
   if (isApp(dir)) return [dir];
-  return partsBelow(dir).filter(
-    (part) =>
-      !/(^|[/-])(tests?|samples?|examples?|demos?)([/-]|$)/i.test(relative(dir, part)) &&
-      isApp(part),
+  const apps = partsBelow(dir).filter(
+    (part) => !/(^|[/-])tests?([/-]|$)/i.test(relative(dir, part)) && isApp(part),
   );
+  // Next to the real one there are often some that only show how it is used.
+  const real = apps.filter(
+    (part) => !/(^|[/-])(samples?|examples?|demos?)([/-]|$)/i.test(relative(dir, part)),
+  );
+  return real.length > 0 ? real : apps;
 }
 
 function isApp(dir: string): boolean {
@@ -54,6 +60,10 @@ function isApp(dir: string): boolean {
 
 function buildFile(dir: string): string | undefined {
   return BUILD_FILES.find((name) => existsSync(join(dir, name)));
+}
+
+function gradleSettings(dir: string): string | undefined {
+  return ['settings.gradle', 'settings.gradle.kts'].find((name) => existsSync(join(dir, name)));
 }
 
 const SKIPPED = new Set(['node_modules', 'target', 'build', 'out', 'bin', 'src', 'dist']);
@@ -96,6 +106,7 @@ function readMaven(app: string): SpringBuild {
 
   const files: { path: string; text: string }[] = [];
   const dependencies = new Map<string, Dependency>();
+  const properties = new Map<string, Set<string>>();
   const used = new Set<string>();
   let unseen: string | undefined;
   const visit = (dir: string, isParent: boolean): void => {
@@ -107,6 +118,22 @@ function readMaven(app: string): SpringBuild {
     if (files.some((file) => file.path === path)) return;
     const text = read(dir);
     files.push({ path, text });
+    // Every value a name has here: which one counts can depend on a profile.
+    const define = (name: string, value: string | undefined): void => {
+      if (value !== undefined) properties.set(name, (properties.get(name) ?? new Set()).add(value));
+    };
+    for (const [, block = ''] of text.matchAll(/<properties>([\s\S]*?)<\/properties>/g)) {
+      for (const [, name = '', value = ''] of block.matchAll(/<([\w.-]+)>\s*([^<]*?)\s*<\/\1>/g)) {
+        define(name, value);
+      }
+    }
+    for (const name of ['groupId', 'artifactId']) {
+      for (const of of ['project', 'pom']) define(`${of}.${name}`, ownTag(text, name));
+      define(
+        `project.parent.${name}`,
+        tag(/<parent>([\s\S]*?)<\/parent>/.exec(text)?.[1] ?? '', name),
+      );
+    }
     const parent = /<parent>([\s\S]*?)<\/parent>/.exec(text)?.[1];
     if (parent !== undefined) {
       const name = tag(parent, 'artifactId') ?? '';
@@ -118,10 +145,19 @@ function readMaven(app: string): SpringBuild {
     const own = text.replace(/<(dependencyManagement|build|reporting)>[\s\S]*?<\/\1>/g, '');
     for (const [, block = ''] of own.matchAll(/<dependency>([\s\S]*?)<\/dependency>/g)) {
       if (tag(block, 'scope') === 'test') continue;
-      const found = { group: tag(block, 'groupId') ?? '', name: tag(block, 'artifactId') ?? '' };
-      dependencies.set(`${found.group}:${found.name}`, found);
-      const part = byName.get(found.name);
-      if (part !== undefined) visit(part, false);
+      const groups = filledIn(tag(block, 'groupId') ?? '', properties);
+      const names = filledIn(tag(block, 'artifactId') ?? '', properties);
+      if (groups.length === 0 || names.length === 0) {
+        unseen ??= `the dependency ${tag(block, 'groupId') ?? ''}:${tag(block, 'artifactId') ?? ''}`;
+      }
+      if (tag(block, 'scope') === 'system') unseen ??= `the library ${names[0] ?? ''}, a file,`;
+      for (const group of groups) {
+        for (const name of names) {
+          dependencies.set(`${group}:${name}`, { group, name });
+          const part = byName.get(name);
+          if (part !== undefined) visit(part, false);
+        }
+      }
     }
   };
   visit(app, false);
@@ -140,6 +176,24 @@ function readMaven(app: string): SpringBuild {
     ...(unseen === undefined ? {} : { unseen }),
     war: ownTag(text, 'packaging') === 'war',
   };
+}
+
+/** A value with Maven's `${names}` filled in: one for each value they can have, or none at all. */
+function filledIn(
+  text: string,
+  properties: ReadonlyMap<string, ReadonlySet<string>>,
+  depth = 0,
+): string[] {
+  const [whole, name = ''] = /\$\{([^}]*)\}/.exec(text) ?? [];
+  if (whole === undefined) return [text];
+  if (depth > 5) return [];
+  return [...(properties.get(name) ?? [])].flatMap((value) =>
+    filledIn(
+      text.replace(whole, () => value),
+      properties,
+      depth + 1,
+    ),
+  );
 }
 
 function parentByPath(dir: string, parent: string, name: string): string | undefined {
@@ -177,11 +231,10 @@ const NOT_IN_THE_APP =
   /^test|Test[A-Z]|Test$|^(developmentOnly|testAndDevelopmentOnly|annotationProcessor|kapt|ksp|checkstyle|spotbugs|pmd|errorprone|classpath|liquibaseRuntime|jooqGenerator|flywayMigration|asciidoctor\w*)$/;
 
 function readGradle(app: string): SpringBuild {
-  const root = [app, ...foldersAbove(app)].find((dir) =>
-    ['settings.gradle', 'settings.gradle.kts'].some((name) => existsSync(join(dir, name))),
-  );
+  const root = [app, ...foldersAbove(app)].find((dir) => gradleSettings(dir) !== undefined);
   const top = root ?? app;
-  const catalog = readCatalog(top);
+  const atTop = withoutComments(readText(join(top, gradleSettings(top) ?? 'settings.gradle')));
+  const { catalog, names: catalogs, unread } = readCatalogs(top, atTop);
   const files: { path: string; text: string }[] = [];
   const add = (path: string): string => {
     const known = files.find((file) => file.path === path);
@@ -195,30 +248,53 @@ function readGradle(app: string): SpringBuild {
     ...['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'].map((name) =>
       join(top, name),
     ),
-    ...['gradle', 'buildSrc', 'build-logic', 'buildLogic'].flatMap((name) =>
-      scriptsBelow(join(top, name)),
-    ),
   ].map(add);
+  // The builds that this one takes its own plugins from.
+  const included = [...atTop.matchAll(/\bincludeBuild\s*\(?\s*["']([^"']+)["']/g)].map(
+    ([, path = '']) => path,
+  );
+  const logic = [...new Set(['gradle', 'buildSrc', 'build-logic', 'buildLogic', ...included])]
+    .map((name) => join(top, name))
+    .flatMap((dir) => scriptsBelow(dir))
+    .map((path) => ({ path, text: add(path) }));
 
   const dependencies = new Map<string, Dependency>();
   // A part can be in another folder than its name says: project(":web").projectDir = file("apps/web").
   const moved = new Map(
     [
-      ...['settings.gradle', 'settings.gradle.kts']
-        .map((name) => withoutComments(readText(join(top, name))))
-        .join('\n')
-        .matchAll(
-          /project\(\s*["']:([^"']+)["']\s*\)\s*\.\s*projectDir\s*=\s*(?:new\s+File|file)\([^"'\n]*["']([^"'$]+)["']/gi,
-        ),
+      ...atTop.matchAll(
+        /project\(\s*["']:([^"']+)["']\s*\)\s*\.\s*projectDir\s*=\s*(?:new\s+File|file)\([^"'\n]*["'](?:\$\{?\w+\}?\/)?([^"'$]+)["']/gi,
+      ),
     ].map(([, name = '', path = '']) => [name, path.replace(/^\/+/, '')]),
   );
   const used = new Set<string>();
   const known = new Set<string>();
-  let unseen: string | undefined;
-  const take = (text: string, dir: string): void => {
+  let unseen = unread;
+  for (const path of included) {
+    if (!existsSync(join(top, path))) unseen ??= `the build ${path}`;
+  }
+  const fromCatalog = (alias: string, builds: boolean): void => {
+    const plain = plainAlias(alias);
+    if (/^(versions|plugins)\./.test(plain)) return;
+    const found = catalog.get(plain);
+    if (found === undefined && !builds) unseen ??= `the dependency ${alias} of a version catalog`;
+    for (const one of found ?? []) dependencies.set(`${one.group}:${one.name}`, one);
+  };
+  const accessor = new RegExp(String.raw`\b(?:${catalogs.join('|')})\.([a-zA-Z][\w.]*)`, 'g');
+  /** `builds` says it is a script that builds the build, whose own dependencies aren't the app's. */
+  const take = (text: string, dir: string, builds = false): void => {
+    for (const [, how = '', name] of text.matchAll(
+      /\bfind(Library|Bundle)\s*\(\s*(?:["']([\w.-]+)["'])?/g,
+    )) {
+      if (name === undefined) unseen ??= 'a dependency that a build script looks up';
+      else fromCatalog(how === 'Bundle' ? `bundles.${name}` : name, builds);
+    }
     for (const line of dependencyLines(text)) {
       const kind = /^\s*(?:add\(\s*)?["']?(\w+)/.exec(line)?.[1] ?? '';
       if (NOT_IN_THE_APP.test(kind)) continue;
+      if (!builds && unknownDependency(line, dir)) {
+        unseen ??= `the dependency in "${line.trim().slice(0, 80)}"`;
+      }
       for (const [, group = '', name = ''] of line.matchAll(
         /["']([\w.-]+):([\w.-]+)(?::[^"']*)?["']/g,
       )) {
@@ -231,10 +307,12 @@ function readGradle(app: string): SpringBuild {
         const [, group = '', name = ''] = map;
         dependencies.set(`${group}:${name}`, { group, name });
       }
-      for (const [, alias = ''] of line.matchAll(/\blibs\.([\w.]+)/g)) {
-        for (const found of catalog.get(plainAlias(alias)) ?? []) {
-          dependencies.set(`${found.group}:${found.name}`, found);
-        }
+      if (
+        /^\s*(\w*([iI]mplementation|[aA]pi|[cC]ompile|[rR]untime|Only)|["']\w+["']|add)\b/.test(
+          line,
+        )
+      ) {
+        for (const [, alias = ''] of line.matchAll(accessor)) fromCatalog(alias, builds);
       }
       for (const [, path = ''] of line.matchAll(
         /\bproject\(\s*(?:path\s*[:=]\s*)?["']:([^"']+)["']/g,
@@ -274,15 +352,19 @@ function readGradle(app: string): SpringBuild {
   };
   part(app, relative(top, app));
   for (const text of shared) take(text, top);
+  for (const { path, text } of logic) take(text, top, /(^|[/\\])build\.gradle(\.kts)?$/.test(path));
 
   const text = files.map((file) => file.text).join('\n');
   const group = /^\s*(?:project\.)?group\s*=?\s*["']([\w.-]+)["']/m.exec(text)?.[1];
   unseen ??= ownLibrary(group, [...dependencies.values()], known);
+  unseen ??= unknownPlugin(files, group, readPlugins(top));
   const own = add(join(app, buildFile(app) ?? 'build.gradle'));
+  const project = [...moved].find(([, path]) => join(top, path) === app)?.[0];
   return {
     tool: 'gradle',
     root: top,
     app,
+    ...(project === undefined ? {} : { project }),
     parts: [...used],
     dependencies: [...dependencies.values()],
     files,
@@ -302,6 +384,71 @@ function dependencyLines(text: string): string[] {
     .filter((line) => /^\s*(?:add\(\s*)?["']?\w+["']?\s*[(\s,]/.test(line));
 }
 
+/** A line that adds something to the app without saying what: a variable, or a file. */
+function unknownDependency(line: string, dir: string): boolean {
+  const [, rest = ''] =
+    /^\s*(?:add\(\s*)?["']?(?:\w*[iI]mplementation|\w*[aA]pi|(?:provided)?[cC]ompile|(?:provided)?[rR]untime|\w*(?:runtime|compile|Runtime|Compile)Only)["']?\s*[(\s,]\s*(.*)$/.exec(
+      line,
+    ) ?? [];
+  if (rest === '' || /^[{=.)]/.test(rest)) return false;
+  const files = /\b(?:files|fileTree)\b[^"']*["']([^"']+)["']/.exec(rest)?.[1];
+  if (files !== undefined) {
+    // Many builds have the line for a `libs` folder without having the folder.
+    const path = join(dir, files.replace(/\/\*.*$/, ''));
+    return /\.(jar|aar)$/.test(path) || listFiles(path).some((name) => name.endsWith('.jar'));
+  }
+  return !/["'][\w.-]+:[\w.-]+|\bgroup\s*[:=]\s*["'][\w.-]+["']|\bproject\s*\(|\bprojects\.|\bkotlin\s*\(|\b\w+\.[a-zA-Z][\w.]*|\b(gradleApi|localGroovy|gradleKotlinDsl|npm|sourceSets)\b/.test(
+    rest,
+  );
+}
+
+/** Plugins that everybody can look up, which bring no database of their own. */
+const PUBLIC_PLUGINS =
+  /^((java|java-library|application|war|ear|groovy|scala|kotlin|idea|eclipse(-wtp)?|jacoco(-report-aggregation)?|jvm-test-suite|checkstyle|pmd|codenarc|distribution|base|maven|maven-publish|ivy-publish|signing|project-report(s)?|build-dashboard|help-tasks|version-catalog|java-platform|java-test-fixtures|java-gradle-plugin|java-gradle-plugin|kotlin-\w+|groovy-gradle-plugin|visual-studio|antlr|test-report-aggregation|test-suite-base|jvm-toolchains|jib|docker|com\.jfrog\..*)$|(org\.(springframework|springdoc|jetbrains|graalvm|sonarqube|owasp|flywaydb|liquibase|jooq|openapi|hibernate|asciidoctor|cyclonedx|gradle|ajoberstar|jlleitschuh|barfuin|unbroken-dome|gretty|siouan|jreleaser|kordamp|beryx|javamodularity|checkerframework|ec4j|aspectj|nosphere|mapstruct|panteleyev|openrewrite|cadixdev|hidetake|akhikhl|zeroturnaround|kt3k|jmailen|javacc|xbib|moditect|gradlex)|io\.(spring|freefair|github|gitlab|openliberty|quarkus|micronaut|sentry|swagger|snyk|ebean|kotest|qameta|codearte|franzbecker|morethan|wusa|miret|deepmedia|objectbox|vacco|fuchs|toolebox|gatling)|com\.(google|diffplug|github|gorylenko|gradle|gradleup|netflix|bmuschko|palantir|autonomousapps|avast|vaadin|expediagroup|apollographql|moowork|adarshr|vanniktech|dorongold|jetbrains|heroku|commercehub|osacky|coditory|dipien|jaredsburrows|linkedin|microsoft|moesif|novoda|revolut|intershop|epages|intuit|squareup|patdouble|craigburke|eden|savvasdalkitsis|thinkimi|marcnuri|dorkbox|dynatrace|datadog|javiersc|ncorti|kncept|soundcloud|sourceallies|tngtech|terrafno|citi|rohanprabhu)|net\.(ltgt|researchgate|saliman|nemerosa|razvan|linguica|minecraftforge|serenity-bdd|swiftzer|saliman|bytebuddy)|me\.(champeau|qoomon|lucko)|info\.solidsoft|dev\.(detekt|monosoul|jacomet|vankka|schlaubi)|gg\.jte|de\.(undercouch|marcphilipp|mannodermaus|skuzzle|jansauer|jjohannes)|nu\.studer|nebula(-\w+)*|name\.remal|ca\.cutterslade|cz\.habarta|pl\.(allegro|droidsonroids)|se\.(patrikerdes|bjurr)|ru\.vyarus|fr\.brouillard|au\.com|be\.vbgn|gradle\.plugin|cn\.bestwu|one\.wabbit|codes\.jakob|it\.nicolasfarabegoli|tech\.(yanand|medivh)|es\.iti|app\.cash)(\.|$))/;
+
+/**
+ * A plugin of the company's own can add libraries and settings to the app. One that's in the
+ * repository was read with the other scripts.
+ */
+function unknownPlugin(
+  files: readonly { readonly path: string; readonly text: string }[],
+  group: string | undefined,
+  aliases: ReadonlyMap<string, string>,
+): string | undefined {
+  const here = new Set(
+    files.flatMap(({ path, text }) => [
+      basename(path).replace(/\.(gradle\.kts|gradle)$/, ''),
+      ...[...text.matchAll(/\bid\s*(?:=|\.set\s*\()\s*["']([\w.-]+)["']/g)].map(
+        ([, id = '']) => id,
+      ),
+      // gradlePlugin { plugins { register("shop.spring") { … } } }
+      ...[...text.matchAll(/\b(?:register|create)\s*\(\s*["']([\w.-]+)["']/g)].map(
+        ([, id = '']) => id,
+      ),
+    ]),
+  );
+  const own = (group ?? '').split('.').slice(0, 2).join('.');
+  for (const { text } of files) {
+    const ids = [
+      ...text.matchAll(/^[^\n=]*\bid\s*\(?\s*["']([\w.-]+)["']/gm),
+      ...text.matchAll(/\bapply\s*\(?\s*plugin\s*[:=]\s*["']([\w.-]+)["']/g),
+      ...text.matchAll(/\b(?:plugins|pluginManager)\s*\.\s*apply\s*\(\s*["']([\w.-]+)["']/g),
+    ].map(([, id = '']) => id);
+    for (const [, alias = ''] of text.matchAll(/\balias\s*\(?\s*\w+\.plugins\.([\w.]+)/g)) {
+      const id = aliases.get(plainAlias(alias));
+      if (id === undefined) return `the plugin ${alias} of a version catalog`;
+      ids.push(id);
+    }
+    for (const id of ids) {
+      if (here.has(id) || [...here].some((name) => id.endsWith(`.${name}`))) continue;
+      const company =
+        own.includes('.') && own !== 'org.springframework' && `${id}.`.startsWith(`${own}.`);
+      if (company || !PUBLIC_PLUGINS.test(id)) return `the Gradle plugin ${id}`;
+    }
+  }
+  return undefined;
+}
+
 function scriptsBelow(dir: string, depth = 0): string[] {
   if (depth > 6 || /[/\\](build|wrapper)$/.test(dir)) return [];
   return [
@@ -315,9 +462,55 @@ function scriptsBelow(dir: string, depth = 0): string[] {
   ];
 }
 
-/** gradle/libs.versions.toml: each alias (`spring.boot.starter.web`) and what it stands for. */
-function readCatalog(root: string): Map<string, Dependency[]> {
+/**
+ * The build's version catalogs: `libs` from gradle/libs.versions.toml, and those that the settings
+ * add from a file. One from a server can't be read, nor one that is written out in the settings.
+ */
+function readCatalogs(
+  root: string,
+  settings: string,
+): {
+  readonly catalog: ReadonlyMap<string, readonly Dependency[]>;
+  readonly names: readonly string[];
+  readonly unread?: string;
+} {
+  const catalog = readCatalog(join(root, 'gradle/libs.versions.toml'));
+  const names = ['libs'];
+  let unread: string | undefined;
+  const added = /\bversionCatalogs\s*\{([\s\S]*)/.exec(settings)?.[1] ?? '';
+  for (const [, given, name = given ?? '', inside = ''] of added.matchAll(
+    /(?:\b(?:create|register|named)\s*\(\s*["'](\w+)["']\s*\)|\b(\w+))\s*\{([^{}]*)/g,
+  )) {
+    if (!/\b(from|library|bundle)\s*\(?/.test(inside)) continue;
+    names.push(name);
+    const file = /\bfrom\s*\(?\s*(?:\w+\.)*files\s*\(\s*["']([^"'$]+)["']/.exec(inside)?.[1];
+    if (file === undefined || !existsSync(join(root, file))) {
+      unread ??= `the version catalog ${name}`;
+      continue;
+    }
+    for (const [alias, found] of readCatalog(join(root, file))) {
+      catalog.set(alias, [...(catalog.get(alias) ?? []), ...found]);
+    }
+  }
+  return { catalog, names, ...(unread === undefined ? {} : { unread }) };
+}
+
+/** The plugins of the version catalog: each alias and its id. */
+function readPlugins(root: string): Map<string, string> {
   const text = readText(join(root, 'gradle/libs.versions.toml')).replace(/^\s*#.*$/gm, '');
+  const section = /^\[plugins\]([\s\S]*?)(?=^\[|$(?![\s\S]))/m.exec(text)?.[1] ?? '';
+  return new Map(
+    [
+      ...section.matchAll(
+        /^\s*["']?([\w.-]+)["']?\s*=\s*(?:\{[^\n]*?\bid\s*=\s*)?["']([\w.-]+)[:"']/gm,
+      ),
+    ].map(([, alias = '', id = '']) => [plainAlias(alias), id]),
+  );
+}
+
+/** A version catalog: each alias (`spring.boot.starter.web`) and what it stands for. */
+function readCatalog(path: string): Map<string, Dependency[]> {
+  const text = readText(path).replace(/^\s*#.*$/gm, '');
   const found = new Map<string, Dependency[]>();
   const section = (name: string): string =>
     new RegExp(`^\\[${name}\\]([\\s\\S]*?)(?=^\\[|$(?![\\s\\S]))`, 'm').exec(text)?.[1] ?? '';

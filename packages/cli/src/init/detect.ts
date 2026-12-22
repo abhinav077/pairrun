@@ -13,7 +13,7 @@ import { parse } from 'yaml';
 import { isDirectory, isRecord, listDirs, listFiles, readText } from './files.js';
 import { isLaravel, laravelApp } from './laravel.js';
 import { isRails, railsApp } from './rails.js';
-import { isSpring, springApp } from './spring.js';
+import { isSpring, isSpringApp, springApp } from './spring.js';
 
 export type PackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun';
 
@@ -110,7 +110,9 @@ export function detectProject(dir: string): Detection {
     ? laravelApp(dir, allCompose, json && assetsBuild(dir, json), notes)
     : isRails(dir)
       ? railsApp(dir, allCompose, json && assetsInstall(dir, json), json, notes)
-      : isSpring(dir)
+      : // One in a folder below doesn't make a Next.js app in this one a Spring app.
+        isSpring(dir) &&
+          (isSpringApp(dir) || json === undefined || findFramework(json) === undefined)
         ? springApp(dir, allCompose, json !== undefined, notes)
         : undefined;
   // A Django app often has a package.json too, only to build its CSS or scripts.

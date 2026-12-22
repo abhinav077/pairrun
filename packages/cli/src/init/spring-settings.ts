@@ -3,12 +3,12 @@
  * `application.yml` and `.properties`, with those of every profile.
  */
 
-import { existsSync, statSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { basename, dirname, extname, join, relative } from 'node:path';
 
 import { parseAllDocuments } from 'yaml';
 
-import { isRecord, listDirs, listFiles, readText } from './files.js';
+import { isDirectory, isRecord, listDirs, listFiles, readText } from './files.js';
 
 export interface Setting {
   /** As Spring compares names: `spring.datasource.hikari.jdbcurl`, whatever the file wrote. */
@@ -28,19 +28,35 @@ export interface SpringSettings {
   readonly unread?: string;
 }
 
+/** The folders of a part that end up in the app. A build can take settings from those of code too. */
+const RESOURCES = ['resources', 'java', 'kotlin', 'groovy', 'scala', 'webapp/WEB-INF'].map(
+  (name) => `src/main/${name}`,
+);
+
+/** Files that code names (`@PropertySource`); `unread` when it names one that can't be followed. */
+export interface NamedInCode {
+  readonly locations: readonly string[];
+  readonly unread?: string;
+}
+
 /**
  * Spring's own files are `application*` and `bootstrap*`. The others count too: code can load any
  * of them, with the same names inside.
  */
-export function readSettings(app: string, parts: readonly string[], dir: string): SpringSettings {
+export function readSettings(
+  app: string,
+  parts: readonly string[],
+  dir: string,
+  named: NamedInCode = { locations: [] },
+): SpringSettings {
   const all: Setting[] = [];
-  let unread: string | undefined;
+  let unread = named.unread ?? linkedFolder([...parts, app, dir], dir);
   const folders = [
     // Lowest first: what the app has inside, then the folders it is started in.
     ...parts
       .filter((part) => part !== app)
-      .flatMap((part) => settingsFiles(join(part, 'src/main/resources'))),
-    ...settingsFiles(join(app, 'src/main/resources')),
+      .flatMap((part) => RESOURCES.flatMap((name) => settingsFiles(join(part, name)))),
+    ...RESOURCES.flatMap((name) => settingsFiles(join(app, name))),
     ...[...new Set([app, dir])].flatMap((folder) => [
       ...ownFiles(folder),
       ...ownFiles(join(folder, 'config')),
@@ -48,18 +64,18 @@ export function readSettings(app: string, parts: readonly string[], dir: string)
     ]),
   ];
   const seen = new Set<string>();
-  const read = (path: string, imported: boolean): void => {
+  const read = (path: string, imported: boolean, variant?: string): void => {
     if (seen.has(path)) return;
     seen.add(path);
     const file = relative(dir, path).split('\\').join('/');
     const spring = imported || /(^|\/)(application|bootstrap)[^/]*$/.test(file);
-    const inName = /(?:application|bootstrap)-([^/]+)\.\w+$/.exec(file)?.[1];
+    const inName = variant ?? /(?:application|bootstrap)-([^/]+)\.\w+$/.exec(file)?.[1];
     const text = readText(path);
     if ((text === '' && spring && statSync(path).size > 0) || path.endsWith('.xml')) {
       unread ??= file;
       return;
     }
-    const documents = path.endsWith('.properties') ? readProperties(text) : readYaml(text);
+    const documents = /\.ya?ml$/.test(path) ? readYaml(text) : readProperties(text);
     if (
       documents === undefined ||
       documents.some((one) => one.some(([key]) => /[@$#]/.test(key)))
@@ -78,6 +94,14 @@ export function readSettings(app: string, parts: readonly string[], dir: string)
       }
     }
   };
+  // The lowest of all: what is in a file that code names, any other file can change.
+  for (const location of named.locations) {
+    const found = (importedFiles(location, dir, parts, dir) ?? []).filter((path) =>
+      existsSync(path),
+    );
+    if (found.length === 0) unread ??= `the file ${location}, which code takes settings from,`;
+    for (const path of found) read(path, true);
+  }
   for (const path of folders) read(path, false);
   // The files that these name, and those that they name.
   // The list grows on the way.
@@ -85,10 +109,22 @@ export function readSettings(app: string, parts: readonly string[], dir: string)
     if (!IMPORT.test(key)) continue;
     for (const location of value.split(/[,;]/).map((one) => one.trim())) {
       if (location === '') continue;
-      const places = importedFiles(location, dirname(join(dir, file)), [...parts], dir);
+      const places = /\.(ya?ml|properties)$/.test(location)
+        ? importedFiles(location, dirname(join(dir, file)), parts, dir)
+        : undefined;
       if (places === undefined) unread ??= `what ${file} takes from another place (${key})`;
       // One that isn't there isn't in the copy that pairrun starts either.
-      for (const path of places ?? []) if (existsSync(path)) read(path, true);
+      for (const path of places ?? []) {
+        if (existsSync(path)) read(path, true);
+        // With the profile `prod` on, Spring reads conf/db-prod.yml next to conf/db.yml too.
+        const extension = extname(path);
+        const start = `${basename(path, extension)}-`;
+        for (const name of listFiles(dirname(path))) {
+          if (name.startsWith(start) && name.endsWith(extension)) {
+            read(join(dirname(path), name), true, name.slice(start.length, -extension.length));
+          }
+        }
+      }
     }
   }
   return { all, ...(unread === undefined ? {} : { unread }) };
@@ -97,8 +133,8 @@ export function readSettings(app: string, parts: readonly string[], dir: string)
 const IMPORT = /^spring\.config\.import(\[\d+\])?$/;
 
 /**
- * Where a location of `spring.config.import` can be in the repository; undefined for a server, a
- * folder, or a file outside it.
+ * Where a location of `spring.config.import` or `@PropertySource` can be in the repository;
+ * undefined for a server, or a file outside it.
  */
 function importedFiles(
   location: string,
@@ -107,21 +143,47 @@ function importedFiles(
   dir: string,
 ): string[] | undefined {
   const [, kind, path = ''] =
-    /^(?:optional:)?(?:(classpath\*?|file):)?((?:\.?\/)?[\w][\w./-]*\.(?:ya?ml|properties))$/.exec(
-      location,
-    ) ?? [];
+    /^(?:optional:)?(?:(classpath\*?|file):)?((?:\.?\/)?\w[\w./-]*)$/.exec(location) ?? [];
   if (path === '' || path.split('/').includes('..')) return undefined;
   if (kind === 'file') return path.startsWith('/') ? undefined : [join(dir, path)];
   return [
     ...(kind === undefined ? [join(beside, path)] : []),
-    ...parts.map((part) => join(part, 'src/main/resources', path)),
+    ...parts.flatMap((part) => RESOURCES.map((name) => join(part, name, path))),
   ];
 }
 
 const SETTINGS = /\.(ya?ml|properties)$/;
 
-/** Folders of pages, translations and database changes, which hold no settings. */
-const OTHER_FOLDERS = /^(static|public|templates|i18n|messages|locales?|db|META-INF|node_modules)$/;
+/** Folders of pages and translations, which hold no settings that Spring reads by itself. */
+const OTHER_FOLDERS = /^(static|public|templates|i18n|messages|locales?|node_modules)$/;
+
+/** A link to a folder: what is behind it, pairrun doesn't look at. */
+function linkedFolder(folders: readonly string[], dir: string): string | undefined {
+  const find = (at: string, depth: number): string | undefined => {
+    if (depth > 25) return undefined;
+    let entries;
+    try {
+      entries = readdirSync(at, { withFileTypes: true });
+    } catch {
+      return undefined;
+    }
+    for (const entry of entries) {
+      const path = join(at, entry.name);
+      if (entry.isSymbolicLink() && isDirectory(path)) return path;
+      if (!entry.isDirectory() || entry.name === 'node_modules') continue;
+      const found = find(path, depth + 1);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  for (const folder of new Set(folders)) {
+    const found = find(join(folder, 'src/main'), 0) ?? find(join(folder, 'config'), 0);
+    if (found !== undefined) {
+      return `the folder ${relative(dir, found).split('\\').join('/')}, a link to another one,`;
+    }
+  }
+  return undefined;
+}
 
 function settingsFiles(resources: string, depth = 0): string[] {
   if (depth > 4) return [];
@@ -143,9 +205,13 @@ function ownFiles(dir: string): string[] {
     .map((name) => join(dir, name));
 }
 
-/** `jdbc-url`, `jdbcUrl` and `JDBC_URL` are one name to Spring. */
+/** `jdbc-url`, `jdbcUrl` and `JDBC_URL` are one name to Spring, and `flyway[url]` is `flyway.url`. */
 export function plainKey(key: string): string {
-  return key.toLowerCase().replace(/[-_]/g, '');
+  return key
+    .toLowerCase()
+    .replace(/[-_]/g, '')
+    .replace(/\[([a-z][\w.]*)\]/g, '.$1')
+    .replace(/^\./, '');
 }
 
 type Document = [string, string][];

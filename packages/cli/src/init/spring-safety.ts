@@ -1,8 +1,8 @@
 /**
- * Whether a Spring Boot app surely stays away from every database pairrun didn't start
- * (spec §13 M35). An app changes its tables when it *starts* (Flyway, Liquibase, Hibernate,
- * schema.sql), so a wrong answer here could change or empty a real database. Everything is a no
- * until each way to another address is ruled out.
+ * Looks for ways a Spring Boot app could reach a database pairrun didn't start (spec §13 M35). An
+ * app changes its tables when it *starts* (Flyway, Liquibase, Hibernate, schema.sql), so missing one
+ * here could change or empty a real database. When in doubt the answer is a no. It is a search for
+ * the ways that are known, not a proof: code can always open a connection in some other way.
  */
 
 import { existsSync } from 'node:fs';
@@ -10,9 +10,13 @@ import { join, relative } from 'node:path';
 
 import { listDirs, listFiles, readText } from './files.js';
 import { readSource, sourceFilesOf, type Dependency, type SpringBuild } from './spring-build.js';
-import type { SpringSettings } from './spring-settings.js';
+import type { NamedInCode, SpringSettings } from './spring-settings.js';
 
-/** Settings with an address that pairrun can give a value of its own, next to the main one's. */
+/**
+ * Settings with an address of their own, next to the main one's. The start command always gives them
+ * pairrun's, whether or not a file names them: a variable wins over every file, so one that was
+ * missed can't lead away. Where the library isn't there, nothing reads them.
+ */
 export const ADDRESSES: Readonly<Record<string, string>> = {
   'spring.datasource.hikari.jdbcurl': 'SPRING_DATASOURCE_HIKARI_JDBCURL',
   'spring.flyway.url': 'SPRING_FLYWAY_URL',
@@ -81,6 +85,20 @@ const STORES: readonly (readonly [RegExp, string])[] = [
   [/amqp|rabbit/, 'RabbitMQ'],
   [/pulsar/, 'Pulsar'],
   [/activemq|artemis|starter-jms/, 'a message queue'],
+  [/qdrant|weaviate|milvus|chroma-?(db|store)|pinecone|typesense/, 'a vector database'],
+  [/^com\.azure:azure-(spring-data-)?cosmos/, 'Azure Cosmos DB'],
+  [/^com\.google\.firebase:/, 'Firebase'],
+  [/^com\.(datastax|scylladb)\./, 'Cassandra'],
+  [/arangodb/, 'ArangoDB'],
+  [/memcached|xmemcached|:simple-spring-memcached/, 'Memcached'],
+  [/meilisearch|algolia/, 'a search service'],
+  [/jetcd|etcd4j/, 'etcd'],
+  [/orientdb|janusgraph|aerospike|tarantool|hbase|ravendb|couchdb|dgraph/, 'another database'],
+  [
+    /^io\.(vertx|smallrye\.reactive):.*-(pg|mysql|mssql|oracle|db2|sql|jdbc)-client/,
+    'a database client of its own',
+  ],
+  [/spring-cloud-(starter-)?stream|rocketmq|jnats|nats-spring|mqtt/, 'a message queue'],
   [/eureka-client|consul-discovery|zookeeper-discovery|nacos-discovery/, 'a service registry'],
 ];
 
@@ -89,6 +107,10 @@ const OWN_CONNECTION = new RegExp(
   [
     String.raw`\b(DataSourceBuilder|HikariConfig|DriverManager|DriverManagerDataSource|SimpleDriverDataSource|SingleConnectionDataSource|BasicDataSource|DruidDataSource\w*|ComboPooledDataSource|JdbcConnectionPool|JdbcDataSource|AbstractRoutingDataSource|JndiDataSourceLookup|JndiObjectFactoryBean|InitialContext|ConnectionFactories|ConnectionFactoryBuilder|FluentConfiguration|SQLiteDataSource\w*|JdbcConnectionDetails|FlywayConnectionDetails|LiquibaseConnectionDetails)\b`,
     String.raw`\b(new\s+)?(PG|Pg|Mysql|MariaDb|Oracle|SQLServer|Hikari)\w*DataSource\s*\(`,
+    String.raw`[=({,]\s*(\w+\.)*DataSourceProperties\s*\(|\binitializeDataSourceBuilder\b`,
+    String.raw`\bFlywayConfigurationCustomizer\b|\.\s*dataSource\s*\(`,
+    String.raw`\b(LocalEntityManagerFactoryBean|setPersistenceXmlLocations?|setPersistenceUnitManager)\b`,
+    String.raw`["'.](jdbc|connection)\.(url|datasource)["']|\b(JAKARTA_|JPA_)?JDBC_URL\b|\bAvailableSettings\s*\.\s*(URL|DATASOURCE)\b`,
     String.raw`\bnew\s+(\w+\.)*(DataSourceProperties|LiquibaseProperties|FlywayProperties|StandardEnvironment|StandardServletEnvironment)\b`,
     // A method that returns one: a bean of the app's own.
     String.raw`\b\w*DataSource(Properties)?\s+\w+\s*\([^;{]*\)\s*(throws[\w\s,.]+)?\{`,
@@ -100,7 +122,7 @@ const OWN_CONNECTION = new RegExp(
 );
 /** Code that changes the settings before the app reads them. */
 const OWN_SETTINGS =
-  /\b(EnvironmentPostProcessor|ApplicationContextInitializer|PropertySourceLoader|PropertySourceLocator|ConfigDataLoader|ApplicationEnvironmentPreparedEvent|Dotenv\w*)\b|\bSystem\s*\.\s*(setProperty|setProperties|getProperties)\b|\.\s*(addFirst|addBefore|setEnvironment|setAddCommandLineProperties)\s*\(|\bgetPropertySources\b|["']--spring\.|@PropertySource\s*\([^)]*(?:file:|\$\{|https?:)|\bDataSourceProperties\b[\s\S]*\.\s*setUrl\s*\(|\.\s*(setJdbcUrl|setDataSourceUrl)\s*\(/;
+  /\b(EnvironmentPostProcessor|ApplicationContextInitializer|PropertySourceLoader|PropertySourceLocator|ConfigDataLoader|ApplicationEnvironmentPreparedEvent|Dotenv\w*)\b|\bSystem\s*\.\s*(setProperty|setProperties|getProperties)\b|\.\s*(addFirst|addBefore|setEnvironment|setAddCommandLineProperties)\s*\(|\bgetPropertySources\b|["']--\w[\w.-]*(=|["'])|\b(setDefaultProperties|setDefaultProperty|\w*PropertySourceFactory|(Map|Properties|Resource|SystemEnvironment|CommandLine|Composite)PropertySource|SpringApplicationJson\w*)\b|\bSpringApplicationBuilder\b[\s\S]*\.\s*(properties|environment|initializers|listeners)\s*\(|\b(DataSource|Flyway|Liquibase)Properties\b[\s\S]*(\.\s*setUrl\s*\(|\burl\s*=[^=])|["']spring\.(?!(security|mail|web|mvc)\.)[\w.-]*(url|uri|uris|host|import|location)["'=]|@ImportResource\s*\([^)]*(?:file:|\$\{|https?:)|\.\s*(setJdbcUrl|setDataSourceUrl|setDataSourceJNDI|setDataSourceClassName|setDataSourceProperties|addDataSourceProperty)\s*\(|\bjdbcUrl\s*=[^=]/;
 /** A program that works on databases, started by the app or its build. */
 const DATABASE_PROGRAM =
   /["'\s/](psql|pg_restore|pg_dump|createdb|dropdb|mysql|mysqladmin|mongosh?|redis-cli|sqlplus|flyway|liquibase)["'\s]/;
@@ -206,6 +228,45 @@ function otherFolder(text: string): string | undefined {
     );
 }
 
+/** The files that `@PropertySource` names: settings, read before any other. */
+export function propertySources(build: SpringBuild): NamedInCode {
+  const locations: string[] = [];
+  for (const path of build.parts.flatMap((part) => sourceFilesOf(part).files)) {
+    for (const [, inside = ''] of (readSource(path) ?? '').matchAll(
+      /@(?:[\w.]+\.)?PropertySource\s*\(((?:"(?:\\.|[^"\\])*"|[^)"])*)\)/g,
+    )) {
+      // Without the names of what isn't a file.
+      const rest = inside
+        .replace(/\b(name|encoding)\s*=\s*"[^"]*"|\bignoreResourceNotFound\s*=\s*\w+/g, '')
+        .replace(/\b(value\s*=|arrayOf\s*\()/g, '');
+      const found = [...rest.matchAll(/"([^"]*)"/g)].map(([, location = '']) => location);
+      const unread = 'what the code takes settings from (@PropertySource)';
+      if (/\w/.test(rest.replace(/"[^"]*"/g, '')) || found.length === 0) {
+        return { locations, unread };
+      }
+      for (const location of found) {
+        const file = /^(?:classpath:)?\/?([\w][\w./-]*)$/.exec(location)?.[1];
+        if (file === undefined || file.split('/').includes('..')) return { locations, unread };
+        locations.push(`classpath:${file}`);
+      }
+    }
+  }
+  return { locations: [...new Set(locations)] };
+}
+
+/** Other stores that the settings give an address: a dependency that isn't seen can bring one. */
+export function namedStores({ all }: SpringSettings): string[] {
+  const named = all.find(
+    ({ key, value }) => value !== '' && STORE_KEYS.test(key) && STORE_ADDRESS.test(key),
+  );
+  return named === undefined ? [] : [`what ${named.file} names in ${named.key}`];
+}
+
+const STORE_KEYS =
+  /^spring\.(data\.(?!web|jpa|jdbc|rest)|redis|mongodb|kafka|rabbitmq|cassandra|neo4j|couchbase|elasticsearch|opensearch|ldap|pulsar|artemis|activemq|influx|hazelcast|ai\.vectorstore|cloud\.stream|session\.redis)/;
+const STORE_ADDRESS =
+  /(url|uris?|hosts?|hostname|nodes|servers?|address(es)?|endpoints?|contactpoints|brokers?|connectionstring)(\[\d+\])?$/;
+
 function inSettings({ all, unread }: SpringSettings): string | undefined {
   if (unread !== undefined) return `${unread} can't be read without starting the app`;
   for (const { key, value, file } of all) {
@@ -237,6 +298,10 @@ function inSettings({ all, unread }: SpringSettings): string | undefined {
       return said(`sets ${key}`);
     }
     if (ADDRESS.test(value)) return said(`has another database's address (${key})`);
+    if (LINKED.test(value)) return said(`links the database to another one (${key})`);
+    if (/hibernate\.connection\.(datasource|providerclass)/.test(key)) {
+      return said(`sets ${key}, which can lead to another database`);
+    }
     if (
       /datasource|database|jdbc|flyway|liquibase|connection|persistence|\bdb\b/.test(key) &&
       /url$|uri$|host$|jndiname$|datasourceclassname$/.test(last)
@@ -265,7 +330,7 @@ function inCode(build: SpringBuild, dir: string): string | undefined {
         return `${shown(path)} runs a database program`;
       }
     }
-    const xml = xmlFiles(join(part, 'src/main/resources')).find((path) =>
+    const xml = xmlFiles(part).find((path) =>
       /\bDataSource\b|\bjdbc\b|<jee:jndi|ConnectionFactory\b/i.test(
         readText(path)
           .replace(/<!--[\s\S]*?-->/g, '')
@@ -299,11 +364,17 @@ function changeFiles(dir: string, depth = 0): string[] {
   ];
 }
 
-/** The XML files with beans or logging in them. Mappers and database changes are elsewhere. */
-function xmlFiles(resources: string): string[] {
-  return ['', 'META-INF', 'config', 'spring'].flatMap((folder) =>
-    listFiles(join(resources, folder))
-      .filter((name) => name.endsWith('.xml'))
-      .map((name) => join(resources, folder, name)),
-  );
+/** The XML files with beans or logging in them, wherever they are. Mappers and database changes are elsewhere. */
+function xmlFiles(part: string): string[] {
+  const resources = join(part, 'src/main/resources');
+  return [
+    ...['', 'META-INF', 'config', 'spring'].flatMap((folder) =>
+      listFiles(join(resources, folder))
+        .filter((name) => name.endsWith('.xml'))
+        .map((name) => join(resources, folder, name)),
+    ),
+    ...changeFiles(join(part, 'src/main')).filter(
+      (path) => path.endsWith('.xml') && /<(\w+:)?beans\b/.test(readText(path)),
+    ),
+  ];
 }

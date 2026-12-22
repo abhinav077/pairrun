@@ -6,7 +6,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { parse } from 'yaml';
+import { isAlias, isMap, isScalar, isSeq, type Node, parseDocument } from 'yaml';
 
 import { type ComposeInfo, composeServices, HEALTH_PATHS, type OtherStack } from './detect.js';
 import { isRecord, listFiles, readText, readTextUpTo } from './files.js';
@@ -112,7 +112,7 @@ export function railsApp(
   }
   const tracing = tracingFile(dir);
   const openTelemetry = [...gems.names.keys()].some((name) => name.startsWith('opentelemetry-'));
-  databaseNotes(dir, database, notes);
+  databaseNotes(dir, database, inCompose, notes);
   credentialNotes(dir, settings, notes);
   if (!inCompose) {
     gemNotes(dir, has, settings, notes);
@@ -140,11 +140,21 @@ export function railsApp(
     ...(settings.includes('RAILS_LOG_TO_STDOUT') ? ['RAILS_LOG_TO_STDOUT=true'] : []),
   ].join(' ');
   // tracing.rb sends the queries already; OpenTelemetry's gems would send each one again.
-  const oneTracer = tracing && openTelemetry ? 'OTEL_SDK_DISABLED=true ' : '';
-  const more = database.others.map((other) => `${other} `).join('');
+  const oneTracer = tracing && openTelemetry ? 'OTEL_TRACES_EXPORTER=none ' : '';
+  const more = [
+    // First, since it's env's own option. Rails would use these addresses instead of the SQLite file.
+    ...(database.unset.length > 0
+      ? [`env ${database.unset.map((name) => `-u ${name}`).join(' ')}`]
+      : []),
+    ...database.others,
+  ]
+    .map((part) => `${part} `)
+    .join('');
+  const schema = ['db/schema.rb', 'db/structure.sql'].some((path) => existsSync(join(dir, path)));
   const tables = old
-    ? // Before 7.1, db:prepare leaves the seeds out when the database is there already.
-      `DISABLE_DATABASE_ENVIRONMENT_CHECK=1 ${rails} ${database.others.length > 0 ? 'db:create ' : ''}db:schema:load db:seed`
+    ? // Before 7.1, db:prepare leaves the seeds out when the database is there already. Without
+      // DISABLE_DATABASE_ENVIRONMENT_CHECK: a new database passes Rails' check, a live one doesn't.
+      `${rails} ${database.others.length > 0 ? 'db:create ' : ''}${schema ? 'db:schema:load' : 'db:migrate'} db:seed`
     : `${rails} db:prepare`;
 
   // Without a lock file only the gems the Gemfile names are known, not what those bring along.
@@ -175,6 +185,7 @@ export function railsApp(
       ...(database.kind === 'postgresql'
         ? { postgres: { urlEnv: database.urlEnv, ...(tracing ? { fromSpans: true } : {}) } }
         : {}),
+      ...(database.foreign === undefined ? {} : { foreignDatabase: true }),
       ...(health === undefined ? {} : { health }),
     },
     compose: usable,
@@ -284,10 +295,12 @@ interface Database {
   readonly urlEnv: string;
   /** `CACHE_DATABASE_URL="…"` for each database next to the main one (Solid Cache's, a replica). */
   readonly others: readonly string[];
+  /** Variables that would lead Rails away from the app's SQLite file, when a shell has them. */
+  readonly unset: readonly string[];
   /** The example to copy when config/database.yml isn't committed. */
   readonly example?: string;
-  /** config/database.yml has settings, but none for production. */
-  readonly noProduction: boolean;
+  /** Why the app may use a database that isn't pairrun's; undefined when it can't. */
+  readonly foreign?: string;
 }
 
 const KINDS: Readonly<Record<string, Kind>> = {
@@ -305,7 +318,8 @@ const KINDS: Readonly<Record<string, Kind>> = {
 };
 
 function findDatabase(dir: string, gems: ReadonlyMap<string, string>): Database {
-  const example = existsSync(join(dir, 'config/database.yml'))
+  const committed = existsSync(join(dir, 'config/database.yml'));
+  const example = committed
     ? undefined
     : [
         ...['example', 'sample', 'dist', 'default', 'template'].flatMap((word) => [
@@ -314,9 +328,8 @@ function findDatabase(dir: string, gems: ReadonlyMap<string, string>): Database 
         ]),
       ].find((path) => existsSync(join(dir, path)));
   const text = readText(join(dir, example ?? 'config/database.yml'));
-  const { document, code } = parseErbYaml(text);
-  const production = document['production'];
-  const main = isRecord(production) ? mainAndOthers(production) : undefined;
+  const { document, code, readable } = parseErbYaml(text);
+  const main = production(document);
 
   const adapters = (value: unknown): Kind[] => {
     const written = typeof value === 'string' ? expand(value, code) : '';
@@ -346,66 +359,196 @@ function findDatabase(dir: string, gems: ReadonlyMap<string, string>): Database 
     kind = only.size === 1 ? ([...only][0] ?? 'unknown') : 'unknown';
   }
 
-  // Rails takes `<NAME>_DATABASE_URL` for each connection, and DATABASE_URL for the one called
-  // primary, except where the file has a `url:` of its own.
-  const addressOf = (name: string, config: Readonly<Record<string, unknown>>): string => {
-    const own = typeof config['url'] === 'string' ? envNames(expand(config['url'], code)) : [];
-    if (own.length > 0) return own.includes('DATABASE_URL') ? 'DATABASE_URL' : (own[0] ?? '');
-    return name === 'primary' ? 'DATABASE_URL' : `${name.toUpperCase()}_DATABASE_URL`;
-  };
-  const urlEnv = main === undefined ? 'DATABASE_URL' : addressOf(main.name, main.config);
-  const others =
-    kind !== 'postgresql'
-      ? []
-      : (main?.others ?? []).flatMap(([name, config]) => {
-          const variable = addressOf(name, config);
-          if (variable === urlEnv || kindOf(config) !== 'postgresql') return [];
-          const replica = config['replica'] === true ? '' : `_${name}`;
-          return [`${variable}="\${${urlEnv}}${replica}"`];
-        });
-  return {
+  const urlEnv = main === undefined ? 'DATABASE_URL' : addressEnv(main.name, main.config, code);
+  const others = new Map<string, string>();
+  const found = {
     kind,
-    urlEnv,
-    others,
+    urlEnv: urlEnv ?? 'DATABASE_URL',
     ...(example === undefined ? {} : { example }),
-    noProduction: main === undefined && Object.keys(document).length > 0,
   };
+  /** The first thing that lets the app reach a database pairrun didn't start. */
+  const foreign = (): string | undefined => {
+    if (kind !== 'postgresql' && kind !== 'sqlite') {
+      return 'pairrun starts only Postgres with plain commands';
+    }
+    if (!readable) return "config/database.yml can't be read without running its Ruby";
+    const other = otherConnection(dir, text, found.urlEnv);
+    if (other !== undefined) return other;
+    if (kind === 'sqlite' && main === undefined) return 'there are no settings for production';
+    for (const [name, config] of main?.all ?? []) {
+      const its = kindOf(config);
+      const isMain = name === main?.name;
+      // A file in the checkout, which is pairrun's own copy of the app.
+      if (its === 'sqlite' && isOwnFile(config, code)) continue;
+      if (
+        kind === 'sqlite' ||
+        (its !== 'postgresql' && (its !== 'unknown' || config['adapter'] !== undefined) && !isMain)
+      ) {
+        return `the database "${name}" isn't Postgres or a SQLite file in the app's folder`;
+      }
+      const variable = addressEnv(name, config, code);
+      if (variable === undefined) {
+        return `config/database.yml sets the address of "${name}" itself, and Rails then ignores the one pairrun gives it`;
+      }
+      if (isMain || variable === urlEnv || others.has(variable)) continue;
+      const replica = config['replica'] === true ? '' : `_${name}`;
+      others.set(variable, `${variable}="\${${found.urlEnv}}${replica}"`);
+    }
+    return undefined;
+  };
+  const reason = foreign();
+  return {
+    ...found,
+    others: [...others.values()],
+    unset:
+      kind === 'sqlite'
+        ? [
+            'DATABASE_URL',
+            ...(main?.all ?? [])
+              .map(([name]) => `${name.toUpperCase()}_DATABASE_URL`)
+              .filter((name) => /^\w+$/.test(name)),
+          ]
+        : [],
+    ...(reason === undefined ? {} : { foreign: reason }),
+  };
+}
+
+/** Another way into the database than config/database.yml's production settings. */
+function otherConnection(dir: string, databaseYml: string, urlEnv: string): string | undefined {
+  const places = [
+    ...['application', 'boot', 'environment', 'puma', 'environments/production'].map(
+      (name) => `config/${name}.rb`,
+    ),
+    ...findRuby(dir, 'config/initializers'),
+    ...findRuby(dir, 'app/models'),
+    ...findRuby(dir, 'db/seeds'),
+    'db/seeds.rb',
+  ];
+  // Its own file of addresses, one that wins over the variable, or a connection made by hand. One
+  // with no address, with a name from database.yml, or with pairrun's variable is fine.
+  const own =
+    /\bdatabase_configuration\b|\bpaths(?:\.add\b|\[)[\s(]*['"]config\/database['"]|\bDotenv\.overload\b|\boverwrite:\s*true|\bENV\[['"]\w*DATABASE_URL['"]\]\s*=(?![=~])/;
+  const byHand = new RegExp(
+    `\\bestablish_connection\\b(?![ \\t]*(?:$|\\)|if\\b|unless\\b|[;}]|\\(?\\s*(?::\\w|\\)|ENV(?:\\.fetch\\(|\\[)['"]${urlEnv}['"][)\\]]+[ \\t]*$)))`,
+    'm',
+  );
+  if (own.test(databaseYml)) return 'config/database.yml changes the address itself';
+  const place = places.find((path) => {
+    const ruby = withoutComments(readText(join(dir, path)));
+    return own.test(ruby) || byHand.test(ruby);
+  });
+  return place === undefined ? undefined : `${place} connects to a database in its own way`;
+}
+
+/**
+ * The variable that surely decides a connection's address. Rails takes `<NAME>_DATABASE_URL` for
+ * each one, and DATABASE_URL for the one called primary; whatever host, user or password the file
+ * has gives way. But one with a `url:` of its own, even an empty one, never sees those.
+ */
+function addressEnv(name: string, config: Settings, code: readonly string[]): string | undefined {
+  // It wins over the host in any address.
+  if (config['hostaddr'] !== undefined) return undefined;
+  if ('url' in config) {
+    const index = /^ERB(\d+)_$/.exec(typeof config['url'] === 'string' ? config['url'] : '')?.[1];
+    return index === undefined ? undefined : firstVariable(code[Number(index)] ?? '');
+  }
+  if (name === 'primary') return 'DATABASE_URL';
+  return /^\w+$/.test(name) ? `${name.toUpperCase()}_DATABASE_URL` : undefined;
+}
+
+/**
+ * The X in `ENV["X"]`, `ENV.fetch("X", …)` and `ENV["X"] || …`: what follows doesn't count once X
+ * is set. Nothing for any other Ruby, where something else could win.
+ */
+function firstVariable(ruby: string): string | undefined {
+  const text = `"[^"\\\\#]*"|'[^'\\\\]*'`;
+  const env = `ENV\\[(?:${text})\\]|ENV\\.fetch\\((?:${text})\\)`;
+  const secret = `Rails\\.application\\.credentials(?:&?\\.\\w+|\\[:\\w+\\]|\\([:\\w, ]*\\))*`;
+  const other = `(?:${text}|nil|${env}|${secret})`;
+  const match = new RegExp(
+    `^\\s*ENV(?:\\[\\s*['"](\\w+)['"]\\s*\\](?:\\.presence)?|\\.fetch\\(\\s*['"](\\w+)['"]\\s*(?:,\\s*${other}\\s*)?\\)(?:\\s*\\{\\s*${other}?\\s*\\})?)(?:\\s*\\|\\|\\s*${other})*\\s*$`,
+  ).exec(ruby);
+  return match?.[1] ?? match?.[2];
+}
+
+/** A SQLite file in the app's folder: no `url:`, no variable, no way out of the folder. */
+function isOwnFile(config: Settings, code: readonly string[]): boolean {
+  const file = typeof config['database'] === 'string' ? config['database'] : '';
+  const path = file.replace(/ERB(\d+)_/g, (_, index: string) =>
+    code[Number(index)]?.trim() === 'Rails.env' ? 'production' : '//',
+  );
+  return !('url' in config) && /^\w[\w.-]*(\/\w[\w.-]*)*$/.test(path);
 }
 
 type Settings = Readonly<Record<string, unknown>>;
 
-/** One environment's connection, or its several: the first (or `primary`) is the app's own. */
-function mainAndOthers(environment: Settings): {
-  readonly name: string;
-  readonly config: Settings;
-  readonly others: readonly (readonly [string, Settings])[];
-} {
-  const several = Object.entries(environment).filter((entry): entry is [string, Settings] =>
-    isRecord(entry[1]),
-  );
-  if (several.length === 0 || several.length < Object.keys(environment).length) {
-    return { name: 'primary', config: environment, others: [] };
-  }
-  const [name, config] = several.find(([key]) => key === 'primary') ??
-    several[0] ?? ['primary', {}];
-  return { name, config, others: several.filter(([key]) => key !== name) };
+/**
+ * Production's connections, as Rails puts them together (with what's under `shared:`). The app's own
+ * is the one called primary, or else the first. Undefined with no settings for production.
+ */
+function production(document: Settings):
+  | {
+      readonly name: string;
+      readonly config: Settings;
+      readonly all: readonly (readonly [string, Settings])[];
+    }
+  | undefined {
+  if (!('production' in document)) return undefined;
+  const written = document['production'];
+  const shared = isRecord(document['shared']) ? document['shared'] : {};
+  // `production: <%= ENV["X"] %>` is an address by itself.
+  const settings: Settings = isRecord(written) ? written : { url: written };
+  const parts = Object.entries(settings);
+  const several = parts.filter((entry): entry is [string, Settings] => isRecord(entry[1]));
+  const all =
+    several.length === parts.length
+      ? several.map(([name, config]): [string, Settings] => [name, { ...shared, ...config }])
+      : [['primary', { ...shared, ...settings }] as [string, Settings]];
+  const main = all.find(([name]) => name === 'primary') ?? all[0];
+  return main === undefined ? undefined : { name: main[0], config: main[1], all };
 }
 
 /**
  * A YAML file with Ruby in it (`<%= ENV["X"] %>`), without running the Ruby: each piece becomes a
- * word (`ERB0`), and `expand` puts its text back.
+ * word (`ERB0_`), and `expand` puts its text back. Not `readable` when Ruby decides which lines of
+ * the file count.
  */
-function parseErbYaml(text: string): { document: Settings; code: readonly string[] } {
+function parseErbYaml(text: string): {
+  readonly document: Settings;
+  readonly code: readonly string[];
+  readonly readable: boolean;
+} {
   const code: string[] = [];
   const plain = text
     .replace(/^[ \t]*#.*$/gm, '')
     .replace(/<%(?!=)[\s\S]*?%>/g, '')
     .replace(/<%=([\s\S]*?)-?%>/g, (_, ruby: string) => `ERB${String(code.push(ruby) - 1)}_`);
-  try {
-    const document: unknown = parse(plain, { merge: true, uniqueKeys: false, logLevel: 'silent' });
-    return { document: isRecord(document) ? document : {}, code };
-  } catch {
-    return { document: {}, code };
+  const choices = /<%-?\s*(?:end\b|\}|else\b|elsif\b|when\b|in\b)/.test(text);
+  const parsed = parseDocument(plain, { uniqueKeys: false, logLevel: 'silent' });
+  const document = parsed.errors.length > 0 ? null : asRuby(parsed.contents);
+  return {
+    document: isRecord(document) ? document : {},
+    code,
+    readable: !choices && (isRecord(document) || (document === null && parsed.errors.length === 0)),
+  };
+
+  /** Merges `<<` as Ruby does: in the order of the lines, so a later one wins over a key above it. */
+  function asRuby(node: unknown, seen = new Map<Node, unknown>()): unknown {
+    const target = isAlias(node) ? node.resolve(parsed) : node;
+    if (isScalar(target)) return target.value;
+    if (isSeq(target)) return target.items.map((item) => asRuby(item, seen));
+    if (!isMap(target)) return null;
+    if (seen.has(target)) return seen.get(target);
+    const map: Record<string, unknown> = {};
+    seen.set(target, map);
+    for (const { key, value } of target.items) {
+      const name = String(isScalar(key) ? key.value : key);
+      const its = asRuby(value, seen);
+      if (name !== '<<') map[name] = its;
+      else
+        for (const part of Array.isArray(its) ? its.toReversed() : [its]) Object.assign(map, part);
+    }
+    return map;
   }
 }
 
@@ -413,18 +556,21 @@ function expand(value: string, code: readonly string[]): string {
   return value.replace(/ERB(\d+)_/g, (_, index: string) => code[Number(index)] ?? '');
 }
 
-/** The variables a piece of Ruby reads: `ENV["X"]`, `ENV.fetch("X", …)`. */
-function envNames(ruby: string): string[] {
-  return [...ruby.matchAll(/\bENV(?:\.fetch\(|\[)\s*['"](\w+)['"]/g)].map((m) => m[1] ?? '');
-}
-
-function databaseNotes(dir: string, database: Database, notes: string[]): void {
+function databaseNotes(dir: string, database: Database, inCompose: boolean, notes: string[]): void {
+  if (
+    database.foreign !== undefined &&
+    !inCompose &&
+    ['postgresql', 'sqlite'].includes(database.kind)
+  ) {
+    const fix =
+      database.kind === 'sqlite'
+        ? "make every database in config/database.yml's production settings a file in the app's folder"
+        : 'make production read its address from a variable (url: <%= ENV["DATABASE_URL"] %>, or no url: at all)';
+    notes.push(
+      `Rails: pairrun can't be sure the app uses a database of its own, not a real one: ${database.foreign}. Before you run pairrun, ${fix}, because app.start would use the real one too (guide/rails.md)`,
+    );
+  }
   if (database.kind === 'postgresql') {
-    if (database.noProduction) {
-      notes.push(
-        'Rails: config/database.yml has no production settings. Rails then takes the address pairrun gives it (DATABASE_URL); if the app reads its database from somewhere else, set that at the start of app.start and app.seed',
-      );
-    }
     const schema = withoutComments(readTextUpTo(join(dir, 'db/schema.rb'), 2_000_000));
     const sql = readTextUpTo(join(dir, 'db/structure.sql'), 10_000_000);
     const extensions = [

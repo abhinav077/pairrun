@@ -49,6 +49,7 @@ const APP = {
   'config/environments/production.rb':
     'Rails.application.configure do\n  # config.force_ssl = true\nend\n',
   'config/database.yml': POSTGRES,
+  'db/schema.rb': 'ActiveRecord::Schema.define(version: 1) do\nend\n',
   'config/routes.rb':
     'Rails.application.routes.draw do\n  get "up" => "rails/health#show", as: :rails_health_check\nend\n',
 };
@@ -183,9 +184,13 @@ describe('Rails (§13 M34)', () => {
         'config.public_file_server.enabled = ENV["RAILS_SERVE_STATIC_FILES"].present?\nif ENV["RAILS_LOG_TO_STDOUT"].present?\n',
     });
     const settings = `${PRODUCTION} RAILS_SERVE_STATIC_FILES=true RAILS_LOG_TO_STDOUT=true`;
-    expect(old.migrate).toBe(
-      `${settings} DISABLE_DATABASE_ENVIRONMENT_CHECK=1 bin/rails db:schema:load db:seed`,
-    );
+    expect(old.migrate).toBe(`${settings} bin/rails db:schema:load db:seed`);
+    // An app without either file has only its migrations.
+    const bare = app({
+      'Gemfile.lock': lock('rails 7.0.8', 'pg', 'puma'),
+      'db/schema.rb': undefined,
+    });
+    expect(bare.migrate).toBe(`${PRODUCTION} bin/rails db:migrate db:seed`);
     expect(old.start).toBe(`${settings} bin/rails server -b 127.0.0.1 -p $PORT`);
   });
 
@@ -243,7 +248,8 @@ production:
     const url = (value: string): unknown =>
       yml(`production:\n  adapter: postgresql\n  url: <%= ${value} %>\n`).postgres;
     expect(url("ENV['MAIN_URL']")).toEqual({ urlEnv: 'MAIN_URL' });
-    expect(url('ENV.fetch("NEW_URL", ENV["DATABASE_URL"])')).toEqual({ urlEnv: 'DATABASE_URL' });
+    // The first one: a shell that has it would win over DATABASE_URL.
+    expect(url('ENV.fetch("NEW_URL", ENV["DATABASE_URL"])')).toEqual({ urlEnv: 'NEW_URL' });
     // Settings that hold a list aren't databases.
     const variables = `production:\n  adapter: <%= ENV["ADAPTER"] || "postgresql" %>\n  variables:\n    statement_timeout: <%= 1 %>\n`;
     expect(yml(variables).postgres).toEqual({ urlEnv: 'DATABASE_URL' });
@@ -252,13 +258,112 @@ production:
     );
     const none = yml('development:\n  adapter: postgresql\n# production:\n');
     expect(none.postgres).toEqual({ urlEnv: 'DATABASE_URL' });
-    expect(notes(none)).toContain('no production settings');
     // Twice the same key, as some files have.
     expect(
       yml(
         'a: &a\n  adapter: postgresql\nb: &b\n  pool: 5\nproduction:\n  <<: *a\n  <<: *b\n  database: x\n',
       ).postgres,
     ).toEqual({ urlEnv: 'DATABASE_URL' });
+  });
+
+  // Each is production's settings, on top of `adapter: postgresql`.
+  it.each([
+    ['nothing', '', 'DATABASE_URL'],
+    [
+      'a fixed host and user, password from a variable',
+      '  host: db.example.com\n  username: app\n  password: <%= ENV["PW"] %>',
+      'DATABASE_URL',
+    ],
+    [
+      'host from credentials',
+      '  host: <%= Rails.application.credentials.db_host %>',
+      'DATABASE_URL',
+    ],
+    ['a fixed hostaddr', '  hostaddr: 10.0.0.5', undefined],
+    ['a fixed url', '  url: postgres://u:p@db.example.com/live', undefined],
+    ['an empty url', '  url:', undefined],
+    ['url from credentials', '  url: <%= Rails.application.credentials.db_url %>', undefined],
+    [
+      'credentials before the variable',
+      '  url: <%= Rails.application.credentials.db_url || ENV["DATABASE_URL"] %>',
+      undefined,
+    ],
+    [
+      'credentials after the variable',
+      "  url: <%= ENV['DATABASE_URL'].presence || Rails.application.credentials.dig(:db, :url) %>",
+      'DATABASE_URL',
+    ],
+    ['a fallback', '  url: <%= ENV.fetch("DB", "postgres://db.example.com/live") %>', 'DB'],
+    ['a fallback block', '  url: <%= ENV.fetch("DB") { "postgres://x/live" } %>', 'DB'],
+    ['a fallback after ||', "  url: \"<%= ENV['DB'] || 'postgres://x/live' %>\"", 'DB'],
+    ['two variables', '  url: <%= ENV["A_URL"] || ENV["DATABASE_URL"] %>', 'A_URL'],
+    ['a changed variable', '  url: <%= ENV["DB"].sub("a", "b") %>', undefined],
+    ['a condition', '  url: <%= ENV["DB"] ? "postgres://x/live" : ENV["B"] %>', undefined],
+    ['a condition after ||', '  url: <%= ENV["DB"] || ENV["B"] ? "a" : "b" %>', undefined],
+    ['a variable in a fixed url', '  url: postgres://u:<%= ENV["PW"] %>@x/live', undefined],
+    ['other Ruby', '  url: <%= Shop::Settings.database %>', undefined],
+    ['a merge below the variable', '  url: <%= ENV["DB"] %>\n  <<: *live', undefined],
+    ['a merge above the variable', '  <<: *live\n  url: <%= ENV["DB"] %>', 'DB'],
+  ])('writes a seed only for a database that is surely its own: %s', async (_, lines, urlEnv) => {
+    const yml = `live: &live\n  url: postgres://db.example.com/live\nproduction:\n  adapter: postgresql\n${lines}\n`;
+    const text = { 'config/database.yml': yml };
+    expect(app(text).foreignDatabase).toBe(urlEnv === undefined ? true : undefined);
+    const setup = await guess(files(text));
+    if (urlEnv === undefined) {
+      expect(setup.config.app).not.toHaveProperty('seed');
+      expect(setup.text).toContain('# no app.seed:');
+      expect(notes(app(text))).toContain('app.start would use the real one too');
+    } else {
+      expect(setup.text).toMatch(/^ {2}seed: .*db:prepare/m);
+      expect(setup.config.app.database).toMatchObject({ urlEnv });
+    }
+  });
+
+  it.each([
+    ['its own fixed url', '    url: postgres://db.example.com/cache'],
+    ['another kind', '    adapter: mysql2'],
+    ['a SQLite file elsewhere', '    adapter: sqlite3\n    database: /var/data/x.sqlite3'],
+    ['a SQLite file above', '    adapter: sqlite3\n    database: ../x.sqlite3'],
+  ])('writes no seed when one of several databases is not its own: %s', (_, lines) => {
+    const base = 'production:\n  primary:\n    adapter: postgresql\n  cache:\n';
+    const found = app({ 'config/database.yml': `${base}${lines}\n` });
+    expect(found.foreignDatabase).toBe(true);
+    expect(notes(found)).toContain('"cache"');
+  });
+
+  it.each([
+    ['production: postgres://db.example.com/live\n', true],
+    ['production: <%= ENV["DATABASE_URL"] %>\n', undefined],
+    ['production:\n  database: x\nshared:\n  url: postgres://db.example.com/live\n', true],
+    ['<% if live? %>\nproduction:\n  adapter: postgresql\n<% end %>\n', true],
+    ['<%= File.read("x.yml") %>\n', true],
+    ['production:\n  adapter: mysql2\n', true],
+    ['production:\n  adapter: sqlite3\n  database: storage/<%= Rails.env %>.sqlite3\n', undefined],
+    ['production:\n  adapter: sqlite3\n  database: <%= ENV["FILE"] %>\n', true],
+    ['production:\n  adapter: sqlite3\n  url: sqlite3:/data/live\n', true],
+    ['development:\n  adapter: postgresql\n', undefined],
+    ['development:\n  adapter: sqlite3\n', true],
+    [undefined, undefined],
+  ])('knows whose database this is: %j', (yml, foreign) => {
+    expect(app({ 'config/database.yml': yml }).foreignDatabase).toBe(foreign);
+  });
+
+  it('writes no seed when Ruby code connects in its own way', () => {
+    const foreign = (path: string, ruby: string): unknown => app({ [path]: ruby }).foreignDatabase;
+    const model = 'app/models/legacy.rb';
+    expect(foreign(model, 'establish_connection "postgres://db.example.com/live"')).toBe(true);
+    expect(foreign(model, 'establish_connection(ENV["LEGACY_URL"])')).toBe(true);
+    expect(foreign(model, 'establish_connection(ENV["DATABASE_URL"])')).toBeUndefined();
+    expect(foreign(model, 'establish_connection :legacy')).toBeUndefined();
+    expect(foreign(model, '# establish_connection "postgres://x/live"')).toBeUndefined();
+    const puma = 'on_worker_boot do\n  ActiveRecord::Base.establish_connection\nend\n';
+    expect(foreign('config/puma.rb', puma)).toBeUndefined();
+    const url = 'config/initializers/url.rb';
+    expect(foreign(url, 'ENV["DATABASE_URL"] = "postgres://x/live"')).toBe(true);
+    expect(foreign(url, 'ENV["DATABASE_URL"] ||= "postgres://x/live"')).toBeUndefined();
+    expect(foreign('config/boot.rb', 'Dotenv.overload(".env.production")')).toBe(true);
+    const own = `${APP['config/application.rb']}def config.database_configuration = Settings.db\n`;
+    expect(foreign('config/application.rb', own)).toBe(true);
   });
 
   it('copies the example of config/database.yml before the gems, which may depend on it', () => {
@@ -276,7 +381,9 @@ production:
     const of = (adapter: string): Detection =>
       app({ 'config/database.yml': `production:\n  adapter: ${adapter}\n  database: x\n` });
     expect(of('sqlite3')).not.toHaveProperty('postgres');
-    expect(of('sqlite3').migrate).toBe(`${PRODUCTION} bin/rails db:prepare`);
+    expect(of('sqlite3').migrate).toBe(
+      `env -u DATABASE_URL -u PRIMARY_DATABASE_URL ${PRODUCTION} bin/rails db:prepare`,
+    );
     expect(notes(of('sqlite3'))).toContain('the app uses SQLite');
     expect(notes(of('mysql2'))).toContain('the app uses MySQL');
     expect(notes(of('trilogy'))).toContain('the app uses MySQL');
@@ -292,6 +399,7 @@ production:
 
   it('says what the tables need: psql, and extensions the image does not have', () => {
     const sql = app({
+      'db/schema.rb': undefined,
       'db/structure.sql': 'CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\n',
     });
     expect(notes(sql)).toContain('db/structure.sql');
@@ -357,9 +465,9 @@ production:
     expect(notes(app())).toContain("copy the guide's tracing.rb");
     const gems = { 'Gemfile.lock': lock(...RAILS, 'opentelemetry-sdk') };
     expect(notes(app(gems))).toContain("OpenTelemetry's gems don't say");
-    expect(app(gems).start).not.toContain('OTEL_SDK_DISABLED');
+    expect(app(gems).start).not.toContain('OTEL_TRACES_EXPORTER');
     // Both would send each query twice.
-    expect(app({ ...gems, ...tracing }).start).toMatch(/^OTEL_SDK_DISABLED=true RAILS_ENV=/);
+    expect(app({ ...gems, ...tracing }).start).toMatch(/^OTEL_TRACES_EXPORTER=none RAILS_ENV=/);
   });
 
   it('never takes a Compose file for development as the app', () => {

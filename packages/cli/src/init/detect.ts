@@ -12,6 +12,7 @@ import { parse } from 'yaml';
 
 import { isDirectory, isRecord, listDirs, listFiles, readText } from './files.js';
 import { isLaravel, laravelApp } from './laravel.js';
+import { isRails, railsApp } from './rails.js';
 
 export type PackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun';
 
@@ -72,7 +73,7 @@ export interface Detection {
     readonly testIdAttribute?: string;
   };
   readonly lhci?: LhciInfo;
-  /** Things worth saying that don't change the answers, like "found a Gemfile". */
+  /** Things worth saying that don't change the answers. */
   readonly notes: readonly string[];
 }
 
@@ -89,13 +90,15 @@ export function detectProject(dir: string): Detection {
   const notes: string[] = [];
   const json = readJson(join(dir, 'package.json'));
   const allCompose = findCompose(dir);
-  // A Laravel app's package.json only builds its CSS and scripts (spec §13 M33).
-  const laravel = isLaravel(dir)
+  // A Laravel or Rails app's package.json only builds its CSS and scripts (spec §13 M33, M34).
+  const whole = isLaravel(dir)
     ? laravelApp(dir, allCompose, json && assetsBuild(dir, json), notes)
-    : undefined;
+    : isRails(dir)
+      ? railsApp(dir, allCompose, json && assetsInstall(dir, json), json, notes)
+      : undefined;
   // A Django app often has a package.json too, only to build its CSS or scripts.
   const assetsOnly = json !== undefined && isDjangoWithAssets(dir, json);
-  const pkg = assetsOnly || laravel !== undefined ? undefined : json;
+  const pkg = assetsOnly || whole !== undefined ? undefined : json;
   if (assetsOnly) {
     notes.push(
       'Django: package.json looks like it only builds CSS or scripts. If your pages need them, add its install and build commands to app.build',
@@ -107,13 +110,13 @@ export function detectProject(dir: string): Detection {
     pkg === undefined || packageManager === undefined
       ? {}
       : nodeCommands(dir, pkg, packageManager, framework, notes);
-  const other = laravel?.stack ?? (pkg === undefined ? otherStacks(dir, notes) : {});
-  const compose = laravel?.compose ?? allCompose;
+  const other = whole?.stack ?? (pkg === undefined ? otherStacks(dir, notes) : {});
+  const compose = whole?.compose ?? allCompose;
   const playwright = findPlaywright(dir);
   const lhci = findLhci(dir);
-  const health = laravel === undefined ? (other.health ?? findHealthPath(dir)) : other.health;
+  const health = whole === undefined ? (other.health ?? findHealthPath(dir)) : other.health;
   const postgres = pkg === undefined ? other.postgres : findPostgres(dir, pkg);
-  const envExample = (laravel?.envExample ?? exampleVariables(dir)).filter(
+  const envExample = (whole?.envExample ?? exampleVariables(dir)).filter(
     (name) => name !== postgres?.urlEnv,
   );
   return {
@@ -246,6 +249,30 @@ function installCommand(pm: PackageManager, pkg: PackageJson, lock?: string): st
   return `npx --yes ${pinned(pm, pkg, lock)} install --frozen-lockfile`;
 }
 
+/**
+ * Installs a Rails app's npm packages, for its assets:precompile to use (spec §13 M34). That calls
+ * the package manager by its name, so one that GitHub's machines don't have is put on PATH.
+ */
+function assetsInstall(dir: string, pkg: PackageJson): string {
+  const pm = findPackageManager(dir, pkg);
+  const locked = LOCK_FILES.some((name) => existsSync(join(dir, name)));
+  if (pm === 'npm') return locked ? 'npm ci' : 'npm install';
+  const frozen = locked ? ' --frozen-lockfile' : '';
+  let tool: string;
+  let install = `${pm} install${frozen}`;
+  if (pm === 'yarn') {
+    // The machines' Yarn is version 1. Newer ones have another lock file, and another package name.
+    const version = /^yarn@([\d.]+)/.exec(pkg.packageManager ?? '')?.[1];
+    const berry = readStart(join(dir, 'yarn.lock')).includes('__metadata:');
+    if (version === undefined ? !berry : version.startsWith('1.')) return install;
+    tool = `@yarnpkg/cli-dist@${version ?? '4'}`;
+    install = `yarn install${locked ? ' --immutable' : ''}`;
+  } else {
+    tool = pinned(pm, pkg, pm === 'pnpm' ? pnpmLockVersion(dir) : undefined);
+  }
+  return `npm install --no-save --prefix tmp/pairrun-tools ${tool} && export PATH="$PWD/tmp/pairrun-tools/node_modules/.bin:$PATH" && ${install}`;
+}
+
 /** Installs and builds a server app's CSS and scripts (Vite, or Laravel Mix); undefined with no build. */
 function assetsBuild(dir: string, pkg: PackageJson): string | undefined {
   const script = ['build', 'production', 'prod'].find((name) => pkg.scripts?.[name] !== undefined);
@@ -314,6 +341,9 @@ const DEV_SERVERS: readonly RegExp[] = [
   /\bmanage\.py\s+runserver\b/,
   // Its PHP workers leave the process group pairrun measures, pauses and stops.
   /\bartisan\s+(serve|dev)\b|\boctane:start\b.*--watch\b/,
+  // `rails server` alone is development mode; with RAILS_ENV or -e it's what they say.
+  /^(?!.*(?:\b(?:RAILS|RACK)_ENV=|\s-e|--environment)[ =]?(?![ =]|dev)).*\brails\s+s(?:erver)?\b/s,
+  /\b(?:RAILS|RACK)_ENV=dev|\bbin\/dev(?![\w-])/,
   /\bflask\s+run\b.*--debug|\bFLASK_DEBUG=1\b/,
 ];
 
@@ -327,15 +357,6 @@ export type OtherStack = Pick<
 >;
 
 function otherStacks(dir: string, notes: string[]): OtherStack {
-  if (existsSync(join(dir, 'Gemfile')) && existsSync(join(dir, 'config.ru'))) {
-    notes.push(
-      'Found a Rails app: app.start runs it in production mode; it may need SECRET_KEY_BASE (add it to app.secrets)',
-    );
-    return {
-      framework: 'Rails',
-      start: 'bundle exec rails server -e production -b 127.0.0.1 -p $PORT',
-    };
-  }
   if (existsSync(join(dir, 'manage.py'))) return djangoApp(dir, notes);
   return {};
 }
@@ -561,7 +582,7 @@ function readCompose(dir: string, file: string): ComposeInfo | undefined {
   const prebuilt: string[] = [];
   for (const [name, service] of services) {
     const image = typeof service.image === 'string' ? service.image : '';
-    if (/(^|\/)postgres(:|$)|postgis/.test(image)) {
+    if (/(^|\/)postgres(:|$)|postgis|pgvector|timescaledb/.test(image)) {
       postgres.push(name);
     } else if (service.build !== undefined) {
       const port = containerPort(service);
@@ -696,8 +717,6 @@ function findHealthPath(dir: string): string | undefined {
     }
     if (candidates.some((file) => existsSync(file))) return path;
   }
-  // Rails 7.1+ apps get GET /up from the generator.
-  if (/["']up["']\s*(=>|to:)/.test(readText(join(dir, 'config/routes.rb')))) return '/up';
   // Anything else: a quoted route in the server code, like app.get('/healthz', …).
   const quoted = new RegExp(`['"\`](${HEALTH_PATHS.join('|')})['"\`]`);
   for (const file of sourceFiles(dir)) {

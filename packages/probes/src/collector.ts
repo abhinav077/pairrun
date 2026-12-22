@@ -15,6 +15,7 @@ import {
 } from './network-recorder.js';
 import type { RunQueries, RunServerCalls } from './queries.js';
 import { pageScript, REPORT_BINDING, type PageMetricReport } from './page-script.js';
+import type { HandlerTime } from './spans.js';
 
 export type CollectableRequest = RecordableRequest;
 /** The parts of a Playwright `BrowserContext` the collector uses. */
@@ -53,6 +54,8 @@ export interface RunMetrics {
   readonly queries?: RunQueries;
   /** The server's outgoing calls of each step (spec §13 D6e), from spans. */
   readonly serverCalls?: RunServerCalls;
+  /** How long the app's request handlers took, from its own spans (spec §13 D6g). */
+  readonly handlers?: readonly HandlerTime[];
   /** What spans the run had (D6f): set when the side had a receiver. */
   readonly spans?: SpanSummary;
 }

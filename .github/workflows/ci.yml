@@ -1896,3 +1896,95 @@ jobs:
           compgen -G "$DIR/machine-1/diagnostics/*.png" > /dev/null
           grep -q 'data:image/png;base64' "$DIR/pairrun-report.html"
           test -f "$RUNNER_TEMP/pairrun-report/report.json"
+
+  # M29 (A11): two more back ends. Express counts its queries in Postgres's log and Django in its
+  # own OpenTelemetry spans; in both, a planted N+1 and a planted slow handler must be found with
+  # their file and line (the slow one through the CPU profile, and the view's span).
+  stacks:
+    name: more stacks (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: express-library
+            plant: node plant.js
+            file: server.js
+            database: N+1 queries
+            how: profile
+          - app: django-tasks
+            plant: python3 plant.py
+            file: tasks/views.py
+            database: N+1 queries (Postgres)
+            how: handler
+    env:
+      APP: examples/${{ matrix.app }}
+      FILE: examples/${{ matrix.app }}/${{ matrix.file }}
+      HOW: ${{ matrix.how }}
+      LABEL: ${{ matrix.database }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Plant the N+1 and the slow handler, each on a branch
+        env:
+          PLANT: ${{ matrix.plant }}
+        run: |
+          here=$(git rev-parse HEAD)
+          for name in n-plus-one slow-handler; do
+            git switch --quiet --create "$name" "$here"
+            (cd "$APP" && $PLANT "$name")
+            git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message "Plant $name"
+          done
+          git switch --quiet --detach "$here"
+      - name: The N+1 is found, with its line
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr n-plus-one --config "$APP/pairrun.yml" \
+            --quick --pairs 2 --out "$RUNNER_TEMP/n1" --json > n1.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          cat "$RUNNER_TEMP"/n1/*/comment.md
+          [ "$code" -eq 1 ]
+          jq --exit-status --arg file "$FILE" '
+            [.findings[] | select(.verdict == "regression")] | length == 1
+            and .[0].type == "query-n-plus-one" and .[0].flow == "list"
+            and .[0].cause.file == $file and .[0].cause.how == "stack"
+          ' n1.json
+          grep -F "$LABEL" "$RUNNER_TEMP"/n1/*/comment.md
+      - name: The slow handler is found, with its line
+        run: |
+          set +e
+          pnpm --silent pairrun compare --base HEAD --pr slow-handler --config "$APP/pairrun.yml" \
+            --pairs 10 --no-memory --out "$RUNNER_TEMP/slow" --json > slow.json
+          code=$?
+          set -e
+          echo "pairrun exited with $code"
+          cat "$RUNNER_TEMP"/slow/*/comment.md
+          [ "$code" -eq 1 ]
+          jq --exit-status --arg file "$FILE" --arg how "$HOW" '
+            any(.results[]; .metric == "LCP" and .flow == "list" and .verdict == "regression"
+              and .cause.file == $file and .cause.how == $how)
+            and any(.results[]; .metric == "Server CPU" and .flow == "list" and .cause.file == $file)
+            and all(.results[]; .flow == "list" or .verdict != "regression")
+          ' slow.json
+          grep -F '🐢 **list**' "$RUNNER_TEMP"/slow/*/comment.md
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          { pgrep --list-full --full '[g]unicorn|[n]ode server.js' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]

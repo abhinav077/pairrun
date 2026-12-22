@@ -1,0 +1,9 @@
+{% extends "base.html" %} {% block title %}{{ project.name }}{% endblock %} {% block main %}
+<h1>{{ project.name }}</h1>
+<p>{{ project.team.name }}</p>
+<ul>
+  {% for task in tasks %}
+  <li>{{ task.title }}{% if task.done %} (done){% endif %}</li>
+  {% endfor %}
+</ul>
+{% endblock %}

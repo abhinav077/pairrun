@@ -8,6 +8,7 @@ export default defineConfig(
   {
     ignores: [
       '**/dist/',
+      '**/.venv/',
       '.npm-package/',
       '**/coverage/',
       '**/*.tsbuildinfo',
@@ -22,7 +23,11 @@ export default defineConfig(
   {
     languageOptions: {
       parserOptions: {
-        projectService: { allowDefaultProject: ['vitest.config.ts', 'examples/*/*.ts'] },
+        projectService: {
+          allowDefaultProject: ['vitest.config.ts', 'examples/*/*.ts'],
+          // The examples' flows: a dozen small files, so the default limit of 8 is too low.
+          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 20,
+        },
         tsconfigRootDir: import.meta.dirname,
       },
     },

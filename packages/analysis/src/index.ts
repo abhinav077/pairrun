@@ -98,6 +98,7 @@ export {
   type MemorySampleRun,
   type MemorySamples,
 } from './memory.js';
+export { slowerHandlers, type SlowerHandler } from './handlers.js';
 export {
   compareCpu,
   compareLeaks,

@@ -1,0 +1,21 @@
+# The library's database, for plain commands:
+#
+#   docker compose -f docker-compose.db.yml up -d
+#   DATABASE_URL=postgres://library:library@localhost:5434/library npm run seed
+name: pairrun-express-library
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: library
+      POSTGRES_PASSWORD: library
+      POSTGRES_DB: library
+    ports:
+      # Only this machine can reach it: the password is in this file.
+      - '127.0.0.1:5434:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U library -d library']
+      interval: 2s
+      timeout: 5s
+      retries: 30

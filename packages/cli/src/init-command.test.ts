@@ -153,6 +153,71 @@ describe('pairrun init', () => {
     expect(whole?.postgres).toEqual(['db']);
   });
 
+  it('reads the Express and Django examples (M29)', () => {
+    const library = detectProject(join(ROOT, 'examples/express-library'));
+    expect(library).toMatchObject({
+      framework: 'Express',
+      build: 'npm ci',
+      start: 'npm start',
+      seed: 'npm run seed',
+      health: '/healthz',
+      postgres: { urlEnv: 'DATABASE_URL' },
+    });
+    const tasks = detectProject(join(ROOT, 'examples/django-tasks'));
+    expect(tasks).toMatchObject({
+      framework: 'Django',
+      build: 'python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt',
+      start: '.venv/bin/python -m gunicorn config.wsgi --bind 127.0.0.1:$PORT',
+      migrate: '.venv/bin/python manage.py migrate --noinput',
+      seed: '.venv/bin/python manage.py seed',
+      health: '/healthz',
+      postgres: { urlEnv: 'DATABASE_URL' },
+    });
+    expect(tasks.notes).toEqual([expect.stringContaining('ALLOWED_HOSTS')]);
+  });
+
+  it('sets up a Django app without asking (M29)', async () => {
+    const dir = repo({
+      'manage.py': "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shop.settings')\n",
+      'requirements.txt': 'Django>=5\ngunicorn\npsycopg2-binary\n',
+      'shop/settings/base.py':
+        "WSGI_APPLICATION = 'shop.wsgi.application'\nSTATIC_ROOT = BASE_DIR / 'static'\nDATABASES = {'default': env.db('POSTGRES_URL')}\nurl = os.environ['POSTGRES_URL']\n",
+      'shop/urls.py': "urlpatterns = [path('health/', health)]\n",
+      'docker-compose.db.yml': 'services:\n  db:\n    image: postgres:17\n',
+    });
+    const { code, out } = await init(dir);
+    expect(code, out).toBe(0);
+    const yaml = read(dir, 'pairrun.yml');
+    expect(yaml).toContain(
+      '  build: python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt && .venv/bin/python manage.py collectstatic --noinput',
+    );
+    expect(yaml).toContain(
+      '  start: .venv/bin/python -m gunicorn shop.wsgi --bind 127.0.0.1:$PORT',
+    );
+    expect(yaml).toContain('  ready: /health/');
+    expect(yaml).toContain('  seed: .venv/bin/python manage.py migrate --noinput');
+    expect(yaml).toContain('url_env: POSTGRES_URL');
+    expect(out).toContain('guide/django.md');
+  });
+
+  it("falls back to Django's own server, and says what that means", () => {
+    const files = {
+      'manage.py': "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'blog.settings')\n",
+      'blog/settings.py': '',
+    };
+    const plain = detectProject(repo({ ...files, 'pyproject.toml': '', 'uv.lock': '' }));
+    expect(plain.build).toBe('pipx run uv sync --frozen --no-dev');
+    expect(plain.start).toBe('.venv/bin/python manage.py runserver --noreload 127.0.0.1:$PORT');
+    expect(isDevServer(plain.start ?? '')).toBe(true);
+    expect(plain.notes[0]).toContain('development server');
+    expect(plain).not.toHaveProperty('postgres');
+    const poetry = detectProject(
+      repo({ ...files, 'pyproject.toml': 'gunicorn', 'poetry.lock': '' }),
+    );
+    expect(poetry.build).toContain('pipx run poetry install');
+    expect(poetry.start).toContain('-m gunicorn blog.wsgi ');
+  });
+
   it('never overwrites with --yes, and asks otherwise', async () => {
     const dir = repo({ ...NEXT_APP, 'pairrun.yml': 'mine\n' });
     await init(dir);

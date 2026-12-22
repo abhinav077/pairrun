@@ -1113,6 +1113,46 @@ describe('causes and diagnostics (M9)', () => {
     ]);
   });
 
+  it('gives times with the same cause one line, and names the slower handler (D6g)', () => {
+    const cause = {
+      file: 'tasks/views.py',
+      line: 25,
+      label: 'likely',
+      how: 'handler',
+      seen: { file: 'tasks/views.py', line: 7 },
+    } as const;
+    const handlers = [
+      {
+        route: 'GET /',
+        fn: 'project_list',
+        file: 'tasks/views.py',
+        line: 7,
+        base: 9.2,
+        pr: 74.4,
+      },
+      { route: 'GET /projects/{id}', base: 5, pr: 20 },
+    ];
+    const text = formatComment(
+      analysisWith({
+        outcome: 'regression',
+        results: [
+          lcp({ flow: 'list', cause, handlers }),
+          lcp({ flow: 'list', metric: 'TTFB', verdict: 'warning', cause, handlers }),
+          lcp({ flow: 'account', metric: 'TTFB', verdict: 'warning', cause }),
+        ],
+      }),
+      commits,
+    ).split('\n');
+    expect(text.filter((line) => line.startsWith('📍'))).toEqual([
+      '📍 **list** · LCP +1,000% (+300 ms) (+900% … +1,100%), TTFB → `tasks/views.py:25` *(likely)*, near line 7',
+      expect.stringContaining('📍 **account** · TTFB'),
+    ]);
+    expect(text.filter((line) => line.startsWith('🐢'))).toEqual([
+      '🐢 **list** · slower on the server: `GET /` (`project_list`, `tasks/views.py:7`) 9 ms → 74 ms',
+      '🐢 **list** · slower on the server: `GET /projects/{id}` 5 ms → 20 ms',
+    ]);
+  });
+
   it('names the package bump a cause stands for (F10)', () => {
     const analysis = analysisWith({
       outcome: 'regression',

@@ -336,14 +336,15 @@ runs:
         key: pairrun-result-${{ steps.refs.outputs.pr-sha }}-${{ steps.refs.outputs.merge-base }}-${{ steps.refs.outputs.config-key }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
           pairrun-result-${{ steps.refs.outputs.pr-sha }}-${{ steps.refs.outputs.merge-base }}-${{ steps.refs.outputs.config-key }}-
-    # F7h: the builds of the commits a bisection of this PR measured before.
+    # F7h: the builds of the commits a bisection of this PR measured before. Another Ruby or Java
+    # (M34, M35) can build other files; other apps have neither, and keep their keys.
     - if: inputs.cache == 'true' && inputs.bisect == 'true' && steps.refs.outputs.urls != 'true' && inputs.mode != 'combine'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/pairrun-action/builds/commit-*.tar
-        key: pairrun-commit-builds-${{ runner.os }}-${{ github.event.pull_request.number || steps.refs.outputs.pr }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: pairrun-commit-builds-${{ runner.os }}-${{ github.event.pull_request.number || steps.refs.outputs.pr }}${{ steps.ruby.outputs.key }}${{ steps.java.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
-          pairrun-commit-builds-${{ runner.os }}-${{ github.event.pull_request.number || steps.refs.outputs.pr }}-
+          pairrun-commit-builds-${{ runner.os }}-${{ github.event.pull_request.number || steps.refs.outputs.pr }}${{ steps.ruby.outputs.key }}${{ steps.java.outputs.key }}-
 
     # pairrun itself: the npm release that matches this Action's version (about a
     # minute faster than building), or this checkout built from source when that
@@ -487,7 +488,7 @@ runs:
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/pairrun-action/builds/commit-*.tar
-        key: pairrun-commit-builds-${{ runner.os }}-${{ github.event.pull_request.number || steps.refs.outputs.pr }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: pairrun-commit-builds-${{ runner.os }}-${{ github.event.pull_request.number || steps.refs.outputs.pr }}${{ steps.ruby.outputs.key }}${{ steps.java.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
 
     # I4: one artifact with everything; no login state is ever saved to disk.
     - if: ${{ !cancelled() && steps.compare.outputs.result-dir != '' }}

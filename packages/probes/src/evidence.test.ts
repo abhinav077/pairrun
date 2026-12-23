@@ -281,7 +281,13 @@ describe('EvidenceRecorder', () => {
     recorder.recordScreenshot('home', '/out/home.png');
     recorder.endStep();
     recorder.recordLcp({ timeOrigin: 2, selector: 'img.late' });
+    recorder.startStep('open');
     recorder.recordLcp({ timeOrigin: 1, selector: 'main > img.hero', url: `${APP}/hero.png` });
+    recorder.endStep();
+    // A script's scroll in a later step brings in something larger: not the page's LCP.
+    recorder.startStep('scroll');
+    recorder.recordLcp({ timeOrigin: 1, selector: 'img.far-below' });
+    recorder.endStep();
     session.fire('Runtime.exceptionThrown', {
       exceptionDetails: {
         text: 'Uncaught',

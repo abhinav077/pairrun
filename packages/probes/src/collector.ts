@@ -98,6 +98,12 @@ export class RunCollector {
     if (!this.#loadSteps.has(report.timeOrigin)) {
       this.#loadSteps.set(report.timeOrigin, this.network.currentStep);
     }
+    if (
+      report.name === 'LCP' &&
+      afterLoadStep(this.#loadSteps.get(report.timeOrigin), this.network.currentStep)
+    ) {
+      return;
+    }
     this.#reports.push(report);
   }
 
@@ -123,6 +129,15 @@ export class RunCollector {
       ...(loadStep === undefined ? {} : { loadStep }),
     };
   }
+}
+
+/**
+ * Whether a later step than the one that loaded the page is running. The browser ends a page's LCP
+ * at the first click or key, but not when a script scrolls: something further down could then become
+ * the page's "largest" long after it loaded.
+ */
+export function afterLoadStep(loadStep: string | undefined, step: string): boolean {
+  return loadStep !== undefined && loadStep !== '' && step !== '' && step !== loadStep;
 }
 
 function isReport(value: unknown): value is PageMetricReport {

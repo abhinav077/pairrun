@@ -22,7 +22,11 @@ const TEST_KEY = 'pairrun-test-key-only-not-secret';
  * file turns that off, and the list of allowed hosts, in pairrun's own copy of the app only. The
  * name makes it the last initializer, after those that fill the list.
  */
-const PLAIN_HTTP = `echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = false; c.hosts.clear }' > config/initializers/zz_pairrun.rb`;
+/**
+ * Turns off what keeps an app from working on http://localhost. Rails sends no session cookie at all
+ * over http when it is marked secure, so a login would never work.
+ */
+const PLAIN_HTTP = `echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = c.session_options[:secure] = false; c.hosts.clear }' > config/initializers/zz_pairrun.rb`;
 
 /** Gems whose assets:precompile makes the CSS and scripts. */
 const ASSETS = [
@@ -102,12 +106,14 @@ export function railsApp(
       `Rails: db/seeds.rb makes random data, so base and the PR would get different rows. Add srand(1)${fakes ? ' and Faker::Config.random = Random.new(1)' : ''} at its top`,
     );
   }
-  const secure = /\bforce_ssl\s*=(?!=)|\bassume_ssl\s*=(?!=)|\bconfig\.hosts\b/.test(settings);
+  const secure =
+    /\bforce_ssl\s*=(?!=)|\bassume_ssl\s*=(?!=)|\bconfig\.hosts\b/.test(settings) ||
+    /\bsession_store\b[^\n]*(?:,\s*\n[^\n]*)*\bsecure(?::|\s*=>)(?!\s*false\b)/.test(settings);
   if (secure) {
     notes.push(
       inCompose
-        ? "Rails: the app asks for HTTPS or for certain host names, and pairrun opens it on http://localhost. Make config.force_ssl, config.assume_ssl and config.hosts depend on a variable that your Compose file sets, or the pages won't open (guide/rails.md)"
-        : "Rails: the app asks for HTTPS or for certain host names, and pairrun opens it on http://localhost. So app.build writes config/initializers/zz_pairrun.rb, which turns both off, in pairrun's own copy of the app only",
+        ? "Rails: the app asks for HTTPS or for certain host names, and pairrun opens it on http://localhost. Make config.force_ssl, config.assume_ssl, config.hosts and a secure session cookie depend on a variable that your Compose file sets, or the pages won't open (guide/rails.md)"
+        : "Rails: the app asks for HTTPS or for certain host names, and pairrun opens it on http://localhost. So app.build writes config/initializers/zz_pairrun.rb, which turns that off, in pairrun's own copy of the app only",
     );
   }
   const tracing = tracingFile(dir);

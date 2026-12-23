@@ -24,10 +24,10 @@ app:
 - **`RAILS_ENV=production`**: in development mode Rails reloads code and checks files on every request, which your users never get.
 - **`SECRET_KEY_BASE`** is a test value, the same on both sides. If the app reads its credentials to start, add a secret `RAILS_MASTER_KEY` on GitHub and put its name under `app.secrets`.
 - **`vendor/bundle`** keeps each side's gems in its own copy of the app. Add `/vendor/bundle` and `/.bundle` to `.gitignore`.
-- **HTTPS:** many Rails apps send every visitor to `https://` in production (`config.force_ssl`), and some answer only to certain host names (`config.hosts`). pairrun opens the app on `http://localhost`. When your settings mention either, `init` adds this to `app.build`, which turns them off in pairrun's own copy of the app and nowhere else:
+- **HTTPS:** many Rails apps send every visitor to `https://` in production (`config.force_ssl`), some answer only to certain host names (`config.hosts`), and some mark the session cookie `secure`, which Rails then doesn't send over `http://`, so a login never works. pairrun opens the app on `http://localhost`. When your settings mention any of these, `init` adds this to `app.build`, which turns them off in pairrun's own copy of the app and nowhere else:
 
   ```bash
-  echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = false; c.hosts.clear }' > config/initializers/zz_pairrun.rb
+  echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = c.session_options[:secure] = false; c.hosts.clear }' > config/initializers/zz_pairrun.rb
   ```
 
 - **`db:prepare`** makes the tables and, in an empty database, runs `db/seeds.rb`. Before Rails 7.1 it leaves the seeds out, so `init` writes `db:schema:load db:seed` for those.
@@ -72,7 +72,7 @@ Query plans and slower queries (`EXPLAIN`) come from Postgres's log, so they're 
 
 ## Docker Compose
 
-The `Dockerfile` that `rails new` writes works with pairrun: use a Compose file that builds it, with Postgres as a second service. It sets `RAILS_ENV=production` and listens on port 80. Make `force_ssl` and `config.hosts` depend on a variable you set there, since `app.build` isn't used with Compose:
+The `Dockerfile` that `rails new` writes works with pairrun: use a Compose file that builds it, with Postgres as a second service. It sets `RAILS_ENV=production` and listens on port 80. Make `force_ssl`, `config.hosts` and a `secure` session cookie depend on a variable you set there, since `app.build` isn't used with Compose:
 
 ```ruby
 config.force_ssl = ENV["PLAIN_HTTP"].blank?

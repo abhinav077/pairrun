@@ -73,7 +73,7 @@ const guess = (from: Record<string, string>): ReturnType<typeof guessSetup> =>
 
 const PRODUCTION = 'RAILS_ENV=production SECRET_KEY_BASE=pairrun-test-key-only-not-secret';
 const INSTALL = `bundle config set --local path vendor/bundle && bundle config set --local without 'development test' && bundle install`;
-const PLAIN_HTTP = `echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = false; c.hosts.clear }' > config/initializers/zz_pairrun.rb`;
+const PLAIN_HTTP = `echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = c.session_options[:secure] = false; c.hosts.clear }' > config/initializers/zz_pairrun.rb`;
 
 describe('Rails (§13 M34)', () => {
   it('reads the example', () => {
@@ -201,11 +201,22 @@ describe('Rails (§13 M34)', () => {
       ['config/environments/production.rb', '  config.assume_ssl = ENV["TLS"] == "true"\n'],
       ['config/application.rb', 'class A < Rails::Application\n config.hosts << "x.example"\nend'],
       ['config/initializers/1_hosts.rb', 'Rails.application.configure { config.hosts << "x" }'],
+      [
+        'config/initializers/session_store.rb',
+        "Rails.application.config.session_store :cookie_store, key: '_s', secure: Rails.env.production?\n",
+      ],
+      [
+        'config/application.rb',
+        'class A < Rails::Application\n config.session_store :active_record_store,\n  :secure => !!SETTINGS[:ssl]\nend',
+      ],
     ] as const) {
       const found = app({ [file]: text });
       expect(found.build, text).toContain(` && ${PLAIN_HTTP} && `);
       expect(notes(found)).toContain('asks for HTTPS');
     }
+    const plain =
+      "Rails.application.config.session_store :cookie_store, key: '_s', secure: false\n";
+    expect(app({ 'config/initializers/session_store.rb': plain }).build).not.toContain('zz_pair');
   });
 
   it('gives each of several databases its own, and a replica the same one', () => {

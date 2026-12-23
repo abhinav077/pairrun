@@ -323,6 +323,15 @@ describe('PR054: spans that should arrive (spec §13 D6f)', () => {
     // Nothing that would send spans, or no package.json: nothing to say.
     expect(spanProblem(result(0, on), app({ dependencies: { next: '16' } }))).toBeUndefined();
     expect(spanProblem(result(0, on), app())).toBeUndefined();
+    // The guide's tracing file is there, and nothing came from it (M37, a Laravel app).
+    const laravel = repo({
+      'composer.json': '{}',
+      'app/Providers/TracingServiceProvider.php': "<?php ['code.stacktrace' => 1];",
+    });
+    expect(spanProblem(result(0, on), laravel)).toMatch(
+      /tracing file \(app\/Providers\/TracingServiceProvider\.php\), but no span/,
+    );
+    expect(spanProblem(result(3, on), laravel)).toBe('ok');
     // The receiver off by choice, or it couldn't start.
     expect(spanProblem(result(0), app({ dependencies: { mysql2: '3' } }))).toBeUndefined();
     expect(spanProblem(result(0, { on: false, reason: 'no port' }), app({}))).toBe(

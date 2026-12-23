@@ -290,6 +290,18 @@ describe('pairrun init', () => {
     expect(detectProject(repo({ 'manage.py': '', 'sub/manage.py': '' }))).not.toHaveProperty(
       'below',
     );
+    // A server before pages that are only built, whatever the folders are called.
+    const app = (framework: string, start = 'node server.js'): string =>
+      JSON.stringify({ scripts: { start }, dependencies: { [framework]: '1' } });
+    const below = (files: Record<string, string>): string | undefined =>
+      detectProject(repo({ 'README.md': '', ...files })).below;
+    expect(below({ 'app/package.json': app('vite'), 'server/package.json': app('express') })).toBe(
+      'There is an Express app in server/',
+    );
+    expect(below({ 'apps/web/package.json': app('next') })).toBe(
+      'There is a Next.js app in apps/web/',
+    );
+    expect(below({ 'tools/package.json': '{"scripts":{"start":"node x.js"}}' })).toBeUndefined();
   });
 
   it('with two lock files, takes the one the CI or the Dockerfile installs from (M37)', () => {

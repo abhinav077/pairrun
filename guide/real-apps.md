@@ -14,6 +14,24 @@ app:
 
 The seed runs once per side, before the first run. The database is then saved and put back before every run (see below), so the seed's data is there for each run without seeding again.
 
+## A database other than Postgres
+
+With plain commands, pairrun starts and resets only Postgres. For MySQL, MongoDB and others, run the app with Docker Compose (`app.compose`) and the database as a service next to it, so each side gets its own. What a flow writes there stays for the next run, unless [`app.reset`](#resetting-services-between-runs-appreset) puts it back.
+
+In a Node app, pairrun counts the queries to MySQL and SQLite by itself. It doesn't see **MongoDB**: for that, start the app with OpenTelemetry's own packages (`@opentelemetry/sdk-node` and `@opentelemetry/instrumentation-mongodb`, sending to `OTEL_EXPORTER_OTLP_ENDPOINT`, which pairrun sets). An N+1 is then found, but without the line that sent it: MongoDB's driver sends a query when the caller is no longer on the stack.
+
+## Another version of Node
+
+pairrun's Action runs on Node 24, and with plain commands so does your app. GitHub's machines also have the versions still in support. If the app needs one of those, put this at the front of `app.build` and `app.start`:
+
+```bash
+export PATH="$(ls -d /opt/hostedtoolcache/node/22.*/x64/bin | tail -1):$PATH" &&
+```
+
+## A build that needs more than `build`
+
+`init` takes the build script it finds in `package.json` or `composer.json`. When a project builds another way in its own CI, or commits the built files, that script may be out of date. If `doctor` says the build fails, compare `app.build` with the build step in your workflow or `Dockerfile`.
+
 ## More rows, so slow queries show (`app.seed_scale`)
 
 A seed with a few dozen rows makes every query fast, with or without an index. `app.seed_scale: 200` runs the seed with `PAIRRUN_SEED_SCALE=200` in its environment (plain commands and Compose alike); pairrun makes no rows itself, so the seed decides what the number means. A pattern that works:

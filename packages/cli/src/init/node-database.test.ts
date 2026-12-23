@@ -62,6 +62,22 @@ describe('whose database a Node app uses (§13 M36)', () => {
     expect(said).not.toContain('no app.seed');
   });
 
+  it('says when the app needs a database that plain commands do not start (M37)', async () => {
+    const mongo = {
+      'package.json': JSON.stringify({
+        scripts: { start: 'node server.js' },
+        dependencies: { express: '5', mongoose: '9' },
+      }),
+      'server.js': "import mongoose from 'mongoose';\nmongoose.connect(process.env.DATABASE);\n",
+      'db.js': '',
+      'seed.js': '',
+    };
+    const { said } = await setup(mongo);
+    expect(said).toContain('the app uses MongoDB (mongoose)');
+    expect(said).toContain('app.compose');
+    expect((await setup({})).said).not.toContain('app.compose');
+  });
+
   it.each<[string, Files]>([
     [
       'a default next to the variable',

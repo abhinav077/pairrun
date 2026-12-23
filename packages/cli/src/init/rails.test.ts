@@ -73,7 +73,7 @@ const guess = (from: Record<string, string>): ReturnType<typeof guessSetup> =>
 
 const PRODUCTION = 'RAILS_ENV=production SECRET_KEY_BASE=pairrun-test-key-only-not-secret';
 const INSTALL = `bundle config set --local path vendor/bundle && bundle config set --local without 'development test' && bundle install`;
-const PLAIN_HTTP = `echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = c.session_options[:secure] = false; c.hosts.clear }' > config/initializers/zz_pairrun.rb`;
+const PLAIN_HTTP = `echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = false; c.hosts.clear; c.session_options = c.session_options.to_h.merge(:secure => false) }' > config/initializers/zz_pairrun.rb`;
 
 describe('Rails (§13 M34)', () => {
   it('reads the example', () => {

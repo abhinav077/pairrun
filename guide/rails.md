@@ -27,7 +27,7 @@ app:
 - **HTTPS:** many Rails apps send every visitor to `https://` in production (`config.force_ssl`), some answer only to certain host names (`config.hosts`), and some mark the session cookie `secure`, which Rails then doesn't send over `http://`, so a login never works. pairrun opens the app on `http://localhost`. When your settings mention any of these, `init` adds this to `app.build`, which turns them off in pairrun's own copy of the app and nowhere else:
 
   ```bash
-  echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = c.session_options[:secure] = false; c.hosts.clear }' > config/initializers/zz_pairrun.rb
+  echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = false; c.hosts.clear; c.session_options = c.session_options.to_h.merge(:secure => false) }' > config/initializers/zz_pairrun.rb
   ```
 
 - **`db:prepare`** makes the tables and, in an empty database, runs `db/seeds.rb`. Before Rails 7.1 it leaves the seeds out, so `init` writes `db:schema:load db:seed` for those.

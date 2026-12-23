@@ -26,7 +26,7 @@ const TEST_KEY = 'pairrun-test-key-only-not-secret';
  * Turns off what keeps an app from working on http://localhost. Rails sends no session cookie at all
  * over http when it is marked secure, so a login would never work.
  */
-const PLAIN_HTTP = `echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = c.session_options[:secure] = false; c.hosts.clear }' > config/initializers/zz_pairrun.rb`;
+const PLAIN_HTTP = `echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = false; c.hosts.clear; c.session_options = c.session_options.to_h.merge(:secure => false) }' > config/initializers/zz_pairrun.rb`;
 
 /** Gems whose assets:precompile makes the CSS and scripts. */
 const ASSETS = [

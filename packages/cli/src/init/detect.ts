@@ -603,7 +603,8 @@ function seedCommand(dir: string): string | undefined {
 // ---------------------------------------------------------------------------
 
 /** Images of services an app talks to, rather than the app itself. */
-const BACKING_SERVICE =
+export const POSTGRES_IMAGE = /(^|\/)postgres(:|$)|postgis|pgvector|timescaledb/;
+export const BACKING_SERVICE =
   /\b(redis|valkey|memcached|rabbitmq|kafka|zookeeper|mongo|mysql|mariadb|elasticsearch|opensearch|minio|mailhog|mailpit|clickhouse|nats|localstack|adminer|pgadmin)\b/;
 
 const COMPOSE_NAME = /^(docker-)?compose(\.[\w-]+)?\.ya?ml$/;
@@ -631,7 +632,7 @@ function readCompose(dir: string, file: string): ComposeInfo | undefined {
   const prebuilt: string[] = [];
   for (const [name, service] of services) {
     const image = typeof service.image === 'string' ? service.image : '';
-    if (/(^|\/)postgres(:|$)|postgis|pgvector|timescaledb/.test(image)) {
+    if (POSTGRES_IMAGE.test(image)) {
       postgres.push(name);
     } else if (service.build !== undefined) {
       const port = containerPort(service);
@@ -643,11 +644,18 @@ function readCompose(dir: string, file: string): ComposeInfo | undefined {
   return { file, appServices, postgres, prebuilt };
 }
 
-/** A Compose file's services, with those of the files it `include`s. */
-export function composeServices(path: string, depth = 0): Map<string, ComposeService> | undefined {
+/**
+ * A Compose file's services, with those of the files it `include`s. With `merge`, `<<: *shared` is
+ * filled in, as Docker Compose does.
+ */
+export function composeServices(
+  path: string,
+  merge = false,
+  depth = 0,
+): Map<string, ComposeService> | undefined {
   let doc: unknown;
   try {
-    doc = parse(readFileSync(path, 'utf8'));
+    doc = parse(readFileSync(path, 'utf8'), { merge });
   } catch {
     return undefined;
   }
@@ -657,7 +665,8 @@ export function composeServices(path: string, depth = 0): Map<string, ComposeSer
   for (const entry of includes) {
     const target = typeof entry === 'string' ? entry : isRecord(entry) ? entry['path'] : undefined;
     if (typeof target !== 'string' || depth > 3) continue;
-    for (const [name, service] of composeServices(join(dirname(path), target), depth + 1) ?? []) {
+    for (const [name, service] of composeServices(join(dirname(path), target), merge, depth + 1) ??
+      []) {
       services.set(name, service);
     }
   }

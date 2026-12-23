@@ -1,10 +1,20 @@
 /** The scripts of a package.json, with everything they call (spec §13 M36). */
 
 import { existsSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { isDirectory, listFiles, readText } from './files.js';
-import { BUILT, CODE, type Files, readPackage, real } from './node-files.js';
+import {
+  BUILT,
+  CODE,
+  type Files,
+  importsOf,
+  insideFolder,
+  readPackage,
+  real,
+  resolveImport,
+  stem,
+} from './node-files.js';
 import { nameKind } from './node-names.js';
 
 interface Script {
@@ -13,34 +23,70 @@ interface Script {
   readonly text: string;
 }
 
-/** What a script runs, with the scripts and files it calls. `unread` is what couldn't be followed. */
-export function followScripts(
-  dir: string,
-  names: readonly string[],
-  files: Files,
-): {
+export interface Followed {
   readonly scripts: readonly Script[];
   /** The code files they name. */
   readonly named: readonly string[];
+  /** The names of the built files they run, without the ending: `seed` for dist/seed.js. */
+  readonly built: readonly string[];
+  /** What couldn't be followed. */
   readonly unread?: string;
-} {
+}
+
+interface Follow {
+  /** Scripts of package.json. */
+  readonly names?: readonly string[];
+  /** Commands as they are, and where they are written. */
+  readonly commands?: readonly Script[];
+  /** They make tables and rows: a program whose own settings pairrun doesn't read is a no. */
+  readonly seeding?: boolean;
+  /** In a container, a code file that isn't in the repository was built there. */
+  readonly container?: boolean;
+}
+
+/** Runs a file, whose ending needn't be written: `node scripts/seed`. */
+const RUNS_A_FILE =
+  /(^|\s)(node|nodemon|tsx|ts-node[\w-]*|babel-node|esno|jiti|swc-node|vite-node|bun|pm2|pm2-runtime)\s/;
+/** Programs with settings or code of their own that pairrun doesn't read. */
+const OWN_SETTINGS =
+  /^(python[\d.]*|ruby|php|perl|java|dotnet|go|cargo|deno|flyway|liquibase|wireit|atlas|goose|sqitch|hasura)$/;
+const STARTS_ANOTHER = /^(npx|bunx|pnpm|yarn|exec|dlx|sudo|env|cross-env|time|\w+=.*)$/;
+
+/** What a script runs, with the scripts and files it calls. */
+export function followScripts(
+  dir: string,
+  { names = [], commands = [], seeding = false, container = false }: Follow,
+  files: Files,
+): Followed {
   const scripts: Script[] = [];
   const codeFiles: string[] = [];
+  const built = new Set<string>();
   const seen = new Set<string>();
   let unread: string | undefined;
 
   const file = (at: string, word: string, from: string, beside?: string): void => {
     // A shell script runs in the folder it was called from, but may look next to itself.
     const near = beside === undefined ? undefined : resolve(beside, word);
-    const path = near !== undefined && existsSync(near) ? near : resolve(at, word);
+    let path = near !== undefined && existsSync(near) ? near : resolve(at, word);
+    if (container && isAbsolute(word) && !path.startsWith(`${files.root}/`)) {
+      // A place in the image, never this machine's file with the same path.
+      const own = insideFolder(at, word);
+      // It only waits for a port.
+      if (own === undefined && /^wait-?for/.test(basename(word))) return;
+      path = own ?? join(at, basename(word));
+    }
+    if (BUILT.test(word)) built.add(stem(word));
     if (!existsSync(path)) {
-      if (!BUILT.test(word) && !word.includes('node_modules/')) {
+      if (container && CODE.test(word)) built.add(stem(word));
+      else if (!BUILT.test(word) && !word.includes('node_modules/')) {
         unread ??= `${from} runs ${word}, which isn't in the repository`;
       }
       return;
     }
     if (isDirectory(path)) return;
-    if (CODE.test(path)) {
+    // seed.sql, data.csv: read by the program that is given them.
+    if (/\.\w+$/.test(path) && !/\.(sh|bash|mk)$/.test(path) && !CODE.test(path)) return;
+    if (CODE.test(path) || /^#!.*\b(node|tsx|ts-node|bun|deno)\b/.test(readText(path))) {
       codeFiles.push(real(path));
       files.addFile(path);
     } else {
@@ -87,8 +133,14 @@ export function followScripts(
 
     // Another folder: `cd ../db && …`, `npm --prefix ../db run …`, `pnpm -C ../db …`.
     let here = at;
-    for (const part of text.split(/&&|\|\||;|\n/)) {
-      if (/^\s*(chmod|mkdir|cp|rm|rimraf|echo|touch)\s/.test(part)) continue;
+    if (/\s(-e|--eval|-p|-pe)\s/.test(text)) {
+      for (const target of importsOf(text)) {
+        const found = target.startsWith('.') ? resolveImport(resolve(at, target)) : undefined;
+        if (found !== undefined) file(at, found, from);
+      }
+    }
+    for (const part of text.split(/[;&|\n]+/)) {
+      if (/^\s*(chmod|mkdir|cp|rm|rimraf|echo|touch)\s[^$`]*$/.test(part)) continue;
       const folder =
         /^\s*(?:cd|pushd)\s+["']?([^\s"']+)/.exec(part)?.[1] ??
         /\s(?:--prefix|--cwd|--dir|-C)[ =]["']?([^\s"']+)/.exec(part)?.[1];
@@ -106,6 +158,7 @@ export function followScripts(
         .trim()
         .split(/\s+/)
         .map((word) => word.replace(/^["']|["']$/g, ''));
+      const before = scripts.length;
 
       if (/\bprisma\s+(db\s+seed|migrate\s+(reset|dev))\b/.test(part)) {
         const seed = readPackage(inside)?.prisma?.seed;
@@ -134,13 +187,45 @@ export function followScripts(
           }
         }
       }
-      if (/(^|\s)make(\s|$)/.test(part)) file(inside, 'Makefile', from);
+      for (const [at, word] of words.entries()) {
+        // `concurrently "npm:seed:real"`, `node --run seed:real`.
+        const name =
+          /^(?:npm|pnpm|yarn|bun):(.+)$/.exec(word)?.[1] ??
+          (words[at - 1] === '--run' ? word : /^--run=(.+)$/.exec(word)?.[1]);
+        if (name !== undefined) script(inside, name);
+      }
+      if (/(^|\s)make(\s|$)/.test(part)) {
+        file(
+          inside,
+          /\s(?:-f|--file|--makefile)[ =]?([^\s"']+)/.exec(part)?.[1] ?? 'Makefile',
+          from,
+        );
+      }
+      const program = words.find((word) => !STARTS_ANOTHER.test(word) && !word.startsWith('-'));
+      if (
+        seeding &&
+        (OWN_SETTINGS.test(program ?? '') || (program === 'nx' && scripts.length === before))
+      ) {
+        unread ??= `${from} runs ${program ?? 'a program'}, whose own settings pairrun doesn't read`;
+      }
       if (/(^|\s)(just|task|mise|rake|ansible-playbook)\s/.test(part)) {
         unread ??= `${from} runs ${words[0] ?? 'a program'}, whose tasks pairrun doesn't read`;
       }
-      for (const word of words) {
-        if (/^[\w@./~-]+\.([cm]?[jt]sx?|sh|bash)$/.test(word) && !/^\w+:/.test(word)) {
-          if (!/(^|\/)[\w.-]*(config|rc)\.[cm]?[jt]s$/.test(word)) file(inside, word, from, beside);
+      const runsAFile = RUNS_A_FILE.test(part);
+      for (const written of words) {
+        // `--config drizzle.config.ts`, `--import=./env.js`, `--schema=../db/schema.prisma`.
+        const word = written.replace(/^--?[\w-]+=/, '');
+        if (/^[\w@./~-]+\.([cm]?[jt]sx?|sh|bash|prisma)$/.test(word)) {
+          const isSettings = /(^|\/)[\w.-]*(config|rc)[\w.-]*\.[cm]?[jt]s$/.test(word);
+          if (!isSettings || existsSync(resolve(inside, word))) file(inside, word, from, beside);
+        } else if (runsAFile && /^[\w@./~][\w@./~-]*$/.test(word)) {
+          const own = word === '.' ? (readPackage(inside)?.main ?? 'index') : word;
+          if (BUILT.test(`${own}/`)) built.add(isBuildFolder(own) ? 'index' : stem(own));
+          const found = resolveImport(resolve(inside, own));
+          if (found !== undefined) file(inside, found, from);
+          else if (word.includes('/') && existsSync(resolve(inside, word))) {
+            file(inside, word, from, beside);
+          }
         } else if (
           /^(\.{1,2}\/|scripts\/|bin\/)[\w./-]+$/.test(word) &&
           [inside, beside ?? inside].some((one) => existsSync(resolve(one, word)))
@@ -156,21 +241,31 @@ export function followScripts(
       command(dir, name, name);
     } else script(dir, name);
   }
-  return { scripts, named: codeFiles, ...(unread === undefined ? {} : { unread }) };
+  for (const { text, from } of commands) command(dir, text, from);
+  return {
+    scripts,
+    named: codeFiles,
+    built: [...built],
+    ...(unread === undefined ? {} : { unread }),
+  };
 }
 
+const isBuildFolder = (path: string): boolean => /^(\.\/)?[\w.-]+\/?$/.test(path);
+
 /** Where a program's name can be: first in a command, or after what starts another one. */
-const FIRST = String.raw`(?:^|[;&|(\n"']|--\s|\b(?:npx|bunx|exec|dlx|sudo|env|cross-env|time)\s)\s*(?:-\S+\s+)*(?:\w+=\S*\s+)*`;
+const FIRST = String.raw`(?:^|[;&|(\n"']|--\s|\b(?:npx|bunx|pnpm|yarn|exec|dlx|sudo|env|cross-env|time)\s)\s*(?:-\S+\s+)*(?:\w+=\S*\s+)*`;
 /** Programs that run something with settings, or on a machine, that pairrun can't see. */
 const RUNS_ELSEWHERE = new RegExp(
-  String.raw`${FIRST}(doppler|infisical|op\s+(run|inject)|chamber|sops|vault|vercel|railway|heroku|fly|flyctl|render|netlify|ssh|kubectl|helm|gcloud|aws|az|wrangler|supabase|neon|neonctl|pscale|turso|sst|convex|firebase|eb|dokku|kamal|teleport|tsh|cloud_sql_proxy|cloud-sql-proxy)(?=\s)`,
+  String.raw`${FIRST}(doppler|infisical|aws-vault|op\s+(run|inject)|chamber|sops|vault|vercel|railway|heroku|fly|flyctl|render|netlify|ssh|kubectl|helm|gcloud|aws|az|wrangler|supabase|neon|neonctl|pscale|turso|sst|convex|firebase|eb|dokku|kamal|teleport|tsh|cloud_sql_proxy|cloud-sql-proxy)(?=\s)`,
 );
 /** A file of settings that wins over the variables pairrun gives the app. */
 const SETTINGS_WIN = [
   /\bdotenv(x|-cli)?\b[^\n;&|]*\s(-o|--override|--overload)\b/,
   /\benv-cmd\b(?![^\n;&|]*--no-override)/,
   /(^|[\s;&|(])(source|\.)\s+["']?\S*\.?env\b/,
-  /\bexport\s+["']?\$\(|\benv\s+["']?\$\(|\bset\s+-\w*a\b|\bset\s+-o\s+allexport\b|\beval\s/,
+  /\bDOTENV_CONFIG_OVERRIDE=["']?true/,
+  /^[-s]?include\s+\S*\.?env\b/m,
+  /\bexport\s+["']?\$[({\w]|\benv\s+["']?\$\(|\bset\s+-\w*a\b|\bset\s+-o\s+allexport\b|\beval\s/,
 ];
 const DATABASE_PROGRAM = new RegExp(
   String.raw`${FIRST}(psql|pg_restore|createdb|dropdb|mysql|mysqladmin|mariadb|mongosh?|mongorestore|mongoimport|sqlcmd|cqlsh|clickhouse-client)(?=\s|$)`,
@@ -181,7 +276,18 @@ export const ADDRESS =
 
 /** Parts of an install or build that never open a connection, whatever address they are given. */
 const HARMLESS =
-  /^\s*(?:(?:\w+=(?:"[^"]*"|'[^']*'|\S*)|npx|bunx|pnpm|yarn|exec|dlx|cross-env|dotenv|-e|\S*\.env\S*|--)\s+)*(prisma\s+(generate|format|validate)|next\s+build|vite\s+build|nest\s+build|tsc|tsup|husky|echo|patch-package)\b/;
+  /^(prisma\s+(generate|format|validate)|next\s+build|vite\s+build|nest\s+build|tsc|tsup|husky|echo|patch-package)\b/;
+const BEFORE_IT =
+  /^(\w+=("[^"]*"|'[^']*'|[^\s"']*)|npx|bunx|pnpm|yarn|exec|dlx|cross-env|dotenv|-e|\S*\.env\S*|--)\s+/;
+
+function isHarmless(part: string): boolean {
+  if (/\$\(|`/.test(part)) return false;
+  let rest = part.trimStart();
+  for (let found = BEFORE_IT.exec(rest); found !== null; found = BEFORE_IT.exec(rest)) {
+    rest = rest.slice(found[0].length);
+  }
+  return HARMLESS.test(rest);
+}
 
 export function inScripts(
   scripts: readonly Script[],
@@ -190,8 +296,8 @@ export function inScripts(
 ): string | undefined {
   for (const { from, text: whole } of scripts) {
     const text = whole
-      .split(/(?<=&&|\|\||;|\n)/)
-      .filter((part) => !HARMLESS.test(part))
+      .split(/(?<=[;&|\n])/)
+      .filter((part) => !isHarmless(part))
       .join('');
     const elsewhere = RUNS_ELSEWHERE.exec(text)?.[1];
     if (elsewhere !== undefined) {

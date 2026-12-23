@@ -6,14 +6,15 @@
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 
-import { isDirectory, isRecord, listDirs, readText, readTextUpTo } from './files.js';
+import { isDirectory, isRecord, listDirs, listFiles, readText, readTextUpTo } from './files.js';
 
 export interface PackageJson {
   readonly name?: string;
   readonly scripts?: Readonly<Record<string, string>>;
   readonly dependencies?: Readonly<Record<string, string>>;
   readonly devDependencies?: Readonly<Record<string, string>>;
-  readonly prisma?: { readonly seed?: string };
+  readonly prisma?: { readonly seed?: string; readonly schema?: string };
+  readonly main?: string;
 }
 
 export const CODE = /\.([cm]?[jt]sx?|vue|svelte|astro|prisma)$/;
@@ -49,10 +50,16 @@ const isSkipped = (folder: string): boolean =>
 /** Files for tests and tools, which neither the app nor its seed runs. */
 const FOR_TESTS =
   /(\.(test|spec|e2e|stories|d)\.\w+$)|^(playwright|vitest|jest|cypress|eslint|wdio)[\w.-]*\.\w+$|^(test|tests|testing|test-?(utils?|helpers?|setup|env|environment|db|database))\.\w+$/i;
+/** A tool finds these by their name, so a script needn't say so. Not `drizzle.config.prod.ts`. */
+const FOUND_BY_NAME = /^([\w-]+\.config|knexfile|ormconfig)\.\w+$/;
+/** Scripts that run the app itself, in another way: `dev` runs src/index.ts, `start` what was built. */
+const RUNS_THE_APP = /^(dev|start|serve|watch|debug|local)(\b|_)/;
 /** What a build writes: a script there was made from code that is searched. */
 export const BUILT = /(^|\/)(dist|build|out|lib|\.output|\.next|\.svelte-kit|\.medusa)\//;
 const MOST_FILES = 20_000;
 const BIGGEST_FILE = 2_000_000;
+/** A bigger JSON file is data, not settings. */
+const BIGGEST_SETTINGS = 50_000;
 
 export interface Source {
   readonly path: string;
@@ -79,6 +86,10 @@ export class Files {
     this.#root = repositoryRoot(this.#app);
     this.#workspace = workspacePackages(this.#root);
     this.#packageFolders = new Set(this.#workspace.values());
+  }
+
+  get root(): string {
+    return this.#root;
   }
 
   get workspace(): ReadonlyMap<string, string> {
@@ -113,6 +124,16 @@ export class Files {
       }
     }
     this.#walk(path, 0, new Set());
+    // Prisma's settings, where a walk doesn't come.
+    const schema = json?.prisma?.schema;
+    if (typeof schema === 'string') {
+      const at = resolve(path, schema);
+      if (isDirectory(at)) this.addFolder(at);
+      else if (existsSync(at)) this.#queue.push(at);
+    }
+    for (const name of listFiles(join(path, '.config'))) {
+      if (CODE.test(name)) this.#queue.push(join(path, '.config', name));
+    }
     this.#follow();
   }
 
@@ -123,18 +144,21 @@ export class Files {
 
   /**
    * Leaves out the files that only a script pairrun doesn't run would run, like `db:setup`'s: named in
-   * a package.json, not by the scripts that were followed, and imported by nothing.
+   * a package.json, not by the scripts that were followed, and imported by nothing. `built` are the
+   * names of the built files those run: src/seed.ts is what dist/seed.js was made from.
    */
-  leaveOutOtherScripts(followed: ReadonlySet<string>): void {
+  leaveOutOtherScripts(followed: ReadonlySet<string>, built: ReadonlySet<string>): void {
     const imported = new Set(
       [...this.sources.values()].flatMap(({ text }) =>
         importsOf(text).map((target) => stem(target)),
       ),
     );
     for (const { dir, json } of this.packages) {
-      for (const text of Object.values(json.scripts ?? {})) {
-        for (const word of text.split(/[\s"']+/)) {
-          if (!CODE.test(word)) continue;
+      for (const [script, text] of Object.entries(json.scripts ?? {})) {
+        if (RUNS_THE_APP.test(script)) continue;
+        for (const word of text.split(/[\s"'=]+/)) {
+          if (!CODE.test(word) || FOUND_BY_NAME.test(basename(word))) continue;
+          if (built.has(stem(word))) continue;
           const path = real(resolve(dir, word));
           if (!followed.has(path) && !imported.has(stem(path))) this.sources.delete(path);
         }
@@ -203,7 +227,17 @@ export class Files {
       }
       const text = withoutComments(readTextUpTo(at, BIGGEST_FILE), at);
       this.sources.set(at, { path: at, text });
-      for (const target of importsOf(text)) {
+      for (const written of importsOf(text)) {
+        // import(`./seeds/${name}`): any file of that folder.
+        const made = written.indexOf('${');
+        if (made > 0) {
+          const folder = resolve(dirname(at), written.slice(0, made).replace(/[^/]*$/, ''));
+          if (written.startsWith('.') && folder !== this.#root && isDirectory(folder)) {
+            this.addFolder(folder);
+          }
+          continue;
+        }
+        const target = written;
         const local = this.#workspace.get(packageName(target));
         if (local !== undefined) {
           if (!this.folders.has(local)) this.addFolder(local);
@@ -219,6 +253,13 @@ export class Files {
                 ['.', 'src', 'app'].map((part) => join(folder, part, alias)),
               );
         for (const start of starts) {
+          if (start.endsWith('.json')) {
+            const settings = !/^(package|tsconfig[\w.-]*)\.json$/.test(basename(start));
+            if (settings && existsSync(start) && sizeOf(start) < BIGGEST_SETTINGS) {
+              this.#queue.push(start);
+            }
+            continue;
+          }
           if (this.#isWalked(start)) continue;
           const found = resolveImport(start);
           if (found !== undefined && !this.sources.has(found)) this.#queue.push(found);
@@ -235,8 +276,16 @@ export function importsOf(text: string): string[] {
 }
 
 /** The last part of a path, without its ending: `db` for `../lib/db.js`. */
-function stem(path: string): string {
+export function stem(path: string): string {
   return basename(path).replace(CODE, '');
+}
+
+/** A path in an image as a file of a folder: /app/scripts/start.sh is ./scripts/start.sh here. */
+export function insideFolder(dir: string, path: string): string | undefined {
+  const parts = path.split('/').filter((part) => part !== '' && part !== '.' && part !== '..');
+  return parts
+    .map((_, at) => join(dir, ...parts.slice(at)))
+    .find((file) => existsSync(file) && !isDirectory(file));
 }
 
 export function real(path: string): string {
@@ -264,7 +313,8 @@ function repositoryRoot(dir: string): string {
 
 const EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 
-function resolveImport(path: string): string | undefined {
+/** The code file a path without its ending means: `./db` is ./db.ts, or ./db/index.ts. */
+export function resolveImport(path: string): string | undefined {
   // `./db.js` in TypeScript is db.ts.
   const plain = path.replace(/\.[cm]?js$/, '');
   return [
@@ -299,13 +349,87 @@ export function readPackage(dir: string): PackageJson | undefined {
   }
 }
 
-/** Code without its comments. A `//` in a string (an address) stays. */
-function withoutComments(text: string, path: string): string {
+/** Before a `/` that starts a regular expression, and doesn't divide. */
+const BEFORE_REGEX = /(^|[=(,:[!&|?{};+~^]|=>|\b(return|typeof|case|of|in))\s*$/;
+
+/**
+ * Code without its comments. A `//` in a string (an address) stays, and so does everything that isn't
+ * surely a comment. One pass, so that no file can make it slow.
+ */
+export function withoutComments(text: string, path: string): string {
   if (extname(path) === '.prisma') return text.replace(/(^|\s)\/\/[^\n]*/g, '$1');
-  return text.replace(
-    /('(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`)|(^|[\s;,(){}[\]])(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g,
-    (_, string: string | undefined, before: string | undefined) => string ?? before ?? '',
-  );
+  if (extname(path) === '.json') return text;
+  let out = '';
+  let kept = 0;
+  let closes = true;
+  let at = 0;
+  while (at < text.length) {
+    const char = text[at];
+    if (char === "'" || char === '"' || char === '`') {
+      at = endOfString(text, at);
+    } else if (char === '/') {
+      const next = text[at + 1];
+      const apart = at === 0 || /[\s;,(){}[\]]/.test(text[at - 1] ?? '');
+      let end = at + 1;
+      if (next === '/' || next === '*') {
+        if (apart && next === '/') {
+          const line = text.indexOf('\n', at);
+          end = line === -1 ? text.length : line;
+        } else if (apart && closes) {
+          const close = text.indexOf('*/', at + 2);
+          closes = close !== -1;
+          if (closes) end = close + 2;
+        }
+        if (end > at + 1) {
+          out += text.slice(kept, at);
+          kept = end;
+        }
+      } else if (BEFORE_REGEX.test(text.slice(Math.max(0, at - 20), at))) {
+        end = endOfRegex(text, at);
+      }
+      at = end;
+    } else at++;
+  }
+  return out + text.slice(kept);
+}
+
+/** After the closing quote, or at the end of the line for one that isn't closed (`don't` in JSX). */
+function endOfString(text: string, from: number): number {
+  const quote = text[from];
+  for (let at = from + 1; at < text.length; at++) {
+    const char = text[at];
+    if (char === '\\') at++;
+    else if (char === quote) return at + 1;
+    else if (char === '\n' && quote !== '`') return at;
+  }
+  return text.length;
+}
+
+/** After `/…/`; one place further when the line ends first, and so it wasn't one. */
+function endOfRegex(text: string, from: number): number {
+  let inClass = false;
+  for (let at = from + 1; at < text.length && text[at] !== '\n'; at++) {
+    const char = text[at];
+    if (char === '\\') at++;
+    else if (char === '[') inClass = true;
+    else if (char === ']') inClass = false;
+    else if (char === '/' && !inClass) return at + 1;
+  }
+  return from + 1;
+}
+
+/** From an opening bracket to the one that closes it, at most 3,000 characters. */
+export function inBrackets(text: string, open: number): string {
+  let depth = 0;
+  const last = Math.min(text.length, open + 3000);
+  for (let at = open; at < last; at++) {
+    const char = text[at];
+    if (char === '{' || char === '(' || char === '[') depth++;
+    else if ((char === '}' || char === ')' || char === ']') && --depth === 0) {
+      return text.slice(open, at + 1);
+    }
+  }
+  return text.slice(open, last);
 }
 
 export function packageName(imported: string): string {

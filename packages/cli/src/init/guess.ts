@@ -23,7 +23,7 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
   const { dir, configPath } = input;
   let detection = detectProject(dir);
   // The commands come from base's files but run the PR's scripts and code too (§13 M35, M36).
-  if (detection.inCompose !== undefined && input.prDir !== undefined && hasSeed(detection)) {
+  if (detection.inCompose !== undefined && input.prDir !== undefined) {
     detection = withThePr(detection, detectProject(await input.prDir()));
   }
   const lhci = detection.lhci;
@@ -92,13 +92,16 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
   };
 }
 
-const hasSeed = ({ seed, migrate }: Detection): boolean =>
-  seed !== undefined || migrate !== undefined;
-
 /** What base's setup may do, once the PR's own files have been looked at in the same way. */
 function withThePr(base: Detection, pr: Detection): Detection {
   const said = (reason: string): string => `with this PR's files, ${reason}`;
   const inCompose = base.inCompose;
+  // The PR may read its address from a variable with another name: it gets the same address.
+  const name = base.postgres?.urlEnv;
+  const renamed = pr.postgres?.urlEnv;
+  const same = new Set([...(base.sameAddress ?? []), ...(pr.sameAddress ?? [])]);
+  if (name !== undefined && renamed !== undefined) same.add(renamed);
+  same.delete(name ?? '');
   return {
     ...base,
     ...(base.foreignDatabase === true || pr.foreignDatabase !== true
@@ -107,8 +110,10 @@ function withThePr(base: Detection, pr: Detection): Detection {
     ...(base.noStart !== undefined || pr.noStart === undefined
       ? {}
       : { noStart: said(pr.noStart) }),
-    unset: [...new Set([...(base.unset ?? []), ...(pr.unset ?? [])])],
-    sameAddress: [...new Set([...(base.sameAddress ?? []), ...(pr.sameAddress ?? [])])],
+    unset: [...new Set([...(base.unset ?? []), ...(pr.unset ?? [])])].filter(
+      (one) => !same.has(one) && one !== name,
+    ),
+    sameAddress: [...same].toSorted(),
     ...(inCompose === undefined
       ? {}
       : {

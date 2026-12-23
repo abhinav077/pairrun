@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { calibrationFingerprint, parseConfig } from '@pairrun/config';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+import { AppStageError } from './app-side.js';
 import {
   calibrationStatus,
   compareRefs,
@@ -21,6 +22,7 @@ import {
   probeNotes,
   processStart,
   readConfig,
+  seedSide,
   takeLock,
   UsageError,
   type CompareRefsOptions,
@@ -218,6 +220,16 @@ beforeAll(() => {
     git('add', '--all', '.');
     git('commit', '--quiet', '--no-gpg-sign', '-m', name);
   };
+  // A PR whose app doesn't start the first time.
+  branch('flaky-start', 'main', {
+    'server.mjs': `import { existsSync, writeFileSync } from 'node:fs';
+if (!existsSync('tried')) {
+  writeFileSync('tried', '');
+  console.error('not this time');
+  process.exit(1);
+}
+${SERVER}`,
+  });
   // A flow file, and a PR that renames it while pairrun.yml still lists the old name.
   branch('with-flow', 'main', {
     'pairrun.yml': config({ flow: 'perf/home.spec.mjs' }),
@@ -395,6 +407,19 @@ describe('compareRefs', () => {
     if (result.kind !== 'pr-failed') return;
     expect(result.stage).toBe('start');
     expect(result.message).toMatch(/exited before it was ready/);
+    expect(leftovers()).toEqual([]);
+  }, 120_000);
+
+  it('starts an app that failed once a second time, and says so', async () => {
+    const lines: string[] = [];
+    const result = await compareRefs({
+      ...options('main', 'flaky-start'),
+      log: (line) => lines.push(line),
+    });
+    expect(result.kind).toBe('compared');
+    expect(lines.join('\n')).toMatch(
+      /pr didn't start: .*Trying once more.*\n.*\n {2}│ not this time/,
+    );
     expect(leftovers()).toEqual([]);
   }, 120_000);
 
@@ -817,5 +842,54 @@ describe('readConfig (§13 J3a)', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('seedSide', () => {
+  /** A side whose seed gives these results, one after the other. */
+  function fake(seeds: (AppStageError | undefined)[], canSeedAgain = true, over?: AppStageError) {
+    const calls: string[] = [];
+    const side = {
+      side: 'pr' as const,
+      canSeedAgain,
+      start: () => Promise.resolve(),
+      seed: () => {
+        calls.push('seed');
+        const error = seeds.shift();
+        return error === undefined ? Promise.resolve() : Promise.reject(error);
+      },
+      startOver: (stage: string) => {
+        calls.push(`over:${stage}`);
+        return over === undefined ? Promise.resolve() : Promise.reject(over);
+      },
+    };
+    return { side, calls };
+  }
+  const again = { log: () => undefined, aborted: () => false };
+  const failure = (message: string, stage: 'seed' | 'start' = 'seed') =>
+    new AppStageError('pr', stage, message);
+
+  it('seeds once more, from nothing, when the first seed fails', async () => {
+    const { side, calls } = fake([failure('hung')]);
+    await seedSide(side, again);
+    expect(calls).toEqual(['seed', 'over:seed', 'seed']);
+  });
+
+  it("gives the second failure, or the first when the side doesn't come back", async () => {
+    await expect(seedSide(fake([failure('one'), failure('two')]).side, again)).rejects.toThrow(
+      'two',
+    );
+    await expect(
+      seedSide(fake([failure('one')], true, failure('down', 'start')).side, again),
+    ).rejects.toThrow('one');
+  });
+
+  it('never seeds on top of half a seed, nor after Ctrl-C', async () => {
+    const own = fake([failure('one')], false);
+    await expect(seedSide(own.side, again)).rejects.toThrow('one');
+    expect(own.calls).toEqual(['seed']);
+    const stopped = fake([failure('one')]);
+    await expect(seedSide(stopped.side, { ...again, aborted: () => true })).rejects.toThrow('one');
+    expect(stopped.calls).toEqual(['seed']);
   });
 });

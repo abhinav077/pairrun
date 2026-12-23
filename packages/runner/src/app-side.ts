@@ -123,6 +123,8 @@ export interface AppSideOptions {
   /** The environment the app's commands get (pairrun adds `$PORT` and the database URL). */
   readonly env: NodeJS.ProcessEnv;
   readonly cleanup: Cleanup;
+  /** For notes about what takes longer than usual. */
+  readonly log?: (line: string) => void;
   /** Aborted on Ctrl-C: a running build or seed is stopped at once. */
   readonly signal?: AbortSignal;
   /** The noise study's settings for this side (study.ts). Default: none of them. */
@@ -435,7 +437,13 @@ export class AppSide {
     this.#project = new ComposeProject(
       this.#options.project,
       join(workDir, `${this.side}.compose.json`),
-      { cwd: workDir, env, scrub: scrubLine, ...this.#signal() },
+      {
+        cwd: workDir,
+        env,
+        scrub: scrubLine,
+        ...(this.#options.log === undefined ? {} : { log: this.#options.log }),
+        ...this.#signal(),
+      },
     );
     // Added before anything exists, so the images a build makes go too when the comparison ends
     // before start() (the other side's build failed, or Ctrl-C).
@@ -563,6 +571,41 @@ export class AppSide {
     } catch (error) {
       throw new AppStageError(this.side, 'start', describe(error), child.tail());
     }
+  }
+
+  /**
+   * Whether a failed seed can run again. One that stopped halfway leaves rows behind, and running
+   * it on top of them would give the two sides different data: only when pairrun's own services
+   * hold that data, so they can be made anew.
+   */
+  get canSeedAgain(): boolean {
+    const { app } = this.#options;
+    return app.mode === 'compose' || app.database !== undefined;
+  }
+
+  /**
+   * Stops the app and starts it again. With Compose, and after a failed seed, the services start
+   * from nothing too: new containers and empty volumes, from the images that are there.
+   */
+  async startOver(stage: 'start' | 'seed'): Promise<void> {
+    await this.#process?.stop();
+    this.#process = undefined;
+    const { app } = this.#options;
+    if (this.#project !== undefined && (app.mode === 'compose' || stage === 'seed')) {
+      this.#queryLog?.stop();
+      this.#queryLog = undefined;
+      await this.#database?.close();
+      this.#database = undefined;
+      if (!(await this.#project.down({ keepImages: true }))) {
+        throw new AppStageError(
+          this.side,
+          stage,
+          `Docker Compose couldn't take down ${this.#project.name} to start it again`,
+        );
+      }
+      if (app.mode === 'commands') await this.#startCompose();
+    }
+    await this.start();
   }
 
   /**

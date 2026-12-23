@@ -44,6 +44,12 @@ const DEFAULT_WAIT_SEC = 120;
 const UP_EXTRA_MS = 15 * 60_000;
 /** `down` stops the containers (5 s each at most, side by side), then removes networks and volumes. */
 const DOWN_TIMEOUT_MS = 2 * 60_000;
+/** How a registry refuses a download because of too many others (HTTP 429). */
+const TOO_MANY_REQUESTS = /toomanyrequests|too many requests|pull rate limit/i;
+
+/** The pauses before trying such a download again. */
+const REGISTRY_PAUSES_MS: readonly number[] = [30_000, 90_000];
+
 /** What `down` is told: remove volumes and leftover containers too, and give each container 5 s to stop. */
 const DOWN_FLAGS: readonly string[] = ['--volumes', '--remove-orphans', '--timeout', '5'];
 
@@ -143,6 +149,10 @@ export interface ComposeOptions {
    * queries ignore it, because the cleanup after Ctrl-C needs them.
    */
   readonly signal?: AbortSignal;
+  /** For notes about what takes longer than usual, such as waiting for a registry. */
+  readonly log?: (line: string) => void;
+  /** How long to wait before each new try when a registry says "too many requests". */
+  readonly registryPausesMs?: readonly number[];
 }
 
 /**
@@ -794,6 +804,8 @@ export class ComposeProject {
   readonly #env: NodeJS.ProcessEnv;
   readonly #scrub: (line: string) => string;
   readonly #signal: AbortSignal | undefined;
+  readonly #log: (line: string) => void;
+  readonly #registryPausesMs: readonly number[];
 
   /**
    * `file` is where write() puts the model; a relative path is taken from `options.cwd`.
@@ -811,6 +823,8 @@ export class ComposeProject {
     this.#env = options.env;
     this.#scrub = options.scrub ?? unchanged;
     this.#signal = options.signal;
+    this.#log = options.log ?? (() => undefined);
+    this.#registryPausesMs = options.registryPausesMs ?? REGISTRY_PAUSES_MS;
   }
 
   /**
@@ -831,7 +845,7 @@ export class ComposeProject {
    * whose tail is the end of the build's output.
    */
   async build(options: { readonly onLine?: (line: string) => void } = {}): Promise<void> {
-    const result = await this.#compose(['build'], {
+    const result = await this.#download(['build'], {
       timeoutMs: BUILD_TIMEOUT_MS,
       onLine: options.onLine,
       signal: this.#signal,
@@ -853,7 +867,7 @@ export class ComposeProject {
    */
   async pull(services: readonly string[]): Promise<void> {
     if (services.length === 0) return;
-    const result = await this.#compose(['pull', ...services], {
+    const result = await this.#download(['pull', ...services], {
       timeoutMs: UP_EXTRA_MS,
       signal: this.#signal,
     });
@@ -881,7 +895,7 @@ export class ComposeProject {
   ): Promise<void> {
     const waitSec = options.timeoutSec ?? DEFAULT_WAIT_SEC;
     const deadline = performance.now() + waitSec * 1000;
-    const result = await this.#compose(
+    const result = await this.#download(
       [
         'up',
         '--detach',
@@ -915,15 +929,16 @@ export class ComposeProject {
    * Works even when the model's file is missing, such as after a crash. Then removes the images
    * this project built (isolateModel names them `<project>-<service>`), so comparisons don't pile
    * up images of about 500 MB each; Docker's build cache stays, so the next build is still quick.
+   * With `keepImages` they stay, for a project that starts again from nothing.
    * Never throws, because cleanup must go on; returns false when it failed.
    */
-  async down(): Promise<boolean> {
+  async down(options: { readonly keepImages?: boolean } = {}): Promise<boolean> {
     try {
       await this.#unpauseAll();
       const result = existsSync(this.file)
         ? await this.#compose(['down', ...DOWN_FLAGS], { timeoutMs: DOWN_TIMEOUT_MS })
         : await this.#downWithoutFile();
-      const removed = await this.#removeBuiltImages();
+      const removed = options.keepImages === true || (await this.#removeBuiltImages());
       return succeeded(result) && removed;
     } catch {
       return false;
@@ -1018,6 +1033,32 @@ export class ComposeProject {
   }
 
   /** Runs `docker compose -p <name> -f <file> <args>` in the project's folder. */
+  /**
+   * A Compose command that may download images. A registry that has had too many requests says so
+   * (Docker Hub counts them per address, and GitHub's machines share theirs): that isn't the
+   * app's fault and often passes, so it's tried again after a pause.
+   */
+  async #download(
+    args: readonly string[],
+    options: {
+      readonly timeoutMs: number | undefined;
+      readonly onLine?: ((line: string) => void) | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ): Promise<DockerResult> {
+    let result = await this.#compose(args, options);
+    for (const pause of this.#registryPausesMs) {
+      if (succeeded(result) || !result.tail.some((line) => TOO_MANY_REQUESTS.test(line))) break;
+      this.#log(
+        `pairrun: the registry has had too many requests from this machine's address; trying again in ${String(Math.round(pause / 1000))} s…`,
+      );
+      await delay(pause, undefined, { signal: this.#signal }).catch(() => undefined);
+      if (this.#signal?.aborted === true) break;
+      result = await this.#compose(args, options);
+    }
+    return result;
+  }
+
   #compose(
     args: readonly string[],
     options: {

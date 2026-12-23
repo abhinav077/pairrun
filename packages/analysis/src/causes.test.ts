@@ -361,6 +361,49 @@ describe('database findings', () => {
     });
   });
 
+  it('likely: the file of the handler that answered, for a query sent far from the change', () => {
+    // Rails sends the query from the template: the changed controller isn't on its stack.
+    const controller = 'app/controllers/hosts_controller.rb';
+    const diff = diffOf(fileDiff(controller, { 52: '@hosts = search.includes(rest)' }));
+    const sent = [
+      { file: 'app/models/host_status/global.rb', line: 16 },
+      { file: 'app/helpers/hosts_helper.rb', line: 111 },
+    ];
+    const f = finding({
+      type: 'query-n-plus-one',
+      verdict: 'regression',
+      subject: 'select * from "host_status" where "host_id" = ?',
+      route: 'GET /hosts?per_page',
+    });
+    const cause = (route: string, stack = sent, line = 43) => {
+      const handler = { route, count: 1, ms: 300, source: { file: controller, line } };
+      return attachCauses(analysis({ findings: [f] }), {
+        diff,
+        evidence: [
+          {
+            flow: 'browse',
+            base: [],
+            pr: [],
+            queries: { base: [], pr: queryRuns(f.subject, 40, stack) },
+            handlers: { base: [], pr: [[handler]] },
+          },
+        ],
+      }).findings[0]?.cause;
+    };
+    const likely = { file: controller, line: 52, label: 'likely', how: 'handler' };
+    expect(cause('GET /hosts')).toEqual({ ...likely, seen: { file: controller, line: 43 } });
+    // Next to the change it is still only likely: the handler answered, it didn't send the query.
+    expect(cause('GET /hosts', sent, 51)).toMatchObject(likely);
+    // Another route's handler says nothing, and a line of the query's own stack comes first.
+    expect(cause('GET /reports')).toBeUndefined();
+    expect(cause('GET /hosts', [...sent, { file: controller, line: 52 }])).toEqual({
+      file: controller,
+      line: 52,
+      label: 'called-from-diff',
+      how: 'stack',
+    });
+  });
+
   it("called from your diff: a loop's first query, whose stack is longer than the rest", () => {
     const f = finding({ type: 'query-n-plus-one', verdict: 'regression', subject: shape });
     // Most queries of the loop show the loop and its caller's caller; only the first one

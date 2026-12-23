@@ -173,7 +173,8 @@ export function attachCauses(given: ComparisonAnalysis, input: CauseInput): Comp
         ? evidence?.calls
         : evidence?.queries;
     const cause = decide(
-      finder.forFinding(finding, runs, queries),
+      finder.forFinding(finding, runs, queries) ??
+        finder.fromRoute(finding.route, evidence?.handlers?.pr ?? []),
       packageStacks(finding, runs, queries),
       runs,
       finding.step,
@@ -699,6 +700,22 @@ class CauseFinder {
       }
     }
     return undefined;
+  }
+
+  /**
+   * Likely: a changed line in the file of the handler that answers `route`, the nearest to it.
+   * For a query sent far from the change, such as an ORM's, which waits for the template.
+   */
+  fromRoute(
+    route: string | undefined,
+    runs: readonly (readonly HandlerTime[])[],
+  ): Cause | undefined {
+    // A finding's route can have the names of its parameters: "GET /hosts?per_page".
+    const path = route?.split('?')[0];
+    const handler = runs.flat().find((h) => h.route === path && h.source !== undefined);
+    if (handler?.source === undefined) return undefined;
+    const cause = this.fromFunctions([[{ ...handler.source, fn: handler.fn ?? '' }]], 'handler');
+    return cause === undefined ? undefined : { ...cause, label: 'likely' };
   }
 
   /**

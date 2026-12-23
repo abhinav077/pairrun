@@ -80,13 +80,14 @@ function hashedName(segment: string, chunk: boolean): string {
  * A slug is words and numbers joined by `-` or `_`, such as `iphone-15-pro` or
  * `wool-camp-blanket`: each piece is all letters or all digits. A hash mixes
  * them inside one piece (`285k5pe9welk1`, `00-djd4mh0jgh`), or is a short
- * mixed-case hash without a digit (`BIJDcSPN`, see shortMixedCaseHash).
+ * mixed-case hash without a digit (`BIJDcSPN`, see shortMixedCaseHash), or a long
+ * random name without one (see longRandomName).
  */
 function looksLikeHash(part: string): boolean {
   if (!/^[A-Za-z0-9_-]{8,}$/.test(part)) return false;
   if (viteNameHash(part)) return true;
   const pieces = part.split(/[-_]/);
-  if (pieces.some(shortMixedCaseHash)) return true;
+  if (pieces.some(shortMixedCaseHash) || pieces.some(longRandomName)) return true;
   if (!/\d/.test(part)) return false;
   return !pieces.every((piece) => /^[A-Za-z]*$/.test(piece) || /^\d*$/.test(piece));
 }
@@ -101,6 +102,18 @@ function shortMixedCaseHash(piece: string): boolean {
   return (
     /^[A-Za-z]{8}$/.test(piece) && /[a-z]/.test(piece) && /[A-Z]/.test(piece) && !readsAsWord(piece)
   );
+}
+
+/**
+ * A random name for an uploaded file, such as Laravel's 40 letters and digits. About one in
+ * a thousand has no digit (`YuBHFXVcZQjkOIWgZEFUKfiJSAZqsqIYETpXrKsd`, seen on a real shop).
+ * Its letters switch between small and capital about every second letter; in a readable name
+ * (`getHTMLElementByXPathExpression`) they switch far less, or it is plain camelCase.
+ */
+function longRandomName(piece: string): boolean {
+  if (!/^[A-Za-z]{20,}$/.test(piece) || /^[A-Z]?[a-z]+(?:[A-Z][a-z]+)*$/.test(piece)) return false;
+  const switches = piece.match(/[a-z](?=[A-Z])|[A-Z](?=[a-z])/g)?.length ?? 0;
+  return switches >= piece.length / 3;
 }
 
 /**

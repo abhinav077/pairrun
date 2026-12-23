@@ -304,6 +304,20 @@ describe('pairrun init', () => {
     expect(below({ 'tools/package.json': '{"scripts":{"start":"node x.js"}}' })).toBeUndefined();
   });
 
+  it('shows a database that plain commands do not start, not only in the file (M37)', async () => {
+    const { code, out } = await init(
+      repo({
+        'package.json': JSON.stringify({
+          scripts: { start: 'node server.js' },
+          dependencies: { express: '5', mongoose: '9' },
+        }),
+        'server.js': "import mongoose from 'mongoose';\n",
+      }),
+    );
+    expect(code, out).toBe(0);
+    expect(out).toContain('Note: the app uses MongoDB (mongoose)');
+  });
+
   it('with two lock files, takes the one the CI or the Dockerfile installs from (M37)', () => {
     const files = {
       'package.json': '{"scripts":{"start":"node server.js"}}',

@@ -150,7 +150,12 @@ Wait for what the page shows (`await expect(page.getByRole('heading')).toBeVisib
 
 ## PR050
 
-**Database queries aren't counted** (warning). pairrun counts queries by adding logging flags to the database service's command and reading Postgres's log. That didn't work here; doctor says why. It works with the official `postgres` images. Set `app.database.queries: false` to switch the query count off and silence this.
+**Database queries aren't counted** (warning). pairrun counts queries by adding logging flags to the database service's command and reading Postgres's log. That didn't work here; doctor says why. It works with the official `postgres` images.
+
+With `app.database.queries: false`, pairrun leaves Postgres's log alone and counts the queries from the app's own OpenTelemetry spans. `pairrun init` writes that for Laravel, Rails and Spring Boot apps that have the guide's tracing file. doctor then warns only if no span arrives:
+
+- Take `queries: false` out, and the queries are counted in Postgres's log again; or
+- check that the app loads its tracing file when it starts with `app.start`.
 
 ## PR051
 

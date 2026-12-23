@@ -92,6 +92,8 @@ export interface Problem {
   readonly code: CodeName;
   /** What exactly is wrong, in this repository. */
   readonly detail: string;
+  /** What to do about it here, when that isn't the code's usual fix. */
+  readonly fix?: string;
 }
 
 /** Runs the checks and prints them. Exit 0 when nothing is an error, 4 otherwise. */
@@ -145,12 +147,12 @@ function finish(io: DoctorIo, problems: readonly Problem[], skippedRun: boolean)
 
 function report(io: DoctorIo, problems: readonly Problem[]): void {
   const marks = { error: '✗', warning: '⚠', info: 'ℹ' } as const;
-  for (const { code, detail } of problems) {
+  for (const { code, detail, fix } of problems) {
     const info = CODES[code];
     io.stdout(
       `${marks[info.severity]} ${code} ${info.title}\n` +
         `  ${detail}\n` +
-        `  Fix: ${info.fix}\n` +
+        `  Fix: ${fix ?? info.fix}\n` +
         `  ${codeUrl(code)}\n`,
     );
   }
@@ -508,13 +510,10 @@ async function trialRunIn(
       });
     }
   }
-  const probe = result.databaseProbe;
-  if (probe !== undefined && !probe.on) {
-    problems.push({ code: 'PR050', detail: probe.reason ?? 'The query log could not be read.' });
-  } else if (probe?.on === true) {
-    passed.push('database queries are counted');
-  }
   const spans = spanProblem(result, resolve(cwd, dirname(configFile)));
+  const queries = queryCount(result, spans === 'ok');
+  if (typeof queries === 'string') passed.push(queries);
+  else if (queries !== undefined) problems.push(queries);
   if (spans === 'ok') passed.push('server spans arrive (OpenTelemetry)');
   else if (spans !== undefined) problems.push({ code: 'PR054', detail: spans });
   if (result.config.app.mode === 'commands') {
@@ -541,6 +540,36 @@ async function trialRunIn(
   if (blocked.length > 0)
     problems.push({ code: 'PR053', detail: `Blocked: ${blocked.join(', ')}.` });
   return { problems, passed };
+}
+
+/**
+ * PR050 (D3): whether the queries are counted, as a line for what passed or as a problem. With
+ * `queries: false` the app's own spans count them (`init` writes that for apps with the guide's
+ * tracing file), so it is only a problem when no span arrives.
+ */
+export function queryCount(
+  result: Extract<CompareRefsResult, { kind: 'compared' }>,
+  spansArrive: boolean,
+): string | Problem | undefined {
+  const probe = result.databaseProbe;
+  if (probe === undefined) return undefined;
+  if (probe.on) return 'database queries are counted';
+  if (result.config.app.database?.queries !== false) {
+    return { code: 'PR050', detail: probe.reason ?? 'The query log could not be read.' };
+  }
+  if (!spansArrive) {
+    return {
+      code: 'PR050',
+      detail:
+        "app.database.queries is false, so only the app's own spans can count its queries, and none arrived while the flows ran.",
+      fix: "Take queries: false out of pairrun.yml, and pairrun counts them in Postgres's log. To count them from spans, check that the app loads its OpenTelemetry setup (the guide's tracing file) when it starts with app.start.",
+    };
+  }
+  return result.comparison.runs.some(
+    (run) => Object.keys(run.metrics?.spans?.systems ?? {}).length > 0,
+  )
+    ? "database queries are counted, from the app's spans"
+    : undefined;
 }
 
 /** Packages whose calls pairrun's Node preload turns into spans (D6c). */

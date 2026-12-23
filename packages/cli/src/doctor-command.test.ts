@@ -9,6 +9,7 @@ import {
   parseDoctorArgs,
   runDoctor,
   snapshotCommit,
+  queryCount,
   spanProblem,
   staticChecks,
   TRIAL_LOG,
@@ -242,6 +243,40 @@ describe('pairrun doctor: flow files (A6c)', () => {
     expect(text).toContain(
       "⚠ PR044 A flow file can't be loaded\n  perf/b.spec.ts: Cannot find package '@/lib/x'\n",
     );
+  });
+});
+
+describe('PR050: queries that should be counted (spec §13 M36)', () => {
+  const result = (probe: object | undefined, queries?: boolean, systems = {}) =>
+    ({
+      kind: 'compared',
+      config: { app: { database: { service: 'db', urlEnv: 'DATABASE_URL', queries } } },
+      ...(probe === undefined ? {} : { databaseProbe: probe }),
+      comparison: { runs: [{ metrics: { spans: { count: 3, systems } } }] },
+    }) as unknown as Parameters<typeof queryCount>[0];
+  const off = { on: false, reason: 'app.database.queries is false in pairrun.yml' };
+
+  it("doesn't warn about queries: false when the app's spans arrive", () => {
+    expect(queryCount(result(off, false, { postgresql: 'app' }), true)).toBe(
+      "database queries are counted, from the app's spans",
+    );
+    // The flows made no query: nothing to warn about, and nothing to claim.
+    expect(queryCount(result(off, false), true)).toBeUndefined();
+  });
+
+  it('gives advice that fits when none arrive', () => {
+    expect(queryCount(result(off, false), false)).toMatchObject({
+      code: 'PR050',
+      detail: expect.stringContaining('none arrived') as string,
+      fix: expect.stringContaining('Take queries: false out') as string,
+    });
+  });
+
+  it('still warns when the log should be read and is not', () => {
+    const problem = queryCount(result({ on: false, reason: 'no log' }, true), true);
+    expect(problem).toEqual({ code: 'PR050', detail: 'no log' });
+    expect(queryCount(result({ on: true }, true), false)).toBe('database queries are counted');
+    expect(queryCount(result(undefined), false)).toBeUndefined();
   });
 });
 

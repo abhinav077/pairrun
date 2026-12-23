@@ -635,7 +635,8 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       }
       sides[side] = new AppSide({
         side,
-        app: config.app,
+        // Marked secrets are the app's, whatever a guessed setup keeps away (`app.unset`).
+        app: marked === undefined ? config.app : { ...config.app, secrets: Object.keys(marked) },
         appDir: join(worktree, appPath),
         sourceRoot: worktree,
         project,

@@ -12,6 +12,7 @@ import { parse } from 'yaml';
 
 import { isDirectory, isRecord, listDirs, listFiles, readText } from './files.js';
 import { isLaravel, laravelApp } from './laravel.js';
+import { nodeDatabase, type NodeDatabase } from './node-database.js';
 import { isRails, railsApp } from './rails.js';
 import { isSpring, isSpringApp, springApp } from './spring.js';
 
@@ -66,11 +67,17 @@ export interface Detection {
    * it isn't Postgres. Then nothing that changes a database is written for plain commands.
    */
   readonly foreignDatabase?: boolean;
+  /** What was found that could lead to another database, in plain words (Node apps, §13 M36). */
+  readonly foreignReason?: string;
+  /** The same questions for a Compose file that runs the app (Node apps). */
+  readonly inCompose?: NodeDatabase['compose'];
   /**
    * Why no start command is written, when starting the app could already change a database pairrun
    * didn't start (spec §13 M35), or when there are several apps to choose from.
    */
   readonly noStart?: string;
+  /** Variables that get the same address as `postgres.urlEnv`, like DIRECT_URL. */
+  readonly sameAddress?: readonly string[];
   /** Variables of the shell that the app must not get (`app.unset`, spec §13 M35). */
   readonly unset?: readonly string[];
   /** The path the whole app is served under, like `/shop`; missing for `/`. */
@@ -134,7 +141,8 @@ export function detectProject(dir: string): Detection {
   const playwright = findPlaywright(dir);
   const lhci = findLhci(dir);
   const health = whole === undefined ? (other.health ?? findHealthPath(dir)) : other.health;
-  const postgres = pkg === undefined ? other.postgres : findPostgres(dir, pkg);
+  const node = pkg === undefined ? undefined : nodeStack(dir, pkg, commands);
+  const postgres = node?.postgres ?? other.postgres;
   const envExample = (whole?.envExample ?? exampleVariables(dir)).filter(
     (name) => name !== postgres?.urlEnv,
   );
@@ -143,6 +151,7 @@ export function detectProject(dir: string): Detection {
     ...(framework === undefined ? {} : { framework: framework.name }),
     ...commands,
     ...other,
+    ...node,
     compose,
     ...(playwright === undefined ? {} : { playwright }),
     ...(lhci === undefined ? {} : { lhci }),
@@ -196,6 +205,9 @@ function findFramework(pkg: PackageJson): Framework | undefined {
   return FRAMEWORKS.find(([name]) => name in deps)?.[1];
 }
 
+const SEED_SCRIPTS = ['seed', 'db:seed', 'seed:db'];
+const MIGRATE_SCRIPTS = ['db:migrate', 'migrate', 'migrate:deploy', 'prisma:migrate'];
+
 /** `npm run build`, `pnpm build` and so on, written so they work on a bare GitHub machine. */
 function nodeCommands(
   dir: string,
@@ -233,10 +245,8 @@ function nodeCommands(
     );
   }
 
-  const seedScript = ['seed', 'db:seed', 'seed:db'].find((name) => scripts[name] !== undefined);
-  const migrateScript = ['db:migrate', 'migrate', 'migrate:deploy', 'prisma:migrate'].find(
-    (name) => scripts[name] !== undefined,
-  );
+  const seedScript = SEED_SCRIPTS.find((name) => scripts[name] !== undefined);
+  const migrateScript = MIGRATE_SCRIPTS.find((name) => scripts[name] !== undefined);
   const migrate =
     migrateScript !== undefined
       ? `${run} ${migrateScript}`
@@ -682,37 +692,41 @@ function containerPort(service: ComposeService): number | undefined {
 // Postgres and the app's variables
 // ---------------------------------------------------------------------------
 
-const POSTGRES_DRIVERS = [
-  'pg',
-  'postgres',
-  'pg-promise',
-  '@neondatabase/serverless',
-  '@vercel/postgres',
-  '@prisma/adapter-pg',
-];
-
-function findPostgres(dir: string, pkg: PackageJson): Detection['postgres'] {
-  const deps = { ...pkg.devDependencies, ...pkg.dependencies };
-  const prisma = /provider\s*=\s*"postgres(ql)?"/.test(readText(join(dir, 'prisma/schema.prisma')));
-  if (!prisma && !POSTGRES_DRIVERS.some((name) => name in deps)) return undefined;
-  const names = new Map<string, number>();
-  for (const file of sourceFiles(dir)) {
-    for (const match of readText(file).matchAll(
-      /process\.env\.([A-Z_]*(?:DATABASE|POSTGRES|PG|DB)[A-Z_]*URL)\b/g,
-    )) {
-      const name = match[1] ?? '';
-      names.set(name, (names.get(name) ?? 0) + 1);
-    }
-  }
-  for (const file of ['drizzle.config.ts', 'drizzle.config.js', 'prisma/schema.prisma']) {
-    const found = /env\(\s*"([A-Z_]+)"\s*\)|process\.env\.([A-Z_]+URL)/.exec(
-      readText(join(dir, file)),
-    );
-    const name = found?.[1] ?? found?.[2];
-    if (name !== undefined) names.set(name, (names.get(name) ?? 0) + 10);
-  }
-  const urlEnv = [...names].toSorted((a, b) => b[1] - a[1])[0]?.[0] ?? 'DATABASE_URL';
-  return { urlEnv };
+/** Whose database a Node app would use, with the commands `init` would write (spec §13 M36). */
+function nodeStack(
+  dir: string,
+  pkg: PackageJson,
+  commands: Pick<Detection, 'migrate' | 'seed'>,
+): Pick<
+  Detection,
+  | 'postgres'
+  | 'foreignDatabase'
+  | 'foreignReason'
+  | 'inCompose'
+  | 'noStart'
+  | 'unset'
+  | 'sameAddress'
+> {
+  const script = (names: readonly string[]): string[] =>
+    names.filter((name) => pkg.scripts?.[name] !== undefined).slice(0, 1);
+  const migrate = script(MIGRATE_SCRIPTS);
+  const found = nodeDatabase(dir, {
+    start: ['build', 'start'],
+    seed: [
+      ...script(SEED_SCRIPTS),
+      ...(migrate.length > 0 || commands.migrate === undefined ? migrate : [commands.migrate]),
+    ],
+  });
+  return {
+    ...(found.postgres ? { postgres: { urlEnv: found.urlEnv ?? 'DATABASE_URL' } } : {}),
+    ...(found.foreign === undefined ? {} : { foreignDatabase: true, foreignReason: found.foreign }),
+    ...(found.noStart === undefined ? {} : { noStart: found.noStart }),
+    ...(found.others.length === 0 || found.foreign !== undefined
+      ? {}
+      : { sameAddress: found.others }),
+    ...(found.unset.length === 0 ? {} : { unset: found.unset }),
+    inCompose: found.compose,
+  };
 }
 
 function exampleVariables(dir: string): string[] {

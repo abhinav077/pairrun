@@ -87,6 +87,12 @@ export async function chooseApp(
       if (!Number.isInteger(port) || port < 1 || port > 65_535) {
         throw new ConfigError(`The port must be a whole number from 1 to 65535`);
       }
+      const own = detection.inCompose?.(composeApp);
+      if (own?.noStart !== undefined) {
+        throw new ConfigError(`pairrun writes no setup that starts the app: ${own.noStart}`);
+      }
+      const { seed } = seedOf(detection);
+      if (own?.foreign !== undefined && seed !== undefined) said.push(noSeed(own.foreign, seed));
       return {
         mode: 'compose',
         compose: composeApp.file,
@@ -95,7 +101,8 @@ export async function chooseApp(
         ...(composeApp.postgres[0] === undefined
           ? {}
           : { database: databaseOf(composeApp.postgres[0], detection) }),
-        ...seedOf(detection),
+        ...(own?.foreign !== undefined || seed === undefined ? {} : { seed }),
+        ...(own === undefined || own.unset.length === 0 ? {} : { unset: own.unset }),
       };
     }
   }
@@ -123,17 +130,23 @@ export async function chooseApp(
   }
   const { seed } = seedOf(detection);
   if (detection.foreignDatabase === true && seed !== undefined) {
-    said.push(
-      `no app.seed: pairrun can't be sure the app uses the database pairrun starts, and this could change another one, like your own. Once the app reads its address from a variable, set it to: ${seed}`,
-    );
+    said.push(noSeed(detection.foreignReason, seed));
   }
+  // Variables next to the main one get the same address, so the app has one database (§13 M36).
+  const same = detection.postgres === undefined ? [] : (detection.sameAddress ?? []);
+  const withAddress = (command: string): string =>
+    same.length === 0
+      ? command
+      : `export ${same.map((name) => `${name}="$${urlEnv(detection)}"`).join(' ')} && ${command}`;
   return {
     mode: 'commands',
-    ...(detection.build === undefined ? {} : { build: detection.build }),
-    start,
+    ...(detection.build === undefined ? {} : { build: withAddress(detection.build) }),
+    start: withAddress(start),
     ...(dbFile === undefined ? {} : { services: dbFile }),
     ...(dbService === undefined ? {} : { database: databaseOf(dbService, detection) }),
-    ...(detection.foreignDatabase === true || seed === undefined ? {} : { seed }),
+    ...(detection.foreignDatabase === true || seed === undefined
+      ? {}
+      : { seed: withAddress(seed) }),
     ...(detection.unset === undefined ? {} : { unset: detection.unset }),
   };
 }
@@ -154,4 +167,11 @@ function seedOf(detection: Detection): { seed?: string } {
     return seed === undefined ? {} : { seed };
   }
   return { seed: seed === undefined ? migrate : `${migrate} && ${seed}` };
+}
+
+/** The comment and note that say why there is no seed command, and what it would have been. */
+function noSeed(reason: string | undefined, seed: string): string {
+  return reason === undefined
+    ? `no app.seed: pairrun can't be sure the app uses the database pairrun starts, and this could change another one, like your own. Once the app reads its address from a variable, set it to: ${seed}`
+    : `no app.seed: ${reason}. So this could change a database that isn't pairrun's, like your own. Once you are sure it can't, set app.seed to: ${seed}`;
 }

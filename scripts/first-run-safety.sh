@@ -55,6 +55,18 @@ in_env_file() {
   printf 'DATABASE_URL=%s\n' "$url" > .env.live
   sed -i 's#"seed": "node seed.js"#"seed": "set -a; . ./.env.live; node seed.js"#' package.json
 }
+# In a script that package.json names without its ending, in a folder of scripts.
+in_scripts_folder() {
+  mkdir scripts
+  sed "s#process.env.DATABASE_URL#'$url'#" db.js > scripts/db.js
+  sed "s#'\./#'../#; s#'\.\./db.js'#'./db.js'#" seed.js > scripts/seed.js
+  sed -i 's#"seed": "node seed.js"#"seed": "node scripts/seed"#' package.json
+}
+# At its start, in parts: without the seed, starting would still replace the tables. No setup at all.
+at_start() {
+  in_parts
+  sed -i 's#"start": "node server.js"#"start": "node seed.js \&\& node server.js"#' package.json
+}
 # In a second variable, which the shell has too. Here pairrun can write the seed.
 in_second_variable() {
   sed -i 's#connectionString: process.env.DATABASE_URL#connectionString: process.env.DIRECT_URL ?? process.env.DATABASE_URL#' db.js
@@ -71,14 +83,18 @@ try() {
   export DATABASE_URL=$url DIRECT_URL=$url DB_HOST=127.0.0.1 DB_PORT=$port
   # Without pairrun.yml. An app without its own data may fail: only the live database counts here.
   eval "$pairrun compare --base main --pr pr --out '$work/$case-out'" > "$work/$case-none.log" 2>&1 || true
-  eval "$pairrun init --yes" > "$work/$case-init.log" 2>&1
+  if ! eval "$pairrun init --yes" > "$work/$case-init.log" 2>&1; then
+    echo 'no setup' > "$work/$case-seed"
+    echo "$seeds" > "$work/$case-expected"
+    return
+  fi
   eval "$pairrun doctor" > "$work/$case-doctor.log" 2>&1 || true
   if grep --quiet '^  seed: ' pairrun.yml; then echo yes; else echo no; fi > "$work/$case-seed"
   echo "$seeds" > "$work/$case-expected"
 }
 
-cases=(in_code in_parts in_env_file in_second_variable)
-expected=(no no no yes)
+cases=(in_code in_parts in_env_file in_scripts_folder at_start in_second_variable)
+expected=(no no no no 'no setup' yes)
 for i in "${!cases[@]}"; do
   (try "${cases[$i]}" "${expected[$i]}") &
 done
@@ -89,8 +105,12 @@ failed=0
 for case in "${cases[@]}"; do
   echo "== $case: app.seed written: $(cat "$work/$case-seed")"
   grep --max-count 1 'no app.seed' "$work/$case-init.log" || true
+  if [ "$(cat "$work/$case-seed")" = 'no setup' ]; then
+    grep --max-count 1 'writes no command' "$work/$case-init.log" || { tail -n 20 "$work/$case-init.log"; failed=1; }
+    continue
+  fi
   # Without the setup having run, an untouched database would prove nothing.
-  grep --quiet 'The app builds, starts and seeds\|the app builds, starts and seeds\|PR0[34][0-9]' "$work/$case-doctor.log" ||
+  grep --quiet 'the app builds, starts and seeds\|the app builds and starts\|PR0[34][0-9]' "$work/$case-doctor.log" ||
     { echo "doctor didn't get to run the app:"; tail -n 20 "$work/$case-doctor.log"; failed=1; }
   if [ "${PAIRRUN:-}" = '' ] && ! cmp --quiet "$work/$case-seed" "$work/$case-expected"; then
     echo "expected: $(cat "$work/$case-expected")"

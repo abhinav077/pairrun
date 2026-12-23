@@ -36,7 +36,9 @@ Already using Lighthouse CI? `npx pairrun init --from-lhci` turns its URLs and s
 
 **Your own database.** pairrun starts a Postgres of its own for each side and gives the app its address in one variable, like `DATABASE_URL`. A seed often empties the tables first, so `init` writes your seed and migrate commands only when it finds nothing that could lead them to another database. It looks at your scripts, your database library's settings, `.env` files and the code. If it finds something, like an address in the code, a host in `DB_HOST`, or a script that loads its own `.env` file, `pairrun.yml` has no `app.seed`, and a comment at the top says which file it was. Fix that (read the address from one variable), or set `app.seed` yourself once you are sure. Runs without a `pairrun.yml` follow the same rule.
 
-This is a search for the usual ways, not a proof. Look at `app.seed`, `app.build` and `app.start` in `pairrun.yml` before the first run, and don't have the address of a real database in your shell when you try it.
+If starting the app itself changes tables (migrations in the start script, `sync()` in the code) and that may not be pairrun's database, `init` writes no setup and says why. Without `DB_HOST`, most drivers go to `localhost`, which on your machine can be your own database.
+
+This is a search for the usual ways, not a proof. It doesn't look at caches and search engines (Redis, Elasticsearch). Look at `app.seed`, `app.build` and `app.start` in `pairrun.yml` before the first run, and don't have the address of a real database in your shell when you try it.
 
 `app.unset`, when `init` writes it, lists variables your shell may have that the app doesn't get. If the app needs one, name it under `app.secrets`.
 

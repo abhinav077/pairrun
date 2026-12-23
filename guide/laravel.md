@@ -26,7 +26,10 @@ app:
 - **No `seed`?** `init` leaves it out when it can't be sure your app uses the database pairrun starts: the command would then change another one, like your own. Once the app reads its address from a variable, add the command `init` printed.
 - **The seeder** should make the same rows every time. With factories, put `fake()->seed(1);` at the top of `DatabaseSeeder`'s `run()`.
 - **PHP's version:** GitHub's `ubuntu-latest` has PHP 8.5, `ubuntu-24.04` has 8.3 (the workflows' `runs-on` input). For another version or a missing extension, use Docker Compose (below).
-- **Redis or Memcached:** if the app uses one, the Compose file in `services` has to start it too.
+- **Redis or Memcached:** if the app uses one, the Compose file in `services` has to start it too, on a fixed port you give the app in `start`. Or keep it out: `CACHE_STORE=file SESSION_DRIVER=file QUEUE_CONNECTION=sync` in `start`. Maintenance mode can ask Redis too, on every page: `APP_MAINTENANCE_DRIVER=file`.
+- **A page cache** (such as `spatie/laravel-responsecache`) answers every visit after the first, so none of the page's own code runs and a slow controller or an N+1 can't show. Turn it off for pairrun: `RESPONSE_CACHE_ENABLED=false` in `start`, if your config reads it.
+- **A health route that needs the tables:** `seed` runs only after `ready` answers 200. If yours says 503 until the migrations have run, or every page redirects to an installer, put `php artisan migrate --force` (or what marks the app as installed) at the end of `build`. The database is already up by then.
+- **`.env.production` in the repository:** with `APP_ENV=production` Laravel reads that file instead of `.env`, so the test key isn't there and every page is a 500. Use another name, such as `APP_ENV=staging`.
 - **Your own keys** (Stripe and so on), and `COMPOSER_AUTH` for private packages, go under `app.secrets`.
 
 ## The line behind a finding

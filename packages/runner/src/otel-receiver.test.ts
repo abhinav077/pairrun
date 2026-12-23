@@ -193,6 +193,32 @@ describe('OtelReceiver', () => {
     expect(run?.systems).toEqual({ sqlite: 'app' });
   });
 
+  it('keeps the spans of a flow without steps, and of what comes before the first one', async () => {
+    const receiver = await start();
+    const send = (sql: string) =>
+      post(receiver.port, '/v1/traces', encodeTraceJson([query(Date.now(), sql)]), {
+        'content-type': 'application/json',
+      });
+    const without = receiver.beginRun();
+    await send('select a from no_step_t');
+    const run = await without.finish([]);
+    expect(run?.spans).toBe(1);
+    expect(run?.queries?.steps.map((s) => [s.step, s.queries.map((q) => q.sql)])).toEqual([
+      ['', ['select a from no_step_t']],
+    ]);
+
+    const recorder = receiver.beginRun();
+    await send('select a from before_t');
+    await new Promise((done) => setTimeout(done, 5));
+    recorder.mark('list');
+    await send('select a from list_t');
+    const steps = (await recorder.finish([]))?.queries?.steps;
+    expect(steps?.map((s) => [s.step, s.queries.map((q) => q.sql)])).toEqual([
+      ['', ['select a from before_t']],
+      ['list', ['select a from list_t']],
+    ]);
+  });
+
   it('drops spans outside a run, and metrics and logs', async () => {
     const receiver = await start();
     const outside = await post(

@@ -247,7 +247,8 @@ export class OtelReceiver {
   beginRun(overrides: { readonly logOn?: boolean } = {}): SpanRecorder {
     const spans: Span[] = [];
     this.#recording = spans;
-    const marks: QueryMark[] = [];
+    // The run's start: what comes before the first step, or in a flow with none, belongs to it.
+    const marks: QueryMark[] = [{ index: 0, step: '', sentAt: this.#now() }];
     let finished = false;
     return {
       mark: (step) => {

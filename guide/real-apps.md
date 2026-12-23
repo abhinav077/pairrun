@@ -18,7 +18,10 @@ The seed runs once per side, before the first run. The database is then saved an
 
 With plain commands, pairrun starts and resets only Postgres. For MySQL, MongoDB and others, run the app with Docker Compose (`app.compose`) and the database as a service next to it, so each side gets its own. What a flow writes there stays for the next run, unless [`app.reset`](#resetting-services-between-runs-appreset) puts it back.
 
-In a Node app, pairrun counts the queries to MySQL and SQLite by itself. It doesn't see **MongoDB**: for that, start the app with OpenTelemetry's own packages (`@opentelemetry/sdk-node` and `@opentelemetry/instrumentation-mongodb`, sending to `OTEL_EXPORTER_OTLP_ENDPOINT`, which pairrun sets). An N+1 is then found, but without the line that sent it: MongoDB's driver sends a query when the caller is no longer on the stack.
+In a Node app, pairrun counts the queries to MySQL and SQLite by itself. It doesn't see **MongoDB**: for that, start the app with OpenTelemetry's own packages (`@opentelemetry/sdk-node` and `@opentelemetry/instrumentation-mongodb`, sending to `OTEL_EXPORTER_OTLP_ENDPOINT`, which pairrun sets). The queries are then counted, but with two limits:
+
+- No line: MongoDB's driver sends a query when the caller is no longer on the stack.
+- Its traces name only the operation and the collection (`find clients`), so all lookups in one collection look the same. If the page already did a few, an N+1 shows as "more queries", which warns and doesn't block.
 
 ## Another version of Node
 

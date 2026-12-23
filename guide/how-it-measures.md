@@ -83,6 +83,8 @@ Queries from spans follow the database rules above (more queries, N+1 queries pe
 
 **Slower request handlers.** When the app sends spans for its own requests (its OpenTelemetry setup does; pairrun's preload doesn't), pairrun compares how long each route took per request. When a page or the server got slower, the comment names the route that did, if it took at least 5 ms and 20% longer, and its file and line when the span has them (how, for [Django](django.md#the-line-behind-a-finding), [Laravel](laravel.md#the-line-behind-a-finding), [Rails](rails.md#the-line-behind-a-finding) and [Spring Boot](spring.md#the-line-behind-a-finding)). It explains a slowdown the paired statistics found; it never makes a verdict.
 
+A handler that only **waits** (for a timer, a file or another service) uses no CPU, so no profile shows it. In a plain Express app the spans carry no line either: pairrun then finds the slower page and names the route, if spans are set up, but not the line.
+
 `app.otel: false` turns all of it off. Limits: spans are read during the run plus a short wait for the last ones; an app that batches its spans for longer than 2 seconds loses its last ones. Other languages need their own OpenTelemetry setup (for Go, `otelsql` and `otelhttp`, about 40 lines).
 
 ## Memory growth

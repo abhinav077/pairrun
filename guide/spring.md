@@ -83,6 +83,15 @@ Query plans and slower queries (`EXPLAIN`) come from Postgres's log, so they're 
 
 A Compose file that builds your `Dockerfile`, with the database as a second service, works too, and gives each side a database of its own, MySQL included. `init` takes it only when every address it finds there is one of the file's own services, and nothing brings other settings into the container: a mounted file, a secret, an argument such as `--spring.datasource.url`, or a settings file copied in the `Dockerfile`. One that runs `spring-boot:run` isn't a fair thing to measure, so `init` leaves it alone.
 
+**For the exact line** (above), `Tracing.java` looks the code up in the sources, and the last stage of most Dockerfiles holds only the jar. Then a problem is still found, but often without its line. Copy the sources into the app's folder too, best in a `Dockerfile` of its own for pairrun, so the image you ship stays small:
+
+```dockerfile
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+COPY . .
+COPY --from=build /src/target/*.jar app.jar
+```
+
 ## H2 and SQLite
 
 Both work. What a flow writes stays for the next run, because pairrun can only put Postgres back. `init` writes the in-memory address into `app.start`, so a variable can't change it. For a file, it does so only when the file is in the app's folder.

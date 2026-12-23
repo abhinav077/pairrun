@@ -14,6 +14,8 @@ app:
 
 The seed runs once per side, before the first run. The database is then saved and put back before every run (see below), so the seed's data is there for each run without seeding again.
 
+If something in the app still works in the background after the seed's requests (a job, or one service telling another), let the seed wait until the result is there, not for a fixed number of seconds. A wait that is long enough most of the time fails once in a while, and then the run stops, on base or on the PR.
+
 ## A database other than Postgres
 
 With plain commands, pairrun starts and resets only Postgres. For MySQL, MongoDB and others, run the app with Docker Compose (`app.compose`) and the database as a service next to it, so each side gets its own. What a flow writes there stays for the next run, unless [`app.reset`](#resetting-services-between-runs-appreset) puts it back.
@@ -31,6 +33,11 @@ export PATH="$(ls -d /opt/hostedtoolcache/node/22.*/x64/bin | tail -1):$PATH" &&
 ## A build that needs more than `build`
 
 `init` takes the build script it finds in `package.json` or `composer.json`. When a project builds another way in its own CI, or commits the built files, that script may be out of date. If `doctor` says the build fails, compare `app.build` with the build step in your workflow or `Dockerfile`.
+
+Two more reasons a build that works for you fails here:
+
+- **A folder that isn't in git.** pairrun builds a fresh checkout. If the app expects a folder you once made by hand, such as `data/` for a SQLite file, make it in `app.build`: `mkdir -p data && …`.
+- **A package that downloads from GitHub while it installs.** Without a login, GitHub allows only so many of these calls per address, and its own machines share addresses. The build then stops with `403` now and then, on either side. Run the job again.
 
 ## More rows, so slow queries show (`app.seed_scale`)
 

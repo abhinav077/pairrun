@@ -94,13 +94,14 @@ class TracingServiceProvider extends ServiceProvider
     /**
      * PHP's own server and Apache keep the connection open until PHP is done, so the browser would
      * wait for the spans to be sent. With the length it knows it has the whole page. Left alone
-     * when something else could still change the length.
+     * when something else could still change the length. A length that is already there is
+     * replaced: a full-page cache keeps the one of the visit it saved, and changes the page after.
      */
     private function giveLength(Request $request, Response $response): void
     {
         $content = $response->getContent(); // false for a file or a stream
         if (is_string($content) && $response->getStatusCode() === 200 && ! $request->isMethod('HEAD')
-            && ! $response->headers->has('Content-Length') && ! $response->headers->has('Transfer-Encoding')
+            && ! $response->headers->has('Transfer-Encoding')
             && ! ini_get('zlib.output_compression') && ! headers_sent() && ! ob_get_length()) {
             $response->headers->set('Content-Length', (string) strlen($content));
         }

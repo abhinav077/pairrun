@@ -85,6 +85,6 @@ A Compose file for development (`bin/rails server` without production mode, the 
 With plain commands, pairrun starts and resets only Postgres.
 
 - **MySQL or MariaDB:** use Docker Compose with the database as a service, so each side gets its own.
-- **SQLite:** works, but the file isn't put back between runs: what a flow writes is still there for the next one. `init` adds `env -u DATABASE_URL`, since Rails would use that address instead of the file if your shell has one.
+- **SQLite:** works, but the file isn't put back between runs: what a flow writes is still there for the next one. `init` adds `env -u DATABASE_URL`, since Rails would use that address instead of the file if your shell has one. If the server needs its tables as soon as it starts (Solid Queue inside Puma does), it stops before `app.seed` can make them: put `bin/rails db:prepare` in `app.build`.
 
 For both, the queries are counted only from spans, so add the file above.

@@ -721,6 +721,16 @@ case "$FAKE_DOCKER" in
     echo "Run 'docker --help' for more information" >&2
     exit 1
     ;;
+  busy-once)
+    if [ "$(wc -l < "$FAKE_DOCKER_DIR/calls")" -eq 1 ]; then
+      echo 'Error response from daemon: toomanyrequests: You have reached your pull rate limit.' >&2
+      exit 1
+    fi
+    ;;
+  busy)
+    echo 'Error response from daemon: toomanyrequests: You have reached your pull rate limit.' >&2
+    exit 1
+    ;;
   hang)
     exec sleep 30
     ;;
@@ -840,6 +850,31 @@ describe.skipIf(process.platform === 'win32')('talking to docker (a stand-in doc
     expect(error.message).toMatch(
       /^Docker Compose couldn't download the images of the Compose project pairrun-test-fake: /,
     );
+  });
+
+  it('tries a download again after a pause when the registry has had too many requests', async () => {
+    const lines: string[] = [];
+    const busy = (mode: string): ComposeProject =>
+      new ComposeProject('pairrun-test-fake', 'fake.json', {
+        cwd: folder,
+        env: fakeEnv(mode),
+        log: (line) => lines.push(line),
+        registryPausesMs: [1, 1],
+      });
+    rmSync(join(folder, 'calls'), { force: true });
+    await busy('busy-once').up({ timeoutSec: 30 });
+    expect(calls()).toHaveLength(2);
+    expect(lines).toEqual([
+      "pairrun: the registry has had too many requests from this machine's address; trying again in 0 s…",
+    ]);
+
+    const error = await composeError(busy('busy').pull(['db']));
+    expect(error.tail.join('\n')).toMatch(/toomanyrequests/);
+    expect(calls()).toHaveLength(3);
+
+    // Any other failure is final.
+    await composeError(busy('fail').pull(['db']));
+    expect(calls()).toHaveLength(1);
   });
 
   it("reads an image's start command, and gives undefined when docker can't say", async () => {

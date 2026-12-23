@@ -643,6 +643,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         workDir,
         env: secrets.env,
         cleanup,
+        log,
         ...(signal === undefined ? {} : { signal }),
         ...(env['PAIRRUN_DOCKER_CACHE'] === 'gha' ? { dockerCache: 'gha' as const } : {}),
         ...(guessed !== undefined
@@ -738,8 +739,9 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
       });
     }
 
+    const tryAgain = { log, aborted: () => signal?.aborted === true };
     log('pairrun: starting both apps…');
-    const started = await bothSides(sides, (side) => side.start(), log);
+    const started = await bothSides(sides, (side) => startSide(side, tryAgain), log);
     if (started !== undefined) return failed('start', started);
     log(`pairrun: base at ${sides.base.url}, PR at ${sides.pr.url}`);
     const probesAtStart = { base: sides.base.databaseProbe, pr: sides.pr.databaseProbe };
@@ -747,7 +749,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     checkAborted();
 
     if (config.app.seed !== undefined) log('pairrun: seeding both databases…');
-    const seeded = await bothSides(sides, (side) => side.seed(), log);
+    const seeded = await bothSides(sides, (side) => seedSide(side, tryAgain), log);
     if (seeded !== undefined) return failed('seed', seeded);
     checkAborted();
 
@@ -1099,6 +1101,61 @@ export function comparisonProbe(
   if (base === undefined || pr === undefined) return undefined;
   if (!base.on) return base;
   return pr;
+}
+
+/** What the second try needs of a side. */
+type Startable = Pick<AppSide, 'side' | 'start' | 'seed' | 'startOver' | 'canSeedAgain'>;
+
+interface TryAgain {
+  readonly log: (line: string) => void;
+  readonly aborted: () => boolean;
+}
+
+/**
+ * Starts a side's app, and once more if that fails: a start that fails now and then would
+ * otherwise blame the PR for it (7 of about 190 runs of one app, §13 M13's replays). An app that
+ * really doesn't start fails twice.
+ */
+export async function startSide(side: Startable, again: TryAgain): Promise<void> {
+  try {
+    await side.start();
+  } catch (error) {
+    if (!(error instanceof AppStageError) || again.aborted()) throw error;
+    noteSecondTry(side, "didn't start", error, again.log);
+    await side.startOver('start');
+  }
+}
+
+/** Seeds a side, and once more from an empty database if that fails, for the same reason. */
+export async function seedSide(side: Startable, again: TryAgain): Promise<void> {
+  try {
+    await side.seed();
+  } catch (error) {
+    if (!(error instanceof AppStageError) || again.aborted() || !side.canSeedAgain) {
+      throw error;
+    }
+    noteSecondTry(side, "couldn't be seeded", error, again.log);
+    try {
+      await side.startOver('seed');
+      await side.seed();
+    } catch (second) {
+      // Not back up from nothing (a build that makes the tables, say): the first failure says more.
+      if (second instanceof AppStageError && second.stage !== 'seed') throw error;
+      throw second;
+    }
+  }
+}
+
+function noteSecondTry(
+  side: Startable,
+  what: string,
+  error: AppStageError,
+  log: (line: string) => void,
+): void {
+  log(
+    `pairrun: ${side.side} ${what}: ${error.message.replace(/\.$/, '')}. Trying once more, in case that was chance…`,
+  );
+  printTail(log, error.tail);
 }
 
 /**

@@ -578,6 +578,35 @@ if (!response.ok) process.exit(1);
       expect(log).toEqual([]);
     });
 
+    it('starts over after a failed seed with a new app and empty services', async () => {
+      const { side, cleanup, log, workDir } = makeSide(
+        commandsApp({ start: 'node server.mjs', services: 'docker-compose.services.yml' }),
+        { 'server.mjs': SERVER, 'docker-compose.services.yml': SERVICES },
+      );
+      try {
+        await side.prepare();
+        await side.start();
+        const first = side.url;
+        const project = new ComposeProject(
+          projects.at(-1) ?? '',
+          join(workDir, 'pr.compose.json'),
+          { cwd: workDir, env: process.env },
+        );
+        await project.exec('cache', 'echo half a seed > /tmp/rows');
+        // A start alone leaves the services as they are.
+        await side.startOver('start');
+        const { tail } = await project.exec('cache', 'cat /tmp/rows');
+        expect(tail).toEqual(['half a seed']);
+        await side.startOver('seed');
+        expect((await fetch(side.url)).status).toBe(200);
+        await expect(fetch(first)).rejects.toThrow();
+        await expect(project.exec('cache', 'cat /tmp/rows')).rejects.toThrow();
+      } finally {
+        await cleanup.runAll();
+      }
+      expect(log).toEqual([]);
+    });
+
     it("says which services there are when app.reset names one the file doesn't have", async () => {
       const { side, cleanup } = makeSide(
         commandsApp({

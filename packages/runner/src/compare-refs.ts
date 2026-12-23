@@ -682,7 +682,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     };
 
     log('pairrun: preparing both sides…');
-    const prepared = await bothSides(sides, (side) => side.prepare());
+    const prepared = await bothSides(sides, (side) => side.prepare(), log);
     if (prepared !== undefined) return failed('start', prepared);
     for (const warning of new Set([...sides.base.warnings, ...sides.pr.warnings])) {
       log(`pairrun: warning: ${warning}`);
@@ -739,7 +739,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     }
 
     log('pairrun: starting both apps…');
-    const started = await bothSides(sides, (side) => side.start());
+    const started = await bothSides(sides, (side) => side.start(), log);
     if (started !== undefined) return failed('start', started);
     log(`pairrun: base at ${sides.base.url}, PR at ${sides.pr.url}`);
     const probesAtStart = { base: sides.base.databaseProbe, pr: sides.pr.databaseProbe };
@@ -747,7 +747,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
     checkAborted();
 
     if (config.app.seed !== undefined) log('pairrun: seeding both databases…');
-    const seeded = await bothSides(sides, (side) => side.seed());
+    const seeded = await bothSides(sides, (side) => side.seed(), log);
     if (seeded !== undefined) return failed('seed', seeded);
     checkAborted();
 
@@ -1102,15 +1102,18 @@ export function comparisonProbe(
 }
 
 /**
- * Runs one stage on both sides at once. A base failure is thrown (pairrun's
- * error); a PR failure is returned, since it's the comparison's result.
+ * Runs one stage on both sides at once. A base failure is logged with its last
+ * lines and thrown (pairrun's error); a PR failure is returned, since it's the comparison's result.
  */
 async function bothSides(
   sides: Readonly<Record<Side, AppSide>>,
   stage: (side: AppSide) => Promise<void>,
+  log: (line: string) => void,
 ): Promise<AppStageError | undefined> {
   const [base, pr] = await Promise.allSettled([stage(sides.base), stage(sides.pr)]);
-  if (base.status === 'rejected') throw base.reason;
+  if (base.status === 'rejected') {
+    throw base.reason instanceof AppStageError ? withTail(base.reason, log) : base.reason;
+  }
   if (pr.status === 'fulfilled') return undefined;
   if (pr.reason instanceof AppStageError) return pr.reason;
   throw pr.reason;

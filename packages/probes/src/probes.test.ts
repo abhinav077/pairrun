@@ -78,6 +78,19 @@ describe('normalizeUrl', () => {
     );
     expect(key('/assets/index-BIJDcSPN.js')).toBe('/assets/:hash.js');
     expect(key('/assets/index-qWERtyUi.css')).toBe('/assets/:hash.css');
+    // Uploads with a long random name that happens to have no digit (M37, a Bagisto shop).
+    expect(key('/cache/medium/product/3/YuBHFXVcZQjkOIWgZEFUKfiJSAZqsqIYETpXrKsd.webp')).toBe(
+      '/cache/medium/product/:id/:hash.webp',
+    );
+    // Long names people can read stay.
+    for (const name of [
+      'getHTMLElementByXPathExpression',
+      'AutomaticSyncSettingsProviderWithRetry',
+      'doNotShowItToMeAgainOrIfPossible',
+      'internationalizationconfiguration',
+    ]) {
+      expect(key(`/assets/${name}.js`)).toBe(`/assets/${name}.js`);
+    }
     // Vite hashes holding `-` or `_` (found in the M13 replay of excalidraw).
     expect(key('/assets/index-DlIy-nGY.js')).toBe('/assets/:hash.js');
     expect(key('/assets/index-_VvfBPZD.css')).toBe('/assets/:hash.css');

@@ -26,6 +26,8 @@ app:
 - **The tables:** Flyway and Liquibase make them when the app starts. If the app has neither and leaves it to you, `init` adds `SPRING_JPA_HIBERNATE_DDL_AUTO=update`, which makes them from your entities in pairrun's own database.
 - **Rows:** `init` uses a file such as `db/seed.sql` if there is one. It should make the same rows every time, so no `random()`. For a `data.sql`, add `SPRING_SQL_INIT_MODE=always` to `app.start`.
 - **`ready`:** `/actuator/health` if you have the actuator. With Spring Security, let everybody see it: `requestMatchers("/actuator/health").permitAll()`.
+- **An app that opens several ports:** pairrun gives one, `$PORT`, and runs two copies side by side. Work the others out from it, so the copies don't clash: `ADMIN_PORT=$((PORT + 1000))`.
+- **`git-commit-id-plugin`** in an old version can't read the way pairrun checks a commit out (a git worktree), and the build stops with "Missing unknown" and a commit's number. Add `-Dmaven.gitcommitid.skip=true` to `build`.
 - **HTTPS:** pairrun opens the app on `http://localhost`. `init` turns off `server.ssl` and secure session cookies in `app.start`. A redirect to `https://` in your code has to depend on a setting of yours.
 - **Java's version:** GitHub's machines have several. pairrun's Action takes the oldest one that is new enough for what `.java-version`, `.sdkmanrc`, `.tool-versions`, `mise.toml`, the `pom.xml` or the Gradle files say (with `gradle.properties` and `gradle/libs.versions.toml`), for both base and the PR; 17 when they say nothing. When they name one in a way pairrun can't read, the machine's default Java stays, and the run says so. A Java that `actions/setup-java` set up before it stays. pairrun downloads none: for another version, use that step.
 

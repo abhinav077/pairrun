@@ -245,9 +245,27 @@ describe('RunCollector', () => {
     r('LCP', 250, 1000); // the load's later reports don't move it
     c.network.startStep('open product');
     r('TTFB', 30, 2000); // a second load: not the one LCP is from
-    r('LCP', 300, 1000);
     c.network.endStep();
-    expect(await c.metrics()).toMatchObject({ lcp: 300, ttfb: 20, loadStep: 'open shop' });
+    expect(await c.metrics()).toMatchObject({ lcp: 250, ttfb: 20, loadStep: 'open shop' });
+  });
+
+  it('takes no LCP from a later step of the same page (M13, memos #6528)', async () => {
+    const run = async (steps: readonly string[]): Promise<number | undefined> => {
+      const c = new RunCollector(APP);
+      for (const [index, step] of steps.entries()) {
+        if (step !== '') c.network.startStep(step);
+        c.record({ name: 'LCP', value: 500 * (index + 1), timeOrigin: 1000, url: `${APP}/` });
+        if (step !== '') c.network.endStep();
+      }
+      return (await c.metrics()).lcp;
+    };
+    // A script scrolls in the second step, and something larger comes into view.
+    expect(await run(['open', 'scroll'])).toBe(500);
+    // Between the steps the page may still be painting what it loaded.
+    expect(await run(['open', '', 'scroll'])).toBe(1000);
+    // Loaded outside any step: nothing says when loading ended.
+    expect(await run(['', 'scroll'])).toBe(1000);
+    expect(await run([''])).toBe(500);
   });
 
   it('notes the first load by its start time, not by which report came first', async () => {

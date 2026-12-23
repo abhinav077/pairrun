@@ -22,6 +22,7 @@ import type {
   StepEvidence,
 } from './evidence.js';
 import type { ErrorKind } from './network-recorder.js';
+import { afterLoadStep } from './collector.js';
 import { normalizeMessage } from './normalize-message.js';
 import { FunctionLocator, summarizeCpuProfiles, type V8CpuProfile } from './profiles.js';
 import { requestKey } from './normalize-url.js';
@@ -111,6 +112,8 @@ export class EvidenceRecorder {
   readonly #screenshots = new Map<string, string>();
   readonly #steps: string[] = [''];
   readonly #lcp = new Map<number, LcpElement>();
+  /** Per page load (its `timeOrigin`): the step its first LCP element came in. */
+  readonly #lcpSteps = new Map<number, string>();
   readonly #profile: boolean;
   readonly #profiles: V8CpuProfile[] = [];
   /** Each script's function ranges, from the coverage: where each function starts and ends. */
@@ -152,6 +155,9 @@ export class EvidenceRecorder {
     const r = report as Record<string, unknown>;
     if (typeof r['timeOrigin'] !== 'number' || typeof r['selector'] !== 'string') return;
     const url = typeof r['url'] === 'string' && r['url'] !== '' ? r['url'] : undefined;
+    // The same rule as for the LCP itself (RunCollector.record).
+    if (afterLoadStep(this.#lcpSteps.get(r['timeOrigin']), this.#step)) return;
+    if (!this.#lcpSteps.has(r['timeOrigin'])) this.#lcpSteps.set(r['timeOrigin'], this.#step);
     this.#lcp.set(r['timeOrigin'], {
       selector: r['selector'],
       ...(url === undefined ? {} : { url }),

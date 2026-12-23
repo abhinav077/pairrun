@@ -399,11 +399,15 @@ describe('compareRefs', () => {
   }, 120_000);
 
   it("throws when base's app doesn't start: that's not the PR's fault", async () => {
-    await expect(compareRefs(options('broken', 'fixed'))).rejects.toMatchObject({
+    const lines: string[] = [];
+    const log = (line: string): void => void lines.push(line);
+    await expect(compareRefs({ ...options('broken', 'fixed'), log })).rejects.toMatchObject({
       name: 'AppStageError',
       side: 'base',
       stage: 'start',
     });
+    // The message promises the app's last lines, so the log has them.
+    expect(lines.join('\n')).toMatch(/its last log lines:\n {2}│ the tiny app is broken/);
     expect(leftovers()).toEqual([]);
   }, 120_000);
 

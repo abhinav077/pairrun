@@ -38,6 +38,8 @@ export interface NodeDatabase {
   readonly foreign?: string;
   /** With plain commands: why even starting the app could change that database. */
   readonly noStart?: string;
+  /** Another database than Postgres, by the package that talks to it. */
+  readonly other?: string;
   /** Variables of the shell that could lead to a database, when pairrun doesn't set them. */
   readonly unset: readonly string[];
   /** The same questions for a Compose file that runs the app. */
@@ -96,6 +98,9 @@ const HOSTED: readonly OtherDatabase[] = [
   [/^(@prisma\/adapter-d1|@tidbcloud\/serverless|@xata\.io\/client)$/, 'a hosted database'],
   [/^(faunadb|fauna|convex|pocketbase|appwrite|node-appwrite)$/, 'a hosted database'],
 ];
+
+/** Where the name of a database comes from when no package says it. */
+const UNNAMED = 'its settings';
 
 /** Libraries that load a driver by the name in their settings. */
 const ORM =
@@ -175,7 +180,7 @@ export function nodeDatabase(dir: string, commands: NodeCommands): NodeDatabase 
   const other =
     named(OTHER_DATABASES) ??
     (speaks('mysql', 'mysql2', 'mariadb', 'mongodb', 'sqlserver', 'mssql', 'cockroachdb')
-      ? (['its settings', 'another kind of database'] as const)
+      ? ([UNNAMED, 'another kind of database'] as const)
       : undefined);
   const sqlite =
     [...packages].some((name) => SQLITE.test(name)) ||
@@ -296,6 +301,7 @@ export function nodeDatabase(dir: string, commands: NodeCommands): NodeDatabase 
     ...(urlEnv === undefined ? {} : { urlEnv }),
     others,
     ...(foreign === undefined ? {} : { foreign }),
+    ...(other === undefined || other[0] === UNNAMED ? {} : { other: `${other[1]} (${other[0]})` }),
     ...(stop === undefined ? {} : { noStart: stop }),
     unset: shellNames(leads),
     compose: (info) => {

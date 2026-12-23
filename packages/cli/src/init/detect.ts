@@ -69,6 +69,8 @@ export interface Detection {
   readonly foreignDatabase?: boolean;
   /** What was found that could lead to another database, in plain words (Node apps, §13 M36). */
   readonly foreignReason?: string;
+  /** A database other than Postgres that a Node app's packages name, like `MongoDB (mongoose)`. */
+  readonly otherDatabase?: string;
   /** The same questions for a Compose file that runs the app (Node apps). */
   readonly inCompose?: NodeDatabase['compose'];
   /**
@@ -764,6 +766,7 @@ function nodeStack(
   | 'postgres'
   | 'foreignDatabase'
   | 'foreignReason'
+  | 'otherDatabase'
   | 'inCompose'
   | 'noStart'
   | 'unset'
@@ -782,6 +785,7 @@ function nodeStack(
   return {
     ...(found.postgres ? { postgres: { urlEnv: found.urlEnv ?? 'DATABASE_URL' } } : {}),
     ...(found.foreign === undefined ? {} : { foreignDatabase: true, foreignReason: found.foreign }),
+    ...(found.other === undefined ? {} : { otherDatabase: found.other }),
     ...(found.noStart === undefined ? {} : { noStart: found.noStart }),
     ...(found.others.length === 0 || found.foreign !== undefined
       ? {}
@@ -1021,5 +1025,17 @@ export function appBelow(dir: string): string | undefined {
           : undefined;
     if (name !== undefined) return `There is a ${name} app in ${folder}/`;
   }
-  return undefined;
+  // Node apps last, a server before pages that are only built: `backend/` before `frontend/`.
+  const node = folders.flatMap((folder) => {
+    const pkg = readJson(join(dir, folder, 'package.json'));
+    const name = pkg?.scripts?.['start'] === undefined ? undefined : findFramework(pkg)?.name;
+    return name === undefined ? [] : [{ folder, name }];
+  });
+  const [first] = node.toSorted((a, b) => Number(isServer(b.name)) - Number(isServer(a.name)));
+  if (first === undefined) return undefined;
+  const article = /^[AEIOU]/.test(first.name) ? 'an' : 'a';
+  return `There is ${article} ${first.name} app in ${first.folder}/`;
 }
+
+const isServer = (framework: string): boolean =>
+  !['Vite', 'Create React App', 'Angular', 'Astro'].includes(framework);

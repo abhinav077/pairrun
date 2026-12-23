@@ -19,6 +19,7 @@ app:
 
 - **Start a real server.** `manage.py runserver` is a development server; pairrun would measure something your users never get.
 - **Write `.venv/bin/python -m gunicorn`**, not `.venv/bin/gunicorn`: the scripts in `.venv/bin` hold the folder they were made in, and pairrun may reuse a build in another one.
+- **`SECRET_KEY`** must be the same in every worker. An app that makes up a random one when none is set gets a different one in each gunicorn worker, and a login works only now and then. Give it a fixed test value in `app.start`.
 - **`ALLOWED_HOSTS`** needs `localhost` and `127.0.0.1`.
 - **`ready`** should be a route that doesn't touch the database, because pairrun seeds after the app answers.
 - **No `seed`?** `init` leaves it out when it can't be sure your app uses the database pairrun starts: the command would then change another one, like your own. Once the app reads its address from a variable, add the command `init` printed.

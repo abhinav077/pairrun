@@ -133,6 +133,10 @@ export async function chooseApp(
   const { seed } = seedOf(detection);
   if (detection.foreignDatabase === true && seed !== undefined) {
     said.push(noSeed(detection.foreignReason, seed));
+  } else if (detection.otherDatabase !== undefined) {
+    said.push(
+      `the app uses ${detection.otherDatabase}, and with plain commands pairrun starts only Postgres. So both sides would share whatever one the app finds, like your own. Run the app and its database with Docker Compose instead (app.compose): each side then gets its own`,
+    );
   }
   // Variables next to the main one get the same address, so the app has one database (§13 M36).
   const same = detection.postgres === undefined ? [] : (detection.sameAddress ?? []);

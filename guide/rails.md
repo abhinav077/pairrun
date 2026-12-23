@@ -24,10 +24,10 @@ app:
 - **`RAILS_ENV=production`**: in development mode Rails reloads code and checks files on every request, which your users never get.
 - **`SECRET_KEY_BASE`** is a test value, the same on both sides. If the app reads its credentials to start, add a secret `RAILS_MASTER_KEY` on GitHub and put its name under `app.secrets`.
 - **`vendor/bundle`** keeps each side's gems in its own copy of the app. Add `/vendor/bundle` and `/.bundle` to `.gitignore`.
-- **HTTPS:** many Rails apps send every visitor to `https://` in production (`config.force_ssl`), and some answer only to certain host names (`config.hosts`). pairrun opens the app on `http://localhost`. When your settings mention either, `init` adds this to `app.build`, which turns them off in pairrun's own copy of the app and nowhere else:
+- **HTTPS:** many Rails apps send every visitor to `https://` in production (`config.force_ssl`), some answer only to certain host names (`config.hosts`), and some mark the session cookie `secure`, which Rails then doesn't send over `http://`, so a login never works. pairrun opens the app on `http://localhost`. When your settings mention any of these, `init` adds this to `app.build`, which turns them off in pairrun's own copy of the app and nowhere else:
 
   ```bash
-  echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = false; c.hosts.clear }' > config/initializers/zz_pairrun.rb
+  echo 'Rails.application.config.tap { |c| c.force_ssl = c.assume_ssl = false; c.hosts.clear; c.session_options = c.session_options.to_h.merge(:secure => false) }' > config/initializers/zz_pairrun.rb
   ```
 
 - **`db:prepare`** makes the tables and, in an empty database, runs `db/seeds.rb`. Before Rails 7.1 it leaves the seeds out, so `init` writes `db:schema:load db:seed` for those.
@@ -39,10 +39,11 @@ app:
 
   A fixed `host:` or `username:` without a `url:` is fine, because `DATABASE_URL` wins over those. Don't add `DISABLE_DATABASE_ENVIRONMENT_CHECK`: a new database doesn't need it, and without it Rails refuses to empty one that is in use.
 
+- **An app that makes tables itself** when its server starts (some job libraries do) can collide with migrations in `app.seed`, which runs once the server answers. Migrate first instead, as in production: put `bin/rails db:migrate &&` at the front of `app.start` and leave only the seeds in `app.seed`.
 - **The seeds** should make the same rows every time. With random data, put `srand(1)` at the top of `db/seeds.rb`, and with Faker also `Faker::Config.random = Random.new(1)`.
 - **`ready`** should be a route that doesn't touch the database, because pairrun makes the tables after the app answers. Rails' own `/up` is one. Without a health route, a file such as `/robots.txt` works.
 - **Several databases** (Solid Cache, Solid Queue, Solid Cable): `init` gives each its own, next to the main one, like `CACHE_DATABASE_URL="${DATABASE_URL}_cache"`. pairrun puts only the main one back between runs. Rows a flow writes to the others stay.
-- **Ruby's version:** GitHub's machines have no Bundler on their `PATH`. If your workflow doesn't set up a Ruby that fits, pairrun's Action puts one there: what `.ruby-version`, `.tool-versions` or `mise.toml` say (also in a folder above the app's), the `Gemfile`, also with a range like `~> 3.4.0`, or `Gemfile.lock`; else 3.4. JRuby needs a step of your own, or Docker Compose.
+- **Ruby's version:** GitHub's machines have no Bundler on their `PATH`. If your workflow doesn't set up a Ruby that fits, pairrun's Action puts one there: what `.ruby-version`, `.tool-versions` or `mise.toml` say (also in a folder above the app's), the `Gemfile`, also with a range like `~> 3.4.0`, or `Gemfile.lock`; else 3.4. If no file says it and a gem refuses 3.4, add a `.ruby-version`. JRuby needs a step of your own, or Docker Compose.
 - **A PR that changes Ruby's version:** base and the PR run on the same Ruby, the PR's. If base's `Gemfile` asks for another one, Bundler stops there ("Your Ruby version is 3.4.13, but your Gemfile specified 3.3.14"), and pairrun can't compare that PR. The Action's log and the run's summary page warn about it. Change the version in a PR of its own.
 - **Redis or Memcached:** if your pages need one, the Compose file in `services` has to start it too.
 - **Postgres extensions** such as `vector` or `postgis` aren't in the `postgres` image. Use one that has them, like `pgvector/pgvector:pg17`.
@@ -71,7 +72,7 @@ Query plans and slower queries (`EXPLAIN`) come from Postgres's log, so they're 
 
 ## Docker Compose
 
-The `Dockerfile` that `rails new` writes works with pairrun: use a Compose file that builds it, with Postgres as a second service. It sets `RAILS_ENV=production` and listens on port 80. Make `force_ssl` and `config.hosts` depend on a variable you set there, since `app.build` isn't used with Compose:
+The `Dockerfile` that `rails new` writes works with pairrun: use a Compose file that builds it, with Postgres as a second service. It sets `RAILS_ENV=production` and listens on port 80. Make `force_ssl`, `config.hosts` and a `secure` session cookie depend on a variable you set there, since `app.build` isn't used with Compose:
 
 ```ruby
 config.force_ssl = ENV["PLAIN_HTTP"].blank?

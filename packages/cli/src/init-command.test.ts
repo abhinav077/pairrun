@@ -290,6 +290,32 @@ describe('pairrun init', () => {
     expect(detectProject(repo({ 'manage.py': '', 'sub/manage.py': '' }))).not.toHaveProperty(
       'below',
     );
+    // A server before pages that are only built, whatever the folders are called.
+    const app = (framework: string, start = 'node server.js'): string =>
+      JSON.stringify({ scripts: { start }, dependencies: { [framework]: '1' } });
+    const below = (files: Record<string, string>): string | undefined =>
+      detectProject(repo({ 'README.md': '', ...files })).below;
+    expect(below({ 'app/package.json': app('vite'), 'server/package.json': app('express') })).toBe(
+      'There is an Express app in server/',
+    );
+    expect(below({ 'apps/web/package.json': app('next') })).toBe(
+      'There is a Next.js app in apps/web/',
+    );
+    expect(below({ 'tools/package.json': '{"scripts":{"start":"node x.js"}}' })).toBeUndefined();
+  });
+
+  it('shows a database that plain commands do not start, not only in the file (M37)', async () => {
+    const { code, out } = await init(
+      repo({
+        'package.json': JSON.stringify({
+          scripts: { start: 'node server.js' },
+          dependencies: { express: '5', mongoose: '9' },
+        }),
+        'server.js': "import mongoose from 'mongoose';\n",
+      }),
+    );
+    expect(code, out).toBe(0);
+    expect(out).toContain('Note: the app uses MongoDB (mongoose)');
   });
 
   it('with two lock files, takes the one the CI or the Dockerfile installs from (M37)', () => {

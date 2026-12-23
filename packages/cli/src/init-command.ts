@@ -180,8 +180,10 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
     written.push(shown);
     io.stdout(`  wrote    ${shown}\n`);
   }
-  const noSeed = said.filter((line) => line.startsWith('no app.seed'));
-  for (const note of [...detection.notes, ...noSeed]) io.stdout(`\nNote: ${note}.\n`);
+  const aboutData = said.filter((line) =>
+    /^(no app\.seed|the app uses .* Docker Compose)/.test(line),
+  );
+  for (const note of [...detection.notes, ...aboutData]) io.stdout(`\nNote: ${note}.\n`);
   if (lhci?.problem !== undefined) io.stdout(`\nNote: ${lhci.problem}.\n`);
   io.stdout(nextSteps(app, schedule, written.length > 0, detection.health, detection));
   if (written.some((path) => path.endsWith('pairrun-badge.json'))) {

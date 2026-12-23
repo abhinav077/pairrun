@@ -2024,6 +2024,33 @@ jobs:
           git worktree list
           [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
 
+  # M36 (A1, A7): a first try of pairrun on apps whose settings lead to another database, a throwaway
+  # "live" one: its dump must stay the same, byte for byte.
+  first-run-safety:
+    name: first run leaves a live database alone
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: scripts/first-run-safety.sh
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          { pgrep --list-full --full '[n]ode server.js' || [ $? -eq 1 ]; } | tee --append leftovers
+          [ ! -s leftovers ]
+
   # M33 (A1, A7): Laravel without a hand-written setup: from `pairrun init --yes`, and with no
   # pairrun.yml at all. Then the same app on a real PHP server (FrankenPHP) in Docker Compose.
   laravel-setup:

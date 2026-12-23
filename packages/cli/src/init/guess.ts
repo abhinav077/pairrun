@@ -12,7 +12,7 @@ import type { GuessedSetup, GuessInput } from '@pairrun/runner';
 
 import { ConfigError } from '../config-error.js';
 import { chooseApp, Prompt } from './choose-app.js';
-import { detectProject } from './detect.js';
+import { detectProject, type Detection } from './detect.js';
 import { MAX_PAGES, nextBasePath, nextPages } from './pages.js';
 import { databaseCompose, DB_COMPOSE_PATH, renderConfig, type InitApp } from './templates.js';
 
@@ -21,7 +21,11 @@ const NOT_NEEDED = new Set(['PORT', 'NODE_ENV', 'HOST', 'HOSTNAME']);
 
 export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
   const { dir, configPath } = input;
-  const detection = detectProject(dir);
+  let detection = detectProject(dir);
+  // The commands come from base's files but run the PR's scripts and code too (§13 M35, M36).
+  if (detection.inCompose !== undefined && input.prDir !== undefined) {
+    detection = withThePr(detection, detectProject(await input.prDir()));
+  }
   const lhci = detection.lhci;
   let app: InitApp;
   const said: string[] = [];
@@ -85,6 +89,46 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
     newPages,
     envExample: detection.envExample.filter((name) => !NOT_NEEDED.has(name)),
     files: needsDatabaseFile ? [{ path: DB_COMPOSE_PATH, text: databaseCompose() }] : [],
+  };
+}
+
+/** What base's setup may do, once the PR's own files have been looked at in the same way. */
+function withThePr(base: Detection, pr: Detection): Detection {
+  const said = (reason: string): string => `with this PR's files, ${reason}`;
+  const inCompose = base.inCompose;
+  // The PR may read its address from a variable with another name: it gets the same address.
+  const name = base.postgres?.urlEnv;
+  const renamed = pr.postgres?.urlEnv;
+  const same = new Set([...(base.sameAddress ?? []), ...(pr.sameAddress ?? [])]);
+  if (name !== undefined && renamed !== undefined) same.add(renamed);
+  same.delete(name ?? '');
+  return {
+    ...base,
+    ...(base.foreignDatabase === true || pr.foreignDatabase !== true
+      ? {}
+      : { foreignDatabase: true, foreignReason: said(pr.foreignReason ?? 'that may be another') }),
+    ...(base.noStart !== undefined || pr.noStart === undefined
+      ? {}
+      : { noStart: said(pr.noStart) }),
+    unset: [...new Set([...(base.unset ?? []), ...(pr.unset ?? [])])].filter(
+      (one) => !same.has(one) && one !== name,
+    ),
+    sameAddress: [...same].toSorted(),
+    ...(inCompose === undefined
+      ? {}
+      : {
+          inCompose: (file) => {
+            const own = inCompose(file);
+            const theirs = pr.inCompose?.(file);
+            const foreign = own.foreign ?? (theirs?.foreign && said(theirs.foreign));
+            const noStart = own.noStart ?? (theirs?.noStart && said(theirs.noStart));
+            return {
+              unset: [...new Set([...own.unset, ...(theirs?.unset ?? [])])],
+              ...(foreign === undefined ? {} : { foreign }),
+              ...(noStart === undefined ? {} : { noStart }),
+            };
+          },
+        }),
   };
 }
 

@@ -70,6 +70,8 @@ const NEXT_APP = {
   }),
   'package-lock.json': '{}',
   'docker-compose.db.yml': 'services:\n  db:\n    image: postgres:17\n',
+  'seed.js': "import { pool } from './db.js';\nawait pool.query('SELECT 1');\n",
+  'db.js': 'export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });\n',
 };
 
 describe('pairrun init', () => {
@@ -400,7 +402,8 @@ describe('pairrun init', () => {
       'pnpm-lock.yaml': `lockfileVersion: '9.0'\n${'#\n'.repeat(150_000)}`,
       'drizzle.config.ts':
         'export default { dbCredentials: { url: process.env.POSTGRES_URL! } };\n',
-      'lib/db.ts': 'const sql = postgres(process.env.POSTGRES_URL);\n',
+      'lib/db.ts': 'export const sql = postgres(process.env.POSTGRES_URL);\n',
+      'seed.ts': "import { sql } from './lib/db';\nawait sql`SELECT 1`;\n",
       '.env.example': 'POSTGRES_URL=postgresql://***\nAUTH_SECRET=***\n',
     });
     const { out } = await init(dir);

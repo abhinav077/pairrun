@@ -51,6 +51,7 @@ export type InitApp =
       readonly port: number;
       readonly database?: InitDatabase;
       readonly seed?: string;
+      readonly unset?: readonly string[];
     };
 
 export interface InitDatabase {
@@ -101,7 +102,7 @@ export function renderConfig(answers: InitAnswers): string {
   }
   lines.push(`  ready: ${scalar(answers.ready)}  # polled until it answers 200`);
   if (app.seed !== undefined) lines.push(`  seed: ${scalar(app.seed)}`);
-  if (app.mode === 'commands' && app.unset !== undefined) {
+  if (app.unset !== undefined) {
     lines.push(
       "  # What your own shell or workflow has of these, the app doesn't get: they win over its settings,",
       '  # and could lead it to another database.',

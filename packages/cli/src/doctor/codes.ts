@@ -123,7 +123,7 @@ export const CODES = {
   PR050: {
     severity: 'warning',
     title: "Database queries aren't counted",
-    fix: 'pairrun adds logging flags to the database service’s command. Give the service an official postgres image, or set app.database.queries: false to stop the warning.',
+    fix: 'pairrun adds logging flags to the database service’s command. Give the service an official postgres image. If the app sends its queries as OpenTelemetry spans, set app.database.queries: false, and they are counted from those.',
   },
   PR051: {
     severity: 'info',

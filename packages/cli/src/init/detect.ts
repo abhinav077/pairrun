@@ -76,6 +76,8 @@ export interface Detection {
    * didn't start (spec §13 M35), or when there are several apps to choose from.
    */
   readonly noStart?: string;
+  /** Where there is an app when this folder has nothing to start, in a sentence. */
+  readonly below?: string;
   /** Variables that get the same address as `postgres.urlEnv`, like DIRECT_URL. */
   readonly sameAddress?: readonly string[];
   /** Variables of the shell that the app must not get (`app.unset`, spec §13 M35). */
@@ -146,12 +148,14 @@ export function detectProject(dir: string): Detection {
   const envExample = (whole?.envExample ?? exampleVariables(dir)).filter(
     (name) => name !== postgres?.urlEnv,
   );
+  const found = { ...commands, ...other, ...node };
+  const below =
+    found.start === undefined && found.noStart === undefined ? appBelow(dir) : undefined;
   return {
     ...(packageManager === undefined ? {} : { packageManager }),
     ...(framework === undefined ? {} : { framework: framework.name }),
-    ...commands,
-    ...other,
-    ...node,
+    ...found,
+    ...(below === undefined ? {} : { below }),
     compose,
     ...(playwright === undefined ? {} : { playwright }),
     ...(lhci === undefined ? {} : { lhci }),
@@ -171,12 +175,42 @@ function findPackageManager(dir: string, pkg: PackageJson): PackageManager {
   if (declared !== undefined) return declared as PackageManager;
   // The lock file may sit in a workspace root above the app.
   for (let at = dir; ; at = dirname(at)) {
-    if (existsSync(join(at, 'pnpm-lock.yaml'))) return 'pnpm';
-    if (existsSync(join(at, 'yarn.lock'))) return 'yarn';
-    if (existsSync(join(at, 'bun.lockb')) || existsSync(join(at, 'bun.lock'))) return 'bun';
-    if (existsSync(join(at, 'package-lock.json'))) return 'npm';
+    const locked = LOCKED_BY.filter(([, names]) =>
+      names.some((name) => existsSync(join(at, name))),
+    );
+    const first = locked[0]?.[0];
+    if (first !== undefined) {
+      if (locked.length === 1) return first;
+      // Two lock files, one of them forgotten: the one the project's own CI or image installs from.
+      const installs = installsOf(at);
+      const used = locked.filter(([, , command]) => command.test(installs));
+      return used.length === 1 ? (used[0]?.[0] ?? first) : first;
+    }
     if (existsSync(join(at, '.git')) || dirname(at) === at) return 'npm';
   }
+}
+
+/** Each package manager's lock files, and how a script calls its install. */
+const LOCKED_BY: readonly (readonly [PackageManager, readonly string[], RegExp])[] = [
+  ['pnpm', ['pnpm-lock.yaml'], /\bpnpm\s+(i|install)\b/],
+  ['yarn', ['yarn.lock'], /\byarn(\s+install\b|\s+--|\s*$)/m],
+  ['bun', ['bun.lockb', 'bun.lock'], /\bbun\s+(i|install)\b/],
+  ['npm', ['package-lock.json'], /\bnpm\s+(ci|i|install)\b(?!\s+(-g|--global))/],
+];
+
+/** The project's workflows and Dockerfiles as one text, without its comments. */
+function installsOf(root: string): string {
+  const workflows = join(root, '.github/workflows');
+  return [
+    ...listFiles(workflows)
+      .filter((name) => /\.ya?ml$/.test(name) && !name.startsWith('pairrun-'))
+      .map((name) => join(workflows, name)),
+    ...listFiles(root)
+      .filter((name) => name.startsWith('Dockerfile'))
+      .map((name) => join(root, name)),
+  ]
+    .map((path) => readText(path).replace(/^\s*#.*$/gm, ''))
+    .join('\n');
 }
 
 interface Framework {
@@ -446,9 +480,30 @@ function djangoApp(dir: string, notes: string[]): OtherStack {
     /DJANGO_SETTINGS_MODULE['"]\s*,\s*['"](\w+)\./.exec(readText(join(dir, 'manage.py')));
   const module =
     wsgi === null ? undefined : wsgi[2] === undefined ? `${wsgi[1] ?? ''}.wsgi` : wsgi[1];
+  const asgi = /ASGI_APPLICATION\s*=\s*['"]([\w.]+)\.(\w+)['"]/.exec(settings);
   const gunicorn = has(/\bgunicorn\b/) && module !== undefined;
   const object = wsgi?.[2] === undefined || wsgi[2] === 'application' ? '' : `:${wsgi[2]}`;
-  if (!gunicorn) {
+  const server = gunicorn
+    ? {
+        start: `${VENV_PYTHON} -m gunicorn ${module}${object} --bind 127.0.0.1:$PORT`,
+        from: "gunicorn and the settings' WSGI_APPLICATION",
+      }
+    : has(/\bgranian\b/) && module !== undefined
+      ? {
+          start: `${VENV_PYTHON} -m granian --interface wsgi --host 127.0.0.1 --port $PORT ${module}:${wsgi?.[2] ?? 'application'}`,
+          from: "granian and the settings' WSGI_APPLICATION",
+        }
+      : has(/\buvicorn\b/) && asgi !== null
+        ? {
+            start: `${VENV_PYTHON} -m uvicorn ${asgi[1] ?? ''}:${asgi[2] ?? ''} --host 127.0.0.1 --port $PORT`,
+            from: "uvicorn and the settings' ASGI_APPLICATION",
+          }
+        : undefined;
+  if (server === undefined && has(/\buwsgi\b/)) {
+    notes.push(
+      "Django: the app's packages have uWSGI, but not which settings it runs with, so app.start is Django's development server, which your users never get. Set app.start to your uWSGI command with --http 127.0.0.1:$PORT, and leave out what two copies can't share (a stats port, a pid file)",
+    );
+  } else if (server === undefined) {
     notes.push(
       "Django's runserver is a development server: pairrun would measure something your users never get. Add gunicorn to the app's packages and set app.start to it",
     );
@@ -489,10 +544,8 @@ function djangoApp(dir: string, notes: string[]): OtherStack {
   return {
     framework: 'Django',
     ...(build === undefined ? {} : { build }),
-    start: gunicorn
-      ? `${VENV_PYTHON} -m gunicorn ${module}${object} --bind 127.0.0.1:$PORT`
-      : `${VENV_PYTHON} manage.py runserver --noreload 127.0.0.1:$PORT`,
-    startFrom: gunicorn ? "gunicorn and the settings' WSGI_APPLICATION" : 'manage.py',
+    start: server?.start ?? `${VENV_PYTHON} manage.py runserver --noreload 127.0.0.1:$PORT`,
+    startFrom: server?.from ?? 'manage.py',
     migrate: `${VENV_PYTHON} manage.py migrate --noinput`,
     ...(command === undefined ? {} : { seed: `${VENV_PYTHON} manage.py ${command}` }),
     ...(postgres ? { postgres: { urlEnv: urlEnv ?? 'DATABASE_URL' } } : {}),
@@ -943,4 +996,30 @@ function readJson(path: string): PackageJson | undefined {
   } catch {
     return undefined;
   }
+}
+
+const NOT_APPS = new Set(['node_modules', 'vendor', 'venv', 'docs', 'test', 'tests', 'examples']);
+
+/**
+ * Where an app is, for a folder in which pairrun found nothing to start: up to two folders below,
+ * of a framework whose apps are easy to tell. A sentence, or undefined.
+ */
+export function appBelow(dir: string): string | undefined {
+  const below = listDirs(dir).filter((name) => !NOT_APPS.has(name));
+  const folders = [
+    ...below,
+    ...below.flatMap((name) => listDirs(join(dir, name)).map((inner) => `${name}/${inner}`)),
+  ];
+  for (const folder of folders) {
+    const at = join(dir, folder);
+    const name = existsSync(join(at, 'manage.py'))
+      ? 'Django'
+      : isLaravel(at)
+        ? 'Laravel'
+        : isRails(at)
+          ? 'Rails'
+          : undefined;
+    if (name !== undefined) return `There is a ${name} app in ${folder}/`;
+  }
+  return undefined;
 }

@@ -105,6 +105,33 @@ describe('Laravel (§13 M33)', () => {
     expect(setup.files.map((file) => file.path)).toEqual(['docker-compose.pairrun-db.yml']);
   });
 
+  it('reads a Postgres connection that is made in a variable (M37, Coolify)', () => {
+    const config = (after: string): Record<string, string> => ({
+      'config/database.php': `<?php
+$pgsql = ['driver' => 'pgsql', 'url' => env('DATABASE_URL'), 'host' => env('DB_HOST', 'db')];
+${after}
+return ['default' => env('DB_CONNECTION', 'pgsql'), 'connections' => ['pgsql' => $pgsql]];`,
+    });
+    const plain = app(config(''));
+    expect(plain.postgres).toEqual({ urlEnv: 'DATABASE_URL' });
+    expect(plain.foreignDatabase).toBeUndefined();
+    // Reads and writes can go elsewhere after this: no seed, and the reason.
+    const split = app(config("if (env('DB_READ_HOST')) { $pgsql['read'] = ['host' => 'other']; }"));
+    expect(split.postgres).toEqual({ urlEnv: 'DATABASE_URL' });
+    expect(split.foreignDatabase).toBe(true);
+    expect(notes(split)).toContain('uses the Postgres connection ($pgsql) again');
+    expect(notes(split)).not.toContain('reads no address');
+  });
+
+  it('uses an environment without a file of its own in the repository', () => {
+    const start = (files: Record<string, string>): string => app(files).start ?? '';
+    expect(start({})).toContain(' APP_ENV=production ');
+    expect(start({ '.env.production': 'APP_KEY=\n' })).toContain(' APP_ENV=staging ');
+    expect(start({ '.env.production': '', '.env.staging': '' })).toContain(' APP_ENV=pairrun ');
+    expect(notes(app({ '.env.production': '' }))).toContain('has a .env.production');
+    expect(notes(app())).not.toContain('.env.production');
+  });
+
   it("writes no command that changes a database when it may not be pairrun's", async () => {
     const setup = async (changes: Record<string, string>): Promise<string> =>
       (

@@ -213,6 +213,26 @@ describe('Spring Boot detection (§13 M35)', () => {
     );
   });
 
+  it("doesn't say a project is missing when settings.gradle renames them (M37, Conductor)", () => {
+    const files = (settings: string): Files => ({
+      'settings.gradle': settings,
+      'server/build.gradle':
+        "plugins { id 'org.springframework.boot' version '4.2.1' }\ndependencies {\n  implementation project(':acme-core')\n}\n",
+      [`server/${MAIN}`]: APP[MAIN],
+      'core/build.gradle': '',
+    });
+    const reason = (settings: string): string | undefined =>
+      detectProject(join(folder(files(settings)), 'server')).noStart;
+    expect(
+      reason(
+        "rootProject.name = 'acme'\ninclude 'server', 'core'\nrootProject.children.each { it.name = \"acme-${it.name}\" }\n",
+      ),
+    ).toMatch(/can't tell where the project acme-core comes from: settings\.gradle gives/);
+    expect(reason("rootProject.name = 'acme'\ninclude 'server', 'core'\n")).toMatch(
+      /can't read the project acme-core, which isn't in this repository/,
+    );
+  });
+
   it('leaves a Next.js app alone that has Spring in a folder below it', () => {
     const found = detect({
       ...Object.fromEntries(Object.keys(APP).map((path) => [path, undefined])),

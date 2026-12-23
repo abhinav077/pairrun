@@ -29,6 +29,8 @@ export interface SpringBuild {
   readonly files: readonly { readonly path: string; readonly text: string }[];
   /** Something this can't see into: a parent or a plugin from somewhere else. */
   readonly unseen?: string;
+  /** `unseen` may be a project of this build: settings.gradle gives them other names than their folders. */
+  readonly renamed?: boolean;
   readonly war: boolean;
 }
 
@@ -376,6 +378,10 @@ function readGradle(app: string): SpringBuild {
   unseen ??= ownLibrary(group, [...dependencies.values()], known);
   unseen ??= unknownPlugin(files, group, readPlugins(top));
   const own = add(join(app, buildFile(app) ?? 'build.gradle'));
+  // `rootProject.children.each { it.name = "app-${it.name}" }`: a project's name isn't its folder's.
+  const renamed =
+    /^the (project|library) /.test(unseen ?? '') &&
+    /\.name\s*=(?!=)/.test(atTop.replace(/\brootProject\.name\b/g, ''));
   const project = [...moved].find(([, path]) => join(top, path) === app)?.[0];
   return {
     tool: 'gradle',
@@ -386,6 +392,7 @@ function readGradle(app: string): SpringBuild {
     dependencies: [...dependencies.values()],
     files,
     ...(unseen === undefined ? {} : { unseen }),
+    ...(renamed ? { renamed } : {}),
     war: /^\s*(?:id\s*\(?\s*["']war["']|war\s*$|`war`|apply\s*\(?\s*plugin\s*[:=]\s*["']war["'])/m.test(
       own,
     ),

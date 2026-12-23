@@ -254,6 +254,60 @@ describe('pairrun init', () => {
     expect(poetry.start).toContain('-m gunicorn blog.wsgi ');
   });
 
+  it("starts Django with the server in the app's packages (M37)", () => {
+    const start = (packages: string, settings = ''): ReturnType<typeof detectProject> =>
+      detectProject(
+        repo({
+          'manage.py': "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'blog.settings')\n",
+          'requirements.txt': `django\n${packages}\n`,
+          'blog/settings.py': `WSGI_APPLICATION = 'blog.wsgi.application'\n${settings}`,
+        }),
+      );
+    const asgi = "ASGI_APPLICATION = 'blog.asgi.application'\n";
+    expect(start('granian[uvloop]>=2.7').start).toBe(
+      '.venv/bin/python -m granian --interface wsgi --host 127.0.0.1 --port $PORT blog.wsgi:application',
+    );
+    expect(start('uvicorn', asgi).start).toBe(
+      '.venv/bin/python -m uvicorn blog.asgi:application --host 127.0.0.1 --port $PORT',
+    );
+    expect(start('uvicorn\ngunicorn', asgi).start).toContain('-m gunicorn blog.wsgi');
+    expect(start('uvicorn').start).toContain('runserver');
+    const uwsgi = start('uwsgi>=2');
+    expect(uwsgi.start).toContain('runserver');
+    expect(uwsgi.notes[0]).toContain("the app's packages have uWSGI");
+  });
+
+  it('says where the app is when this folder has nothing to start (M37)', async () => {
+    const dir = repo({
+      'pyproject.toml': '',
+      'src/manage.py': '',
+      'docs/manage.py': '',
+    });
+    await expect(init(dir)).rejects.toThrow(
+      'There is a Django app in src/: run init in that folder',
+    );
+    expect(detectProject(repo({ 'README.md': '' }))).not.toHaveProperty('below');
+    expect(detectProject(repo({ 'manage.py': '', 'sub/manage.py': '' }))).not.toHaveProperty(
+      'below',
+    );
+  });
+
+  it('with two lock files, takes the one the CI or the Dockerfile installs from (M37)', () => {
+    const files = {
+      'package.json': '{"scripts":{"start":"node server.js"}}',
+      'bun.lock': '',
+      'package-lock.json': '{}',
+    };
+    const manager = (more: Record<string, string>): string | undefined =>
+      detectProject(repo({ ...files, ...more })).packageManager;
+    expect(manager({ Dockerfile: 'FROM node\nRUN npm ci\n' })).toBe('npm');
+    expect(manager({ '.github/workflows/ci.yml': 'run: bun install\n' })).toBe('bun');
+    // Nothing says, or both do: as before.
+    expect(manager({})).toBe('bun');
+    expect(manager({ Dockerfile: 'RUN npm install -g bun\n# npm ci\n' })).toBe('bun');
+    expect(manager({ Dockerfile: 'RUN npm ci\nRUN bun install\n' })).toBe('bun');
+  });
+
   it('finds a way to install every kind of Python package list, or says there is none', () => {
     const app = (files: Record<string, string>): ReturnType<typeof detectProject> =>
       detectProject(

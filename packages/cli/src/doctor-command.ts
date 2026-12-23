@@ -7,7 +7,7 @@
  * every flow once, and shows whether two copies of the same code agree.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -594,6 +594,10 @@ export function spanProblem(
   );
   if (runs.some((run) => (run.metrics?.spans?.count ?? 0) > 0)) return 'ok';
   if (runs.length === 0) return undefined;
+  const tracing = tracingFile(appDir);
+  if (tracing !== undefined) {
+    return `The app has a tracing file (${tracing}), but no span reached pairrun's receiver while the flows ran. Is it loaded when the app starts? The guide for the app's framework says where.`;
+  }
   let names: string[];
   try {
     const manifest = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as Record<
@@ -616,6 +620,19 @@ export function spanProblem(
     return `The app uses ${drivers.join(', ')}, whose queries pairrun's preload turns into spans, but none arrived while the flows ran (is NODE_OPTIONS replaced by the start command?).`;
   }
   return undefined;
+}
+
+/** The guide's tracing file for Laravel, Rails, Django or Spring, wherever the app put it. */
+function tracingFile(appDir: string): string | undefined {
+  const { stdout } = spawnSync(
+    'git',
+    [
+      ...['grep', '--untracked', '--files-with-matches', '--fixed-strings', 'code.stacktrace'],
+      ...['--', '*.php', '*.rb', '*.py', '*.java', '*.kt'],
+    ],
+    { cwd: appDir, encoding: 'utf8' },
+  );
+  return stdout.split('\n').find((path) => path !== '');
 }
 
 /**

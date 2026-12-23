@@ -175,7 +175,9 @@ function inDependencies(dependencies: readonly Dependency[]): string | undefined
 /** A build can run migrations or read a database's tables to write code from them. */
 function inBuild(build: SpringBuild, dir: string): string | undefined {
   if (build.unseen !== undefined)
-    return `pairrun can't read ${build.unseen}, which isn't in this repository`;
+    return build.renamed === true
+      ? `pairrun can't tell where ${build.unseen} comes from: settings.gradle gives the projects other names than their folders, so it may be one of them`
+      : `pairrun can't read ${build.unseen}, which isn't in this repository`;
   for (const { path, text } of build.files) {
     const shown = relative(dir, path).split('\\').join('/');
     const folder = otherFolder(text);

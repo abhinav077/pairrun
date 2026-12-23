@@ -115,7 +115,9 @@ export async function chooseApp(
   );
   if (start === undefined || start === '') {
     throw new ConfigError(
-      "pairrun couldn't work out how to start the app. Run init without --yes to answer, or write app.start in pairrun.yml",
+      detection.below === undefined
+        ? "pairrun couldn't work out how to start the app. Run init without --yes to answer, or write app.start in pairrun.yml"
+        : `pairrun found nothing to start in this folder. ${detection.below}: run init in that folder`,
     );
   }
   // The app uses Postgres but no Compose file runs one: init writes one (A1).

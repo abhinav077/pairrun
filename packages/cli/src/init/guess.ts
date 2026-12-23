@@ -36,6 +36,7 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
     throw new ConfigError(
       `There is no ${configPath}, and pairrun couldn't work out how to start the app from the files next to where it would be. ` +
         (detection.noStart === undefined ? '' : `The reason: ${detection.noStart}. `) +
+        (detection.below === undefined ? '' : `${detection.below}. `) +
         "Run `npx pairrun init` in the app's folder and commit what it writes. If the app is in a subfolder, set the workflow's config input to that folder's pairrun.yml (like apps/web/pairrun.yml)",
     );
   }

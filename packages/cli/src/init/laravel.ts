@@ -88,10 +88,19 @@ export function laravelApp(
   const https = findPhp(dir, 'app').some((path) =>
     /\bforceScheme\(\s*['"]https|\bforceHttps\(/.test(readText(path)),
   );
-  const environment = https ? 'staging' : 'production';
+  // Laravel reads `.env.production` instead of `.env` when there is one, and the test key is in .env.
+  const environment =
+    [...(https ? [] : ['production']), 'staging'].find(
+      (name) => !existsSync(join(dir, `.env.${name}`)),
+    ) ?? 'pairrun';
+  if (!https && environment !== 'production' && !inCompose) {
+    notes.push(
+      `Laravel: the repository has a .env.production, which the app would read instead of the .env that app.build makes, so app.start says APP_ENV=${environment}`,
+    );
+  }
   if (https && !inCompose) {
     notes.push(
-      'Laravel: the app forces HTTPS links, and pairrun opens it on http://localhost, so app.start says APP_ENV=staging. If the pages still link to https://, force it only when app()->isProduction()',
+      `Laravel: the app forces HTTPS links, and pairrun opens it on http://localhost, so app.start says APP_ENV=${environment}. If the pages still link to https://, force it only when app()->isProduction()`,
     );
   }
   if (!inCompose) {
@@ -168,6 +177,8 @@ interface Database {
   readonly setConnection: boolean;
   /** config/database.php reads no address for its Postgres connection. */
   readonly noUrl: boolean;
+  /** The connection is made in a variable (`$pgsql`) that later lines change. */
+  readonly changed?: string;
 }
 
 function findDatabase(
@@ -198,12 +209,15 @@ function findDatabase(
     urlEnv: urlEnv ?? 'DB_URL',
     setConnection: kind !== driver,
     noUrl: config !== '' && urlEnv === undefined,
+    ...changedLater(config, kind === driver ? named : 'pgsql'),
   };
 }
 
 /** Postgres at the address pairrun gives it, or a SQLite file in pairrun's own copy of the app. */
 function ownDatabase(database: Database): boolean {
-  return database.kind === 'pgsql' ? !database.noUrl : database.kind === 'sqlite';
+  return database.kind === 'pgsql'
+    ? !database.noUrl && database.changed === undefined
+    : database.kind === 'sqlite';
 }
 
 /** A settings file without its comments. Some older apps keep them in app/Config (BookStack does). */
@@ -216,8 +230,25 @@ function readConfig(dir: string, name: string): string {
 
 /** One connection's settings in config/database.php: from its name to the bracket that ends it. */
 function connectionBlock(config: string, name: string): string {
-  const start = new RegExp(`['"]${name}['"]\\s*=>\\s*\\[`).exec(config);
+  const variable = connectionVariable(config, name);
+  const start = new RegExp(
+    variable === undefined ? `['"]${name}['"]\\s*=>\\s*\\[` : `\\$${variable}\\s*=\\s*\\[`,
+  ).exec(config);
   return start === null ? '' : bracketed(config, start.index + start[0].length - 1);
+}
+
+/** `'pgsql' => $pgsql`: the variable a connection is made in, further up in the file. */
+function connectionVariable(config: string, name: string): string | undefined {
+  return new RegExp(`['"]${name}['"]\\s*=>\\s*\\$(\\w+)\\s*[,\\]]`).exec(config)?.[1];
+}
+
+/** Lines such as `$pgsql['read'] = [...]` can send some of the queries to another database. */
+function changedLater(config: string, name: string): { readonly changed?: string } {
+  const variable = connectionVariable(config, name);
+  if (variable === undefined) return {};
+  const uses = config.match(new RegExp(`\\$${variable}\\b`, 'g')) ?? [];
+  // Once where it is made and once in the list of connections; anything else may change it.
+  return uses.length > 2 ? { changed: `$${variable}` } : {};
 }
 
 function databaseNotes(database: Database, notes: string[]): void {
@@ -225,6 +256,11 @@ function databaseNotes(database: Database, notes: string[]): void {
     if (database.noUrl) {
       notes.push(
         "Laravel: the Postgres connection in config/database.php reads no address. Add 'url' => env('DB_URL') to it, or the app would use another database than the one pairrun gives it",
+      );
+    }
+    if (!database.noUrl && database.changed !== undefined) {
+      notes.push(
+        `Laravel: config/database.php uses the Postgres connection (${database.changed}) again after it is made, so pairrun can't be sure every query goes to the address in ${database.urlEnv}. Check that, then add app.seed`,
       );
     }
     if (database.setConnection) {

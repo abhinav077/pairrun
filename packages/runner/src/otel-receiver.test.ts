@@ -195,10 +195,13 @@ describe('OtelReceiver', () => {
 
   it('keeps the spans of a flow without steps, and of what comes before the first one', async () => {
     const receiver = await start();
-    const send = (sql: string) =>
-      post(receiver.port, '/v1/traces', encodeTraceJson([query(Date.now(), sql)]), {
+    // The wait keeps the query and the mark after it out of the same millisecond.
+    const send = async (sql: string): Promise<void> => {
+      await post(receiver.port, '/v1/traces', encodeTraceJson([query(Date.now(), sql)]), {
         'content-type': 'application/json',
       });
+      await new Promise((done) => setTimeout(done, 5));
+    };
     const without = receiver.beginRun();
     await send('select a from no_step_t');
     const run = await without.finish([]);
@@ -209,7 +212,6 @@ describe('OtelReceiver', () => {
 
     const recorder = receiver.beginRun();
     await send('select a from before_t');
-    await new Promise((done) => setTimeout(done, 5));
     recorder.mark('list');
     await send('select a from list_t');
     const steps = (await recorder.finish([]))?.queries?.steps;

@@ -488,7 +488,8 @@ async function trialRunIn(
   }
 
   const problems: Problem[] = [];
-  const passed = ['the app builds, starts and seeds'];
+  const seeded = result.config.app.seed !== undefined;
+  const passed = [seeded ? 'the app builds, starts and seeds' : 'the app builds and starts'];
   for (const flow of result.comparison.flows) {
     const failure = flow.firstFailure.base ?? flow.firstFailure.pr;
     if (flow.status === 'measured') {

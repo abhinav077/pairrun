@@ -45,15 +45,35 @@ const SQL_SYSTEMS = new Set([
   'firebird',
   'spanner',
   'trino',
+  'redshift',
+  'informix',
+  'netezza',
+  'ingres',
+  'hana',
+  'maxdb',
+  'teradata',
+  'hive',
   'other_sql',
 ]);
 
-/** OpenTelemetry's older system names, as the newer conventions spell them. */
+/** OpenTelemetry's older and newer system names, each database under one name. */
 const SYSTEM_ALIASES: Readonly<Record<string, string>> = {
   'microsoft.sql_server': 'mssql',
   mssqlcompact: 'mssql',
   oracle_db: 'oracle',
+  'oracle.db': 'oracle',
   ibm_db2: 'db2',
+  'ibm.db2': 'db2',
+  'ibm.informix': 'informix',
+  'ibm.netezza': 'netezza',
+  h2database: 'h2',
+  firebirdsql: 'firebird',
+  'gcp.spanner': 'spanner',
+  'aws.redshift': 'redshift',
+  'actian.ingres': 'ingres',
+  'sap.hana': 'hana',
+  hanadb: 'hana',
+  'sap.maxdb': 'maxdb',
 };
 
 export interface SpanRunOptions {

@@ -832,6 +832,7 @@ export function systemName(system: string): string {
     mongodb: 'MongoDB',
     redis: 'Redis',
     mssql: 'SQL Server',
+    h2: 'H2',
     oracle: 'Oracle',
     elasticsearch: 'Elasticsearch',
     cassandra: 'Cassandra',

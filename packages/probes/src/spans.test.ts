@@ -7,6 +7,7 @@ import {
   mergeRunQueries,
   PAIRRUN_SCOPE,
   queryShape,
+  spanSystem,
   relativeSpanPath,
   spansToRun,
   type SpanRunOptions,
@@ -315,6 +316,25 @@ describe('queryShape', () => {
     expect(queryShape(s({ 'db.statement': 'GET session:abc123' }), 'redis')).toBe('redis get');
     expect(queryShape(s({}), 'mysql')).toBeUndefined();
     expect(queryShape(s({ 'db.statement': 'COMMIT' }), 'sqlite')).toBeUndefined();
+  });
+
+  it("knows SQL databases by OpenTelemetry's older and newer names", () => {
+    // Under a name it doesn't know, all of a database's selects had one shape, and an N+1 hid in it.
+    const names = [
+      ...['h2database', 'h2', 'oracle.db', 'oracle', 'ibm.db2', 'db2', 'microsoft.sql_server'],
+      ...['mssql', 'firebirdsql', 'firebird', 'gcp.spanner', 'spanner', 'aws.redshift'],
+      ...['redshift', 'sap.hana', 'hanadb', 'sap.maxdb', 'ibm.informix', 'ibm.netezza'],
+      ...['actian.ingres', 'teradata', 'hive', 'trino', 'derby', 'hsqldb', 'other_sql'],
+    ];
+    for (const name of names) {
+      const query = span(1, {
+        'db.system.name': name,
+        'db.query.text': 'SELECT * FROM users WHERE id = 7',
+      });
+      const system = spanSystem(query);
+      expect(system).toBeDefined();
+      expect(queryShape(query, system ?? ''), name).toBe('select * from users where id = ?');
+    }
   });
 });
 

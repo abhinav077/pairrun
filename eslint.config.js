@@ -27,8 +27,8 @@ export default defineConfig(
       parserOptions: {
         projectService: {
           allowDefaultProject: ['vitest.config.ts', 'examples/*/*.ts'],
-          // The examples' flows: a dozen small files, so the default limit of 8 is too low.
-          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 20,
+          // The examples' flows: about two dozen small files, so the default limit of 8 is too low.
+          maximumDefaultProjectFileMatchCount_THIS_WILL_SLOW_DOWN_LINTING: 40,
         },
         tsconfigRootDir: import.meta.dirname,
       },

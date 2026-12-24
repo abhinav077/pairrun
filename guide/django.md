@@ -28,10 +28,18 @@ app:
 
 Both work like Postgres, and `init` sets them up ([how](real-apps.md#mysql-mariadb-and-sqlite)).
 
-- **MySQL or MariaDB** (`mysqlclient` or `PyMySQL`): the settings have to read one address, as for Postgres (`dj-database-url` or `django-environ`).
+- **MySQL or MariaDB** (`mysqlclient` or `PyMySQL`): the settings have to read one address, as for Postgres (`dj-database-url` or `django-environ`). For `mysqlclient` the machine needs MySQL's headers; if `pip install` fails without them, use `PyMySQL` or put the `apt-get` line in `app.build`.
 - **SQLite:** `init` writes `sqlite: db.sqlite3` when the settings say `BASE_DIR / 'db.sqlite3'`. With a path from somewhere else, write it yourself.
 
-For both, the queries are counted only from spans, so add the file below, without `queries: false`.
+For both, the queries are counted only from spans, so add the file below. Take the OpenTelemetry package of your driver instead of the `psycopg` one, and leave out step 3 (`queries: false`):
+
+| Driver        | Package                                     | In `tracing.py`                                                                 |
+| ------------- | ------------------------------------------- | ------------------------------------------------------------------------------- |
+| SQLite        | `opentelemetry-instrumentation-sqlite3`     | `from opentelemetry.instrumentation.sqlite3 import SQLite3Instrumentor`         |
+| `PyMySQL`     | `opentelemetry-instrumentation-pymysql`     | `from opentelemetry.instrumentation.pymysql import PyMySQLInstrumentor`         |
+| `mysqlclient` | `opentelemetry-instrumentation-mysqlclient` | `from opentelemetry.instrumentation.mysqlclient import MySQLClientInstrumentor` |
+
+Then call `.instrument()` on that one.
 
 ## The line behind a finding
 

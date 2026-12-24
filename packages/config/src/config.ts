@@ -143,14 +143,14 @@ interface AppCommon {
    */
   readonly seedScale?: number;
   readonly database?: {
-    /** The Postgres service in the Compose file(s). */
+    /** The Postgres, MySQL or MariaDB service in the Compose file(s). */
     readonly service: string;
     /** From `url_env`: the variable that holds the database's address. Default 'DATABASE_URL'. */
     readonly urlEnv: string;
     /**
      * Whether pairrun counts the database's queries (spec D3). For that it adds a few logging
      * flags to the database service's command. Set to false to leave the database command alone
-     * and switch the query probe off. Default true.
+     * and switch the query probe off. Default true. Postgres only: MySQL's are counted from spans.
      */
     readonly queries: boolean;
     /**
@@ -195,6 +195,11 @@ export interface CommandsApp extends AppCommon {
   readonly start: string;
   /** A Compose file with backing services only (the database), relative path. */
   readonly services?: string;
+  /**
+   * From `sqlite` (spec §13 M39): the app's SQLite files, relative paths. Saved after the seed and
+   * put back before every run. Left out when the file has none.
+   */
+  readonly sqlite?: readonly string[];
   /**
    * Accepted because the spec's example shows it, but not used: pairrun picks
    * the ports and sets $PORT.
@@ -334,6 +339,7 @@ const APP_KEYS = [
   'unset',
   'database',
   'reset',
+  'sqlite',
   'query_source',
   'otel',
 ] as const;
@@ -384,6 +390,7 @@ const COMMANDS_ONLY = [
     'services',
     'is for plain commands; with app.compose, put the backing services (like the database) in that Compose file',
   ],
+  ['sqlite', "is for plain commands; with app.compose, the file is inside the app's container"],
 ] as const;
 
 /** A suggestion is offered for an unknown key at most this many edits from a known one. */
@@ -748,7 +755,7 @@ function readReset(
     if (service === databaseService) {
       r.report(
         item.path,
-        'names the database service, which pairrun already resets from its template before every run: leave it out',
+        'names the database service, which pairrun already resets before every run: leave it out',
         pair.key,
       );
       continue;
@@ -797,6 +804,7 @@ function readCommandsApp(
   }
   // Read only so a wrong value is still caught: pairrun picks the ports itself.
   const port = r.wholeNumber(app.get('port'), 1, 65_535);
+  const sqlite = readSqlite(r, app.get('sqlite'));
   if (start === undefined) return undefined;
   return {
     mode: 'commands',
@@ -804,6 +812,7 @@ function readCommandsApp(
     ...(build === undefined ? {} : { build }),
     start,
     ...(services === undefined ? {} : { services }),
+    ...(sqlite === undefined || sqlite.length === 0 ? {} : { sqlite }),
     ...(port === undefined ? {} : { port }),
   };
 }
@@ -846,6 +855,13 @@ function readComposeApp(
   return { mode: 'compose', ...common, compose, service, port };
 }
 
+/** `app.sqlite`: one file, or a list of them. */
+function readSqlite(r: Reader, entry: Entry | undefined): string[] | undefined {
+  if (entry === undefined) return undefined;
+  const items = isSeq(entry.value) ? r.list(entry, RELATIVE_PATH) : [entry];
+  return items?.map((item) => readRelativePath(r, item)).filter(isDefined);
+}
+
 function readDatabase(r: Reader, entry: Entry | undefined): AppCommon['database'] {
   if (entry === undefined) return undefined;
   const database = r.mapping(entry, DATABASE_KEYS);
@@ -854,7 +870,7 @@ function readDatabase(r: Reader, entry: Entry | undefined): AppCommon['database'
     database,
     entry,
     'service',
-    'is required: name the Postgres service in the Compose file, like service: db',
+    'is required: name the database service in the Compose file, like service: db',
   );
   const service = r.text(serviceEntry, 'the name of a service in the Compose file, like db');
   const urlEnv = readEnvName(r, database.get('url_env')) ?? DEFAULT_URL_ENV;

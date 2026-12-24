@@ -443,7 +443,7 @@ describe('parseConfig: wrong values', () => {
         '    url_env: DB_URL',
         'flows: [a]',
       ],
-      'pairrun.yml:5:3: app.database.service is required: name the Postgres service in the Compose file, like service: db',
+      'pairrun.yml:5:3: app.database.service is required: name the database service in the Compose file, like service: db',
     ],
     [
       'url_env that is not a variable name',
@@ -1099,6 +1099,30 @@ describe('parseConfig: app.reset (C5b) and test_id_attribute (B1b)', () => {
     ).toHaveLength(1);
   });
 
+  it('reads the SQLite files of app.sqlite, one path or a list (§13 M39)', () => {
+    const read = (value: string): unknown =>
+      parseConfig(
+        file(
+          'version: 1',
+          'app:',
+          '  start: npm start',
+          `  sqlite: ${value}`,
+          'flows: [a.spec.ts]',
+        ),
+      ).app;
+    expect(read('db/app.sqlite3')).toMatchObject({ sqlite: ['db/app.sqlite3'] });
+    expect(read('[storage/a.sqlite3, storage/b.sqlite3]')).toMatchObject({
+      sqlite: ['storage/a.sqlite3', 'storage/b.sqlite3'],
+    });
+    for (const bad of ['/var/data/live.sqlite3', '[a.db, 3]', 'true']) {
+      expect(() => read(bad)).toThrow(/sqlite/);
+    }
+    const compose = ['version: 1', 'app:', '  compose: c.yml', '  service: web', '  port: 80'];
+    expect(() => parseConfig(file(...compose, '  sqlite: a.db', 'flows: [a.spec.ts]'))).toThrow(
+      /sqlite.*plain commands/s,
+    );
+  });
+
   it('reads reset in Compose mode too', () => {
     const config = parseConfig(
       file(
@@ -1137,7 +1161,7 @@ describe('parseConfig: app.reset (C5b) and test_id_attribute (B1b)', () => {
         ),
       ),
     ).toEqual([
-      'pairrun.yml:7:5: app.reset.db names the database service, which pairrun already resets from its template before every run: leave it out',
+      'pairrun.yml:7:5: app.reset.db names the database service, which pairrun already resets before every run: leave it out',
       'pairrun.yml:8:12: app.reset.redis must be a shell command, like redis-cli FLUSHALL, not a list',
     ]);
     expect(

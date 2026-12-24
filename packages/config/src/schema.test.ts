@@ -98,6 +98,7 @@ app:
   unset: [SPRING*, JAVA_TOOL_OPTIONS]
   database: { service: db, url_env: DATABASE_URL, queries: true, explain: true }
   reset: { redis: redis-cli FLUSHALL }
+  sqlite: [storage/app.sqlite3]
 flows:
   - perf/checkout.spec.ts
   - url: /
@@ -127,6 +128,7 @@ test_id_attribute: data-test
   const BAD: [string, string][] = [
     ['version 2', MINIMAL.replace('version: 1', 'version: 2')],
     ['no flows', 'version: 1\napp:\n  start: npm start\n'],
+    ['a SQLite file that is a number', MINIMAL.replace('npm start', 'npm start\n  sqlite: 3')],
     ['an unknown key', `${MINIMAL}colour: blue\n`],
     ['start and compose', MINIMAL.replace('  start:', '  compose: c.yml\n  start:')],
     [

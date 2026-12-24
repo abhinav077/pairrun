@@ -77,27 +77,27 @@
           }
         },
         "database": {
-          "description": "The Postgres 15+ database, so pairrun can reset it between runs and count its queries.",
+          "description": "The app's database (Postgres 15+, MySQL or MariaDB), so pairrun can reset it between runs, and count Postgres's queries. MySQL's are counted from spans (otel).",
           "type": "object",
           "additionalProperties": false,
           "required": ["service"],
           "properties": {
             "service": {
-              "description": "The Postgres service in the Compose file (app.services or app.compose).",
+              "description": "The database service in the Compose file (app.services or app.compose). MySQL and MariaDB need MYSQL_DATABASE and MYSQL_ROOT_PASSWORD (or the MARIADB_ names) in its environment.",
               "type": "string",
               "minLength": 1
             },
             "url_env": {
-              "description": "The environment variable that holds the database's address. Default DATABASE_URL. A name with JDBC in it, or SPRING_DATASOURCE_URL, gets the form Java needs: jdbc:postgresql://host:port/database?user=…&password=…. PAIRRUN_DATABASE_URL always has the postgres:// form.",
+              "description": "The environment variable that holds the database's address. Default DATABASE_URL. A name with JDBC in it, or SPRING_DATASOURCE_URL, gets the form Java needs: jdbc:postgresql://host:port/database?user=…&password=…. PAIRRUN_DATABASE_URL always has the postgres:// or mysql:// form.",
               "type": "string",
               "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
             },
             "queries": {
-              "description": "Count the database's queries (adds logging flags to the database's command). Default true.",
+              "description": "Count the database's queries in its log (adds logging flags to the database's command). Postgres only. Default true.",
               "type": "boolean"
             },
             "explain": {
-              "description": "Run ANALYZE after the seed, and ask Postgres how it would run the queries that got slower (EXPLAIN, never run), so a dropped index shows as a full scan. Only table, index and scan names are kept. Default true.",
+              "description": "Postgres only. Run ANALYZE after the seed, and ask Postgres how it would run the queries that got slower (EXPLAIN, never run), so a dropped index shows as a full scan. Only table, index and scan names are kept. Default true.",
               "type": "boolean"
             }
           }
@@ -109,6 +109,13 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "sqlite": {
+          "description": "Plain commands: the app's SQLite file, or a list of them, relative to pairrun.yml. Saved after the seed and put back before every run.",
+          "oneOf": [
+            { "$ref": "#/definitions/relativePath" },
+            { "type": "array", "items": { "$ref": "#/definitions/relativePath" } }
+          ]
         },
         "query_source": {
           "description": "Whether pairrun loads a small Node preload into the app (NODE_OPTIONS) that tags each node-postgres query with the file and line that sent it, so database findings name their line. Default on.",
@@ -133,7 +140,8 @@
             "anyOf": [
               { "required": ["start"] },
               { "required": ["build"] },
-              { "required": ["services"] }
+              { "required": ["services"] },
+              { "required": ["sqlite"] }
             ]
           }
         }

@@ -224,7 +224,7 @@ describe('pairrun init', () => {
     for (const [driver, database] of [
       ['psycopg', engine('postgresql')],
       ['mysqlclient', engine('mysql')],
-      ['mysqlclient', "env.db('DATABASE_URL')"],
+      ['mysql-connector-python', "env.db('DATABASE_URL')"],
     ] as const) {
       const { yaml, out } = await setup(driver, database);
       expect(yaml, database).not.toMatch(/^ {2}seed: /m);
@@ -233,7 +233,44 @@ describe('pairrun init', () => {
       expect(out).not.toContain('no seed command was found');
     }
     expect((await setup('psycopg', "env.db('DATABASE_URL')")).yaml).toMatch(/^ {2}seed: /m);
+    const mysql = await setup('mysqlclient', "env.db('MYSQL_DATABASE_URL')");
+    expect(mysql.yaml).toMatch(/^ {2}seed: /m);
+    expect(mysql.yaml).toContain('service: db  # MySQL: reset between runs\n');
+    expect(mysql.yaml).toContain('url_env: MYSQL_DATABASE_URL');
+    expect(mysql.out).toContain('database db (MySQL), address in MYSQL_DATABASE_URL');
     expect((await setup('', engine('sqlite3'))).yaml).toMatch(/^ {2}seed: /m);
+  });
+
+  it("names a Django app's SQLite file only when it is certain where it is (§13 M39)", () => {
+    const django = (settings: string, at = 'shop/settings.py') =>
+      detectProject(
+        repo({
+          'manage.py': "os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shop.settings')\n",
+          'requirements.txt': 'Django>=5\ngunicorn\n',
+          [at]: settings,
+        }),
+      );
+    const engine = "'ENGINE': 'django.db.backends.sqlite3', 'NAME': ";
+    const base = 'BASE_DIR = Path(__file__).resolve().parent.parent\n';
+    const name = `DATABASES = {'default': {${engine}BASE_DIR / 'db.sqlite3'}}\n`;
+    expect(django(base + name).sqlite).toEqual(['db.sqlite3']);
+    const older =
+      "BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\nDATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': os.path.join(BASE_DIR, 'data/db.sqlite3')}}\n";
+    expect(django(older).sqlite).toEqual(['data/db.sqlite3']);
+    const deep = base.replace('.parent.parent', '.parent.parent.parent') + name;
+    expect(django(deep, 'shop/settings/base.py').sqlite).toEqual(['db.sqlite3']);
+    const address = `${base}DATABASES = {'default': dj_database_url.config(default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}")}\n`;
+    expect(django(address)).toMatchObject({ sqlite: ['db.sqlite3'], unset: ['DATABASE_URL'] });
+    // Not certain: another folder, two files, or a name from somewhere else.
+    for (const settings of [
+      deep,
+      `${base}${name}OTHER = BASE_DIR / 'b.sqlite3'\n`,
+      `${base}DATABASES = {'default': {${engine}os.environ['DB_FILE']}}\n`,
+    ]) {
+      const found = django(settings);
+      expect(found.sqlite, settings).toBeUndefined();
+      expect(found.notes.join('\n')).toContain('app.sqlite');
+    }
   });
 
   it("falls back to Django's own server, and says what that means", () => {

@@ -26,6 +26,13 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
   if (detection.inCompose !== undefined && input.prDir !== undefined) {
     detection = withThePr(detection, detectProject(await input.prDir()));
   }
+  // Saving a file that the PR's app doesn't have would stop the run.
+  if (detection.sqlite !== undefined && input.prDir !== undefined) {
+    const theirs = detectProject(await input.prDir()).sqlite ?? [];
+    const { sqlite, ...rest } = detection;
+    const both = sqlite.filter((file) => theirs.includes(file));
+    detection = both.length === 0 ? rest : { ...rest, sqlite: both };
+  }
   const lhci = detection.lhci;
   let app: InitApp;
   const said: string[] = [];
@@ -89,7 +96,9 @@ export async function guessSetup(input: GuessInput): Promise<GuessedSetup> {
     pages,
     newPages,
     envExample: detection.envExample.filter((name) => !NOT_NEEDED.has(name)),
-    files: needsDatabaseFile ? [{ path: DB_COMPOSE_PATH, text: databaseCompose() }] : [],
+    files: needsDatabaseFile
+      ? [{ path: DB_COMPOSE_PATH, text: databaseCompose(app.database?.kind ?? 'postgres') }]
+      : [],
   };
 }
 
@@ -98,16 +107,22 @@ function withThePr(base: Detection, pr: Detection): Detection {
   const said = (reason: string): string => `with this PR's files, ${reason}`;
   const inCompose = base.inCompose;
   // The PR may read its address from a variable with another name: it gets the same address.
-  const name = base.postgres?.urlEnv;
-  const renamed = pr.postgres?.urlEnv;
+  const name = (base.postgres ?? base.mysql)?.urlEnv;
+  const renamed = (pr.postgres ?? pr.mysql)?.urlEnv;
+  // MySQL's address is no use to an app that moved to Postgres, which would look for another one.
+  const moved = (base.mysql === undefined) !== (pr.mysql === undefined);
+  const foreign = pr.foreignDatabase === true || moved;
   const same = new Set([...(base.sameAddress ?? []), ...(pr.sameAddress ?? [])]);
   if (name !== undefined && renamed !== undefined) same.add(renamed);
   same.delete(name ?? '');
   return {
     ...base,
-    ...(base.foreignDatabase === true || pr.foreignDatabase !== true
+    ...(base.foreignDatabase === true || !foreign
       ? {}
-      : { foreignDatabase: true, foreignReason: said(pr.foreignReason ?? 'that may be another') }),
+      : {
+          foreignDatabase: true,
+          foreignReason: said(pr.foreignReason ?? 'the app uses another kind of database'),
+        }),
     ...(base.noStart !== undefined || pr.noStart === undefined
       ? {}
       : { noStart: said(pr.noStart) }),

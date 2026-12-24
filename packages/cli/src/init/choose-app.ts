@@ -5,7 +5,7 @@
 
 import { ConfigError } from '../config-error.js';
 import { isDevServer, type Detection } from './detect.js';
-import { DB_COMPOSE_PATH, type InitApp, type InitDatabase } from './templates.js';
+import { DATABASE_NAMES, DB_COMPOSE_PATH, type InitApp, type InitDatabase } from './templates.js';
 
 /** Asks questions, or takes every default when there's nobody to ask. */
 export class Prompt {
@@ -45,12 +45,14 @@ export async function chooseApp(
   prompt: Prompt,
   said: string[],
 ): Promise<InitApp> {
+  // The kind of database whose service in a Compose file is the app's.
+  const kind =
+    detection.postgres === undefined && detection.mysql !== undefined ? 'mysql' : 'postgres';
   const dbOnly = detection.compose.find(
-    (file) =>
-      file.postgres.length > 0 && file.appServices.length === 0 && file.prebuilt.length === 0,
+    (file) => file[kind].length > 0 && file.appServices.length === 0 && file.prebuilt.length === 0,
   );
   const whole = detection.compose.find(
-    (file) => file.appServices.length > 0 && file.postgres.length > 0,
+    (file) => file.appServices.length > 0 && file[kind].length > 0,
   );
   const composeApp = whole ?? detection.compose.find((file) => file.appServices.length > 0);
   let start = detection.start;
@@ -93,14 +95,15 @@ export async function chooseApp(
       }
       const { seed } = seedOf(detection);
       if (own?.foreign !== undefined && seed !== undefined) said.push(noSeed(own.foreign, seed));
+      // Whatever detection made of the app, a database in its own Compose file is reset.
+      const its = composeApp[kind].length > 0 ? kind : 'mysql';
+      const database = composeApp[its][0];
       return {
         mode: 'compose',
         compose: composeApp.file,
         service: service.name,
         port,
-        ...(composeApp.postgres[0] === undefined
-          ? {}
-          : { database: databaseOf(composeApp.postgres[0], detection) }),
+        ...(database === undefined ? {} : { database: databaseOf(database, its, detection) }),
         ...(own?.foreign !== undefined || seed === undefined ? {} : { seed }),
         ...(own === undefined || own.unset.length === 0 ? {} : { unset: own.unset }),
       };
@@ -120,14 +123,14 @@ export async function chooseApp(
         : `pairrun found nothing to start in this folder. ${detection.below}: run init in that folder`,
     );
   }
-  // The app uses Postgres but no Compose file runs one: init writes one (A1).
+  // The app uses Postgres or MySQL but no Compose file runs one: init writes one (A1).
   const dbFile =
     dbOnly?.file ??
-    (detection.postgres !== undefined && whole === undefined ? DB_COMPOSE_PATH : undefined);
-  const dbService = dbOnly?.postgres[0] ?? (dbFile === DB_COMPOSE_PATH ? 'db' : undefined);
+    (detection[kind] !== undefined && whole === undefined ? DB_COMPOSE_PATH : undefined);
+  const dbService = dbOnly?.[kind][0] ?? (dbFile === DB_COMPOSE_PATH ? 'db' : undefined);
   if (dbFile === DB_COMPOSE_PATH) {
     said.push(
-      `the app uses Postgres (${urlEnv(detection)}), so init wrote ${DB_COMPOSE_PATH} for it`,
+      `the app uses ${DATABASE_NAMES[detection.postgres === undefined ? (detection.mysql?.image ?? 'mysql') : 'postgres']} (${urlEnv(detection)}), so init wrote ${DB_COMPOSE_PATH} for it`,
     );
   }
   const { seed } = seedOf(detection);
@@ -135,35 +138,45 @@ export async function chooseApp(
     said.push(noSeed(detection.foreignReason, seed));
   } else if (detection.otherDatabase !== undefined) {
     said.push(
-      `the app uses ${detection.otherDatabase}, and with plain commands pairrun starts only Postgres. So both sides would share whatever one the app finds, like your own. Run the app and its database with Docker Compose instead (app.compose): each side then gets its own`,
+      `the app uses ${detection.otherDatabase}, and with plain commands pairrun starts only Postgres, MySQL and MariaDB. So both sides would share whatever one the app finds, like your own. Run the app and its database with Docker Compose instead (app.compose): each side then gets its own`,
     );
   }
   // Variables next to the main one get the same address, so the app has one database (§13 M36).
-  const same = detection.postgres === undefined ? [] : (detection.sameAddress ?? []);
+  const same = detection[kind] === undefined ? [] : (detection.sameAddress ?? []);
   const withAddress = (command: string): string =>
     same.length === 0
       ? command
       : `export ${same.map((name) => `${name}="$${urlEnv(detection)}"`).join(' ')} && ${command}`;
+  const withSeed = detection.foreignDatabase !== true && seed !== undefined;
   return {
     mode: 'commands',
     ...(detection.build === undefined ? {} : { build: withAddress(detection.build) }),
     start: withAddress(start),
     ...(dbFile === undefined ? {} : { services: dbFile }),
-    ...(dbService === undefined ? {} : { database: databaseOf(dbService, detection) }),
-    ...(detection.foreignDatabase === true || seed === undefined
-      ? {}
-      : { seed: withAddress(seed) }),
+    ...(dbService === undefined ? {} : { database: databaseOf(dbService, kind, detection) }),
+    ...(withSeed ? { seed: withAddress(seed) } : {}),
+    // Only the seed makes certain that the files are there to save.
+    ...(withSeed && detection.sqlite !== undefined ? { sqlite: detection.sqlite } : {}),
     ...(detection.unset === undefined ? {} : { unset: detection.unset }),
   };
 }
 
-function databaseOf(service: string, detection: Detection): InitDatabase {
-  const fromSpans = detection.postgres?.fromSpans === true;
-  return { service, urlEnv: urlEnv(detection), ...(fromSpans ? { fromSpans } : {}) };
+function databaseOf(
+  service: string,
+  kind: 'postgres' | 'mysql',
+  detection: Detection,
+): InitDatabase {
+  const fromSpans = kind === 'postgres' && detection.postgres?.fromSpans === true;
+  return {
+    service,
+    kind: kind === 'postgres' ? kind : (detection.mysql?.image ?? 'mysql'),
+    urlEnv: urlEnv(detection),
+    ...(fromSpans ? { fromSpans } : {}),
+  };
 }
 
 function urlEnv(detection: Detection): string {
-  return detection.postgres?.urlEnv ?? 'DATABASE_URL';
+  return (detection.postgres ?? detection.mysql)?.urlEnv ?? 'DATABASE_URL';
 }
 
 /** The seed, after the migrations that create the tables (unless the seed already migrates). */

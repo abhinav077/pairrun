@@ -41,6 +41,8 @@ export type InitApp =
       readonly services?: string;
       readonly database?: InitDatabase;
       readonly seed?: string;
+      /** The app's SQLite files, saved after the seed. */
+      readonly sqlite?: readonly string[];
       /** Variables of the shell the app must not get, like `SPRING*`. */
       readonly unset?: readonly string[];
     }
@@ -54,8 +56,11 @@ export type InitApp =
       readonly unset?: readonly string[];
     };
 
+export const DATABASE_NAMES = { postgres: 'Postgres', mysql: 'MySQL', mariadb: 'MariaDB' } as const;
+
 export interface InitDatabase {
   readonly service: string;
+  readonly kind: keyof typeof DATABASE_NAMES;
   readonly urlEnv: string;
   /** Count the queries from the app's own spans, not from Postgres's log. */
   readonly fromSpans?: boolean;
@@ -109,13 +114,24 @@ export function renderConfig(answers: InitAnswers): string {
       `  unset: [${app.unset.join(', ')}]`,
     );
   }
+  if (app.mode === 'commands' && app.sqlite !== undefined) {
+    const [file = '', ...more] = app.sqlite;
+    lines.push(
+      `  sqlite: ${more.length === 0 ? scalar(file) : `[${app.sqlite.map(scalar).join(', ')}]`}  # saved after the seed, put back before every run`,
+    );
+  }
   if (app.database !== undefined) {
+    const { kind, fromSpans } = app.database;
+    const what =
+      kind === 'postgres'
+        ? `Postgres 15+: reset between runs${fromSpans === true ? '' : ', queries counted'}`
+        : `${DATABASE_NAMES[kind]}: reset between runs`;
     lines.push(
       '  database:',
-      `    service: ${scalar(app.database.service)}  # Postgres 15+: reset between runs${app.database.fromSpans === true ? '' : ', queries counted'}`,
+      `    service: ${scalar(app.database.service)}  # ${what}`,
       `    url_env: ${app.database.urlEnv}  # pairrun sets it to each side's database`,
     );
-    if (app.database.fromSpans === true) {
+    if (fromSpans === true) {
       lines.push("    queries: false  # counted from the app's spans, which know each one's line");
     }
   }
@@ -385,14 +401,22 @@ export function trendStub(configPath = 'pairrun.yml'): string {
 
 export const DB_COMPOSE_PATH = 'docker-compose.pairrun-db.yml';
 
-/** A Postgres service for an app that has none in Compose: pairrun runs one copy per side. */
-export function databaseCompose(): string {
-  return `# Postgres for pairrun, written by \`pairrun init\`: pairrun starts one copy for
+/** A database service for an app that has none in Compose: pairrun runs one copy per side. */
+export function databaseCompose(kind: InitDatabase['kind']): string {
+  return `# ${DATABASE_NAMES[kind]} for pairrun, written by \`pairrun init\`: pairrun starts one copy for
 # each side, sets app.database.url_env to its address, and resets it between runs.
 # Run it yourself with: docker compose -f ${DB_COMPOSE_PATH} up -d
 services:
   db:
-    image: postgres:17-alpine
+${DATABASE_SERVICES[kind]}`;
+}
+
+/**
+ * MySQL's and MariaDB's: only root, so an app can make a second database (Rails does), and a check
+ * over the network, since the first start answers on its socket while it isn't ready yet.
+ */
+const DATABASE_SERVICES: Readonly<Record<InitDatabase['kind'], string>> = {
+  postgres: `    image: postgres:17-alpine
     environment:
       POSTGRES_USER: app
       POSTGRES_PASSWORD: app
@@ -402,6 +426,21 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+`,
+  mysql: mysqlService('mysql:8.4', 'mysqladmin'),
+  mariadb: mysqlService('mariadb:11.4', 'mariadb-admin'),
+};
+
+function mysqlService(image: string, admin: string): string {
+  return `    image: ${image}
+    environment:
+      MYSQL_ROOT_PASSWORD: app
+      MYSQL_DATABASE: app
+    healthcheck:
+      test: ['CMD', '${admin}', 'ping', '-h', '127.0.0.1', '-uroot', '-papp']
+      interval: 2s
+      timeout: 5s
+      retries: 60
 `;
 }
 

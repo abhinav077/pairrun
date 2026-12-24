@@ -8,7 +8,13 @@ import { join } from 'node:path';
 
 import { isAlias, isMap, isScalar, isSeq, type Node, parseDocument } from 'yaml';
 
-import { type ComposeInfo, composeServices, HEALTH_PATHS, type OtherStack } from './detect.js';
+import {
+  type ComposeInfo,
+  composeServices,
+  HEALTH_PATHS,
+  type OtherStack,
+  UNKNOWN_SQLITE,
+} from './detect.js';
 import { isRecord, listFiles, readText, readTextUpTo } from './files.js';
 
 /**
@@ -85,9 +91,10 @@ export function railsApp(
 
   // As chooseApp decides: a Compose file with the app and its database, and none with only that.
   const usable = compose.filter((file) => !isDevelopmentCompose(dir, file));
+  const service = database.kind === 'mysql' ? 'mysql' : 'postgres';
   const inCompose =
-    usable.some((file) => file.appServices.length > 0 && file.postgres.length > 0) &&
-    !usable.some((file) => file.appServices.length === 0 && file.postgres.length > 0);
+    usable.some((file) => file.appServices.length > 0 && file[service].length > 0) &&
+    !usable.some((file) => file.appServices.length === 0 && file[service].length > 0);
 
   if (!gems.locked) {
     notes.push(
@@ -156,11 +163,12 @@ export function railsApp(
   ]
     .map((part) => `${part} `)
     .join('');
+  const severalDatabases = database.others.length > (database.kind === 'mysql' ? 1 : 0);
   const schema = ['db/schema.rb', 'db/structure.sql'].some((path) => existsSync(join(dir, path)));
   const tables = old
     ? // Before 7.1, db:prepare leaves the seeds out when the database is there already. Without
       // DISABLE_DATABASE_ENVIRONMENT_CHECK: a new database passes Rails' check, a live one doesn't.
-      `${rails} ${database.others.length > 0 ? 'db:create ' : ''}${schema ? 'db:schema:load' : 'db:migrate'} db:seed`
+      `${rails} ${severalDatabases ? 'db:create ' : ''}${schema ? 'db:schema:load' : 'db:migrate'} db:seed`
     : `${rails} db:prepare`;
 
   // Without a lock file only the gems the Gemfile names are known, not what those bring along.
@@ -191,6 +199,8 @@ export function railsApp(
       ...(database.kind === 'postgresql'
         ? { postgres: { urlEnv: database.urlEnv, ...(tracing ? { fromSpans: true } : {}) } }
         : {}),
+      ...(database.kind === 'mysql' ? { mysql: { urlEnv: database.urlEnv, image: 'mysql' } } : {}),
+      ...(database.files.length === 0 ? {} : { sqlite: database.files }),
       ...(database.foreign === undefined ? {} : { foreignDatabase: true }),
       ...(health === undefined ? {} : { health }),
     },
@@ -301,6 +311,8 @@ interface Database {
   readonly urlEnv: string;
   /** `CACHE_DATABASE_URL="…"` for each database next to the main one (Solid Cache's, a replica). */
   readonly others: readonly string[];
+  /** The app's SQLite files, when it is certain where they are. */
+  readonly files: readonly string[];
   /** Variables that would lead Rails away from the app's SQLite file, when a shell has them. */
   readonly unset: readonly string[];
   /** The example to copy when config/database.yml isn't committed. */
@@ -366,6 +378,12 @@ function findDatabase(dir: string, gems: ReadonlyMap<string, string>): Database 
   }
 
   const urlEnv = main === undefined ? 'DATABASE_URL' : addressEnv(main.name, main.config, code);
+  // The address's first word picks the adapter. pairrun's says mysql, which older Rails doesn't know.
+  const trilogy =
+    /\badapter:[^\n]*\btrilogy\b/.test(text) || (gems.has('trilogy') && !gems.has('mysql2'));
+  const address = (name: string): string =>
+    kind === 'mysql' ? `${trilogy ? 'trilogy' : 'mysql2'}\${${name}#mysql}` : `\${${name}}`;
+  const files = new Set<string>();
   const others = new Map<string, string>();
   const found = {
     kind,
@@ -374,8 +392,8 @@ function findDatabase(dir: string, gems: ReadonlyMap<string, string>): Database 
   };
   /** The first thing that lets the app reach a database pairrun didn't start. */
   const foreign = (): string | undefined => {
-    if (kind !== 'postgresql' && kind !== 'sqlite') {
-      return 'pairrun starts only Postgres with plain commands';
+    if (kind !== 'postgresql' && kind !== 'mysql' && kind !== 'sqlite') {
+      return 'pairrun starts only Postgres, MySQL and MariaDB with plain commands';
     }
     if (!readable) return "config/database.yml can't be read without running its Ruby";
     const other = otherConnection(dir, text, found.urlEnv);
@@ -385,12 +403,20 @@ function findDatabase(dir: string, gems: ReadonlyMap<string, string>): Database 
       const its = kindOf(config);
       const isMain = name === main?.name;
       // A file in the checkout, which is pairrun's own copy of the app.
-      if (its === 'sqlite' && isOwnFile(config, code)) continue;
+      const file = its === 'sqlite' ? ownFile(config, code) : undefined;
+      if (file !== undefined) {
+        // Rails makes no file for one it has no tables for.
+        if (config['database_tasks'] !== false) files.add(file);
+        continue;
+      }
       if (
         kind === 'sqlite' ||
-        (its !== 'postgresql' && (its !== 'unknown' || config['adapter'] !== undefined) && !isMain)
+        (its !== kind && (its !== 'unknown' || config['adapter'] !== undefined) && !isMain)
       ) {
-        return `the database "${name}" isn't Postgres or a SQLite file in the app's folder`;
+        return `the database "${name}" isn't ${kind === 'mysql' ? 'MySQL' : 'Postgres'} or a SQLite file in the app's folder`;
+      }
+      if (trilogy && kind === 'mysql' && 'socket' in config) {
+        return `config/database.yml sets a socket for "${name}", which may win over the address pairrun gives it`;
       }
       const variable = addressEnv(name, config, code);
       if (variable === undefined) {
@@ -398,14 +424,19 @@ function findDatabase(dir: string, gems: ReadonlyMap<string, string>): Database 
       }
       if (isMain || variable === urlEnv || others.has(variable)) continue;
       const replica = config['replica'] === true ? '' : `_${name}`;
-      others.set(variable, `${variable}="\${${found.urlEnv}}${replica}"`);
+      others.set(variable, `${variable}="${address(found.urlEnv)}${replica}"`);
     }
     return undefined;
   };
   const reason = foreign();
   return {
     ...found,
-    others: [...others.values()],
+    others: [
+      ...others.values(),
+      // Last: the shell fills the others in from the address as pairrun gave it.
+      ...(kind === 'mysql' ? [`${found.urlEnv}="${address(found.urlEnv)}"`] : []),
+    ],
+    files: reason === undefined ? [...files] : [],
     unset:
       kind === 'sqlite'
         ? [
@@ -478,12 +509,12 @@ function firstVariable(ruby: string): string | undefined {
 }
 
 /** A SQLite file in the app's folder: no `url:`, no variable, no way out of the folder. */
-function isOwnFile(config: Settings, code: readonly string[]): boolean {
+function ownFile(config: Settings, code: readonly string[]): string | undefined {
   const file = typeof config['database'] === 'string' ? config['database'] : '';
   const path = file.replace(/ERB(\d+)_/g, (_, index: string) =>
     code[Number(index)]?.trim() === 'Rails.env' ? 'production' : '//',
   );
-  return !('url' in config) && /^\w[\w.-]*(\/\w[\w.-]*)*$/.test(path);
+  return !('url' in config) && /^\w[\w.-]*(\/\w[\w.-]*)*$/.test(path) ? path : undefined;
 }
 
 type Settings = Readonly<Record<string, unknown>>;
@@ -566,7 +597,7 @@ function databaseNotes(dir: string, database: Database, inCompose: boolean, note
   if (
     database.foreign !== undefined &&
     !inCompose &&
-    ['postgresql', 'sqlite'].includes(database.kind)
+    ['postgresql', 'mysql', 'sqlite'].includes(database.kind)
   ) {
     const fix =
       database.kind === 'sqlite'
@@ -596,16 +627,22 @@ function databaseNotes(dir: string, database: Database, inCompose: boolean, note
       );
     }
   } else if (database.kind === 'sqlite') {
-    notes.push(
-      "Rails: the app uses SQLite. pairrun can't put a SQLite file back between runs, so what a flow writes stays for the next run. It counts SQLite queries only from spans (guide/rails.md)",
-    );
+    if (database.files.length === 0 && database.foreign === undefined) {
+      notes.push(`Rails: ${UNKNOWN_SQLITE}`);
+    }
+  } else if (database.kind === 'mysql') {
+    if (!existsSync(join(dir, 'db/schema.rb')) && existsSync(join(dir, 'db/structure.sql'))) {
+      notes.push(
+        "Rails: the tables come from db/structure.sql, which Rails loads with the mysql program. GitHub's machines have it; on your own you need it too",
+      );
+    }
   } else if (database.kind === 'unknown') {
     notes.push(
-      "Rails: pairrun couldn't tell which database the app uses: neither config/database.yml nor the gems say one. With Postgres, add app.database to pairrun.yml; with MySQL, run the app and its database with Docker Compose (app.compose); SQLite needs nothing (guide/rails.md)",
+      "Rails: pairrun couldn't tell which database the app uses: neither config/database.yml nor the gems say one. With Postgres or MySQL, add app.database to pairrun.yml; with SQLite, add app.sqlite (guide/rails.md)",
     );
   } else {
     notes.push(
-      `Rails: the app uses ${database.kind === 'mysql' ? 'MySQL' : 'a database that is neither Postgres nor SQLite'}. pairrun starts and resets only Postgres with plain commands. Run the app and its database with Docker Compose (app.compose) instead, so each side gets its own (guide/rails.md)`,
+      "Rails: the app uses a database that is neither Postgres, MySQL nor SQLite, which pairrun can't start or reset with plain commands. Run the app and its database with Docker Compose (app.compose) instead, so each side gets its own (guide/rails.md)",
     );
   }
 }

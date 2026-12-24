@@ -11,7 +11,13 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
-import { BACKING_SERVICE, POSTGRES_IMAGE, type ComposeInfo, composeServices } from './detect.js';
+import {
+  BACKING_SERVICE,
+  type ComposeInfo,
+  composeServices,
+  type MysqlImage,
+  POSTGRES_IMAGE,
+} from './detect.js';
 import { isRecord, listFiles, readText } from './files.js';
 import { type Code, hostOf, readCode } from './node-code.js';
 import { containerCommands } from './node-container.js';
@@ -30,6 +36,10 @@ export interface NodeCommands {
 export interface NodeDatabase {
   /** The app has a Postgres driver, its own or in a package of the same repository. */
   readonly postgres: boolean;
+  /** The app has a MySQL driver and no Postgres one: the image to start for it (§13 M39). */
+  readonly mysql?: MysqlImage;
+  /** The app's one SQLite file, or `unknown` when it has SQLite and the code doesn't say where. */
+  readonly sqlite?: string;
   /** The variable the app reads the address from; undefined when none was found. */
   readonly urlEnv?: string;
   /** Other variables with an address: they get the same one (`DIRECT_URL`). */
@@ -38,7 +48,7 @@ export interface NodeDatabase {
   readonly foreign?: string;
   /** With plain commands: why even starting the app could change that database. */
   readonly noStart?: string;
-  /** Another database than Postgres, by the package that talks to it. */
+  /** A database pairrun can't start, by the package that talks to it. */
   readonly other?: string;
   /** Variables of the shell that could lead to a database, when pairrun doesn't set them. */
   readonly unset: readonly string[];
@@ -65,9 +75,15 @@ const POSTGRES =
  */
 type OtherDatabase = readonly [package_: RegExp, name: string, word?: RegExp];
 
+const MYSQL: OtherDatabase = [
+  /^(mysql2?|@databases\/mysql|@mikro-orm\/mysql)$/,
+  'MySQL',
+  /MYSQL|MARIADB/,
+];
+
 /** Those that can run in a container next to the app. */
 const OTHER_DATABASES: readonly OtherDatabase[] = [
-  [/^(mysql2?|@databases\/mysql|@mikro-orm\/mysql)$/, 'MySQL', /MYSQL/],
+  // Its driver takes only addresses that start with mariadb://.
   [/^(mariadb|@prisma\/adapter-mariadb|@mikro-orm\/mariadb)$/, 'MariaDB', /MARIADB|MYSQL/],
   [
     /^(mongodb|mongoose|monk|mongojs|@typegoose\/typegoose|@payloadcms\/db-mongodb)$/,
@@ -121,6 +137,7 @@ const TABLES_AT_START =
 // The answer
 // ---------------------------------------------------------------------------
 
+const MYSQL_WORD = /MYSQL|MARIADB/;
 const LOCAL = /^(localhost|127\.0\.0\.1|\[?::1\]?|0\.0\.0\.0)$/;
 const CHANGES_TABLES =
   /\b(prisma\s+(migrate|db)|drizzle-kit\s+(push|migrate)|knex\s+(migrate|seed)|sequelize(-cli)?\s+db:|typeorm\S*\s+(migration|schema)|migrat\w*|seed\w*|db:(push|reset|setup|sync))\b/i;
@@ -177,11 +194,19 @@ export function nodeDatabase(dir: string, commands: NodeCommands): NodeDatabase 
     [...packages, ...development].some((name) => POSTGRES.test(name)) ||
     speaks('postgresql', 'postgres', 'pg');
   const hosted = named(HOSTED);
+  const speaksMysql = speaks('mysql', 'mysql2', 'mariadb');
+  const mysqlDriver = named([MYSQL]) ?? (speaksMysql ? ([UNNAMED, 'MySQL'] as const) : undefined);
   const other =
     named(OTHER_DATABASES) ??
-    (speaks('mysql', 'mysql2', 'mariadb', 'mongodb', 'sqlserver', 'mssql', 'cockroachdb')
+    (speaks('mongodb', 'sqlserver', 'mssql', 'cockroachdb')
       ? ([UNNAMED, 'another kind of database'] as const)
-      : undefined);
+      : // Next to Postgres: pairrun starts one database.
+        postgres
+        ? mysqlDriver
+        : undefined);
+  const mysql = !postgres && other === undefined && mysqlDriver !== undefined;
+  /** The app talks to a server pairrun can start. */
+  const server = postgres || mysql;
   const sqlite =
     [...packages].some((name) => SQLITE.test(name)) ||
     speaks('sqlite', 'sqlite3', 'better-sqlite3');
@@ -192,12 +217,18 @@ export function nodeDatabase(dir: string, commands: NodeCommands): NodeDatabase 
       (code.addresses as Map<string, number>).set('POSTGRES_URL', 1);
     }
   }
-  const read = [...code.addresses]
-    .filter(([, count]) => count > 0)
-    .toSorted(
-      ([a, one], [b, two]) =>
-        Number(isSameDatabase(b)) - Number(isSameDatabase(a)) || two - one || a.localeCompare(b),
-    );
+  // MYSQL_URL is another database's address for an app on Postgres, and this one's for one on MySQL.
+  const mysqlUrls = mysql ? [...code.urls].filter((name) => MYSQL_WORD.test(name)) : [];
+  const read = [
+    ...[...code.addresses].filter(([, count]) => count > 0),
+    ...mysqlUrls.map((name) => [name, 1] as const),
+  ].toSorted(
+    ([a, one], [b, two]) =>
+      Number(isSameDatabase(b)) - Number(isSameDatabase(a)) || two - one || a.localeCompare(b),
+  );
+  const mysqlHost = mysql
+    ? [...code.names].find((name) => MYSQL_WORD.test(name) && !mysqlUrls.includes(name))
+    : undefined;
   const urlEnv = read[0]?.[0];
   const others = [...code.addresses.keys()]
     .filter((name) => name !== urlEnv && isSameDatabase(name))
@@ -228,8 +259,8 @@ export function nodeDatabase(dir: string, commands: NodeCommands): NodeDatabase 
     const both = inBoth(code);
     if (both !== undefined) return both;
     if (other !== undefined)
-      return `the app uses ${other[1]} (${other[0]}), and pairrun starts only Postgres with plain commands`;
-    if (!postgres) {
+      return `the app uses ${other[1]} (${other[0]}), and pairrun starts only Postgres, MySQL and MariaDB with plain commands`;
+    if (!server) {
       if (!sqlite) return "pairrun didn't find which database the app uses";
       return sqliteElsewhere(files, code);
     }
@@ -249,21 +280,27 @@ export function nodeDatabase(dir: string, commands: NodeCommands): NodeDatabase 
     if (host !== undefined) {
       return `${host.file} takes the database's host from ${host.name ?? 'a setting'}, and pairrun gives the app one address, in one variable`;
     }
+    if (mysqlHost !== undefined) {
+      return `the app takes MySQL's place from ${mysqlHost}, and pairrun gives the app one address, in one variable`;
+    }
     if (code.noAddress !== undefined) return code.noAddress;
+    if (mysql && code.mysqlInParts !== undefined) return code.mysqlInParts;
     if (urlEnv === undefined)
       return 'no variable was found that the app reads its database address from';
     const second = [...code.needed].find(([name]) => !given.includes(name));
     if (second !== undefined) {
       return `${second[1]} takes a second address from ${second[0]}, and pairrun starts one database`;
     }
+    const another = mysqlUrls.find((name) => name !== urlEnv);
+    if (another !== undefined || (mysqlUrls.length > 0 && read.length > 1)) {
+      return `the app reads more than one address (${read.map(([name]) => name).join(', ')}), and pairrun starts one database`;
+    }
     return undefined;
   };
 
   const foreign = plain();
   const leads = [
-    ...[...code.names].filter(
-      (name) => foreign !== undefined || !postgres || !given.includes(name),
-    ),
+    ...[...code.names].filter((name) => foreign !== undefined || !server || !given.includes(name)),
     ...(sqlite ? code.sqlitePlaces : []),
   ];
   const changesIn = (code: Code, extra?: Followed): string | undefined =>
@@ -285,7 +322,8 @@ export function nodeDatabase(dir: string, commands: NodeCommands): NodeDatabase 
     code.noAddress !== undefined ||
     code.hosts.length > 0 ||
     code.needed.size > given.filter((name) => code.needed.has(name)).length ||
-    (postgres && urlEnv === undefined) ||
+    (mysql && code.mysqlInParts !== undefined) ||
+    (server && urlEnv === undefined) ||
     otherHost ||
     inFiles !== undefined ||
     starting.unread !== undefined ||
@@ -296,8 +334,21 @@ export function nodeDatabase(dir: string, commands: NodeCommands): NodeDatabase 
       : `starting the app can change its tables (${changes}), and that may not be pairrun's database: ${why}`;
   const stop = foreign === undefined || !reaches ? undefined : noStart(foreign, changesIn(code));
 
+  // `mysql` (not `mysql2`) can't log in to MySQL 8.4 and later; to MariaDB it can.
+  const image = packages.has('mysql') && !packages.has('mysql2') ? 'mariadb' : 'mysql';
+  const onlySqlite = sqlite && !server && other === undefined;
   return {
     postgres,
+    ...(mysql ? { mysql: image } : {}),
+    ...(onlySqlite && foreign === undefined
+      ? {
+          sqlite:
+            sqliteFile(
+              files,
+              starting.scripts.map(({ text }) => text),
+            ) ?? 'unknown',
+        }
+      : {}),
     ...(urlEnv === undefined ? {} : { urlEnv }),
     others,
     ...(foreign === undefined ? {} : { foreign }),
@@ -310,14 +361,7 @@ export function nodeDatabase(dir: string, commands: NodeCommands): NodeDatabase 
       const extra = inContainers(dir, info, files);
       const all = files.sources.size === read ? code : readCode(files, settingsFiles(files));
       const both = inBoth(all, extra);
-      const answer = inCompose(
-        dir,
-        info,
-        all,
-        inSettings,
-        both,
-        sqlite && !postgres && other === undefined,
-      );
+      const answer = inCompose(dir, info, all, inSettings, both, onlySqlite);
       const away =
         answer.away ||
         all.ownWay !== undefined ||
@@ -388,6 +432,25 @@ function settingsFiles(files: Files): Source[] {
       )
       .map((path) => ({ path, text: readText(path) })),
   );
+}
+
+/**
+ * The one file the code opens by a path from the app's folder, like `new Database('data/app.db')`.
+ * Undefined with any other way to say where it is.
+ */
+function sqliteFile(files: Files, starting: readonly string[]): string | undefined {
+  if (starting.some((text) => /\bcd\s/.test(text))) return undefined;
+  const opens =
+    /\bnew\s+(?:[\w$]+\.)?(?:Database|DatabaseSync)\s*\(\s*(?:(?:process\.)?env\.\w+\s*(?:\?\?|\|\|)\s*)?(?=([^\n]*))/g;
+  const paths = new Set<string | undefined>();
+  for (const { text } of files.sources.values()) {
+    for (const [, rest = ''] of text.matchAll(opens)) {
+      const path = /^(['"])(?:\.\/)?(\w[\w.-]*(?:\/\w[\w.-]*)*)\1\s*[,)]/.exec(rest)?.[2];
+      paths.add(path);
+    }
+  }
+  const [only] = paths;
+  return paths.size === 1 ? only : undefined;
 }
 
 /** A SQLite file that isn't in pairrun's own copy of the app. */

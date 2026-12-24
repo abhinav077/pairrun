@@ -33,6 +33,8 @@ export interface Code {
   readonly ownWay?: string;
   /** A connection with neither an address nor a host: the driver takes PGHOST, or localhost. */
   readonly noAddress?: string;
+  /** A connection to MySQL made from anything but one address: from a host, or from nothing. */
+  readonly mysqlInParts?: string;
   /** Code that makes or changes tables, outside the seed and the migrations. */
   readonly changesTables?: string;
   /** Names of drivers the settings pick by a word, like `dialect: 'mysql'`. */
@@ -138,6 +140,7 @@ export function readCode(files: Files, extra: readonly Source[]): Code {
   let firestore = false;
   let ownWay: string | undefined;
   let noAddress: string | undefined;
+  let mysqlInParts: string | undefined;
   let changesTables: string | undefined;
 
   for (const { path, text } of [...files.sources.values(), ...extra]) {
@@ -273,6 +276,12 @@ export function readCode(files: Files, extra: readonly Source[]): Code {
     if (/['"](pg|postgres|@neondatabase\/serverless|@vercel\/postgres)['"]/.test(text)) {
       noAddress ??= emptyConnection(text) ? `${file} connects without an address` : undefined;
     }
+    if (/['"](mysql2?(\/promise)?|@databases\/mysql)['"]/.test(text)) {
+      const readsOne = [...mine].some((name) => isAddress(name) && isRead(name));
+      if (mysqlWithoutAddress(text, readsOne)) {
+        mysqlInParts ??= `${file} connects to MySQL without an address in one variable`;
+      }
+    }
     const unplaced = withoutPlace(
       text,
       readHere.some((name) => chooses(name, text)),
@@ -300,6 +309,7 @@ export function readCode(files: Files, extra: readonly Source[]): Code {
     imports,
     ...(ownWay === undefined ? {} : { ownWay }),
     ...(noAddress === undefined ? {} : { noAddress }),
+    ...(mysqlInParts === undefined ? {} : { mysqlInParts }),
     ...(changesTables === undefined ? {} : { changesTables }),
   };
 }
@@ -347,6 +357,24 @@ function emptyConnection(text: string): boolean {
   return [
     ...text.matchAll(/\bnew\s+(?:[\w$]+\.)?(?:Pool|Client)\s*\(\s*(\{[^{}]{0,2000}\})?\s*\)/g),
   ].some(([, options = '']) => !/connectionString|\bhost\b|\.\.\./.test(options));
+}
+
+/** A variable with a whole address: DATABASE_URL, MYSQL_URL. */
+const isAddress = (name: string): boolean =>
+  nameKind(name) === 'address' || (nameKind(name) === 'other' && /_(URL|URI|DSN)/.test(name));
+
+/**
+ * `createPool({ user, database })`, `createConnection()`: the driver takes localhost. An address is
+ * fine when it is in the call, or in the same file (`createPool(url)`).
+ */
+function mysqlWithoutAddress(text: string, readsOne: boolean): boolean {
+  if (/\bcreatePoolCluster\s*\(/.test(text)) return true;
+  return [...text.matchAll(/\bcreate(?:Connection|Pool)\s*\(/g)].some((match) => {
+    const settings = inBrackets(text, match.index + match[0].length - 1);
+    if ((settings.match(NAME) ?? []).some(isAddress)) return false;
+    const inParts = /^\(\s*(?:\{|\))/.test(settings);
+    return !readsOne || (inParts && !/\buri\b/.test(settings));
+  });
 }
 
 export function hostOf(address: string): string {

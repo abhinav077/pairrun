@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -174,7 +175,7 @@ describe('Rails (§13 M34)', () => {
       'config/database.yml': undefined,
     });
     expect(old.migrate).toContain('db:schema:load db:seed');
-    expect(notes(old)).toContain('uses MySQL');
+    expect(old.mysql).toEqual({ urlEnv: 'DATABASE_URL', image: 'mysql' });
   });
 
   it("loads the schema and the seeds itself before Rails 7.1, whose db:prepare doesn't", () => {
@@ -348,7 +349,11 @@ production:
     ['production:\n  database: x\nshared:\n  url: postgres://db.example.com/live\n', true],
     ['<% if live? %>\nproduction:\n  adapter: postgresql\n<% end %>\n', true],
     ['<%= File.read("x.yml") %>\n', true],
-    ['production:\n  adapter: mysql2\n', true],
+    ['production:\n  adapter: mysql2\n', undefined],
+    ['production:\n  adapter: mysql2\n  url: mysql2://db.example.com/live\n', true],
+    ['production:\n  adapter: mysql2\n  socket: /tmp/mysql.sock\n', undefined],
+    ['production:\n  adapter: trilogy\n  socket: /tmp/mysql.sock\n', true],
+    ['production:\n  adapter: oracle_enhanced\n', true],
     ['production:\n  adapter: sqlite3\n  database: storage/<%= Rails.env %>.sqlite3\n', undefined],
     ['production:\n  adapter: sqlite3\n  database: <%= ENV["FILE"] %>\n', true],
     ['production:\n  adapter: sqlite3\n  url: sqlite3:/data/live\n', true],
@@ -395,10 +400,15 @@ production:
     expect(of('sqlite3').migrate).toBe(
       `env -u DATABASE_URL -u PRIMARY_DATABASE_URL ${PRODUCTION} bin/rails db:prepare`,
     );
-    expect(notes(of('sqlite3'))).toContain('the app uses SQLite');
-    expect(notes(of('mysql2'))).toContain('the app uses MySQL');
-    expect(notes(of('trilogy'))).toContain('the app uses MySQL');
-    expect(notes(of('oracle_enhanced'))).toContain('neither Postgres nor SQLite');
+    expect(of('sqlite3').sqlite).toEqual(['x']);
+    // Rails picks the adapter by the first word of the address.
+    for (const adapter of ['mysql2', 'trilogy']) {
+      expect(of(adapter).mysql).toEqual({ urlEnv: 'DATABASE_URL', image: 'mysql' });
+      expect(of(adapter).migrate).toBe(
+        `DATABASE_URL="${adapter}\${DATABASE_URL#mysql}" ${PRODUCTION} bin/rails db:prepare`,
+      );
+    }
+    expect(notes(of('oracle_enhanced'))).toContain('neither Postgres, MySQL nor SQLite');
     const unknown = app({
       'config/database.yml': '<%= ERB.new(File.read(path)).result %>\n',
       'Gemfile.lock': lock('rails 8.1.4.1', 'puma', 'sqlite3', 'mysql2'),
@@ -406,6 +416,46 @@ production:
     expect(unknown).not.toHaveProperty('postgres');
     expect(notes(unknown)).toContain("couldn't tell which database");
     expect(notes(unknown)).not.toMatch(/the app uses (SQLite|MySQL)/);
+  });
+
+  it('gives each of several MySQL databases its own address (§13 M39)', () => {
+    const { start, foreignDatabase } = app({
+      'config/database.yml':
+        'default: &default\n  adapter: mysql2\nproduction:\n  primary:\n    <<: *default\n  cache:\n    <<: *default\n',
+    });
+    expect(foreignDatabase).toBeUndefined();
+    // What the shell makes of it, whichever shell runs it.
+    for (const shell of ['sh', 'bash']) {
+      const prefix = (start ?? '').split(' RAILS_ENV=')[0] ?? '';
+      const out = execFileSync(shell, ['-c', `${prefix} env`], {
+        encoding: 'utf8',
+        env: { PATH: process.env['PATH'], DATABASE_URL: 'mysql://root:app@127.0.0.1:1/app' },
+      });
+      expect(out).toContain('\nDATABASE_URL=mysql2://root:app@127.0.0.1:1/app\n'.trimStart());
+      expect(out).toContain('CACHE_DATABASE_URL=mysql2://root:app@127.0.0.1:1/app_cache\n');
+    }
+  });
+
+  it("names every SQLite file of production's settings (§13 M39)", async () => {
+    const yml = `default: &default
+  adapter: sqlite3
+production:
+  primary:
+    <<: *default
+    database: storage/production.sqlite3
+  cache:
+    <<: *default
+    database: storage/production_cache.sqlite3
+  old:
+    <<: *default
+    database: storage/old.sqlite3
+    database_tasks: false
+`;
+    const sqlite = ['storage/production.sqlite3', 'storage/production_cache.sqlite3'];
+    expect(app({ 'config/database.yml': yml }).sqlite).toEqual(sqlite);
+    const setup = await guess(files({ 'config/database.yml': yml }));
+    expect(setup.config.app).toMatchObject({ sqlite });
+    expect(setup.config.app).not.toHaveProperty('database');
   });
 
   it('says what the tables need: psql, and extensions the image does not have', () => {

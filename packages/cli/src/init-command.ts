@@ -24,6 +24,7 @@ import {
   warmStub,
   COMMAND_STUB_PATH,
   commandStub,
+  DATABASE_NAMES,
   DB_COMPOSE_PATH,
   databaseCompose,
   MEASURE_STUB_PATH,
@@ -158,7 +159,7 @@ export async function runInit(args: InitArgs, io: InitIo): Promise<number> {
     [join(root, BADGE_PATH), badgeJson({})],
   ];
   if (app.mode === 'commands' && app.services === DB_COMPOSE_PATH) {
-    files.push([join(cwd, DB_COMPOSE_PATH), databaseCompose()]);
+    files.push([join(cwd, DB_COMPOSE_PATH), databaseCompose(app.database?.kind ?? 'postgres')]);
   }
   if (flows.some((flow) => 'file' in flow && flow.file === STARTER_FLOW_PATH)) {
     files.push([join(cwd, STARTER_FLOW_PATH), starterFlow()]);
@@ -336,7 +337,12 @@ function describeDetection(detection: Detection, app: InitApp): string {
     lines.push(`  compose  ${app.compose}, service ${app.service}, port ${String(app.port)}`);
   }
   if (app.database !== undefined) {
-    lines.push(`  database ${app.database.service} (Postgres), address in ${app.database.urlEnv}`);
+    lines.push(
+      `  database ${app.database.service} (${DATABASE_NAMES[app.database.kind]}), address in ${app.database.urlEnv}`,
+    );
+  }
+  if (app.mode === 'commands' && app.sqlite !== undefined) {
+    lines.push(`  database ${app.sqlite.join(', ')} (SQLite)`);
   }
   if (app.seed !== undefined) lines.push(`  seed     ${app.seed}`);
   if (detection.health !== undefined) lines.push(`  ready    ${detection.health}`);

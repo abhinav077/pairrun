@@ -254,6 +254,10 @@ describe('pairrun init', () => {
     const base = 'BASE_DIR = Path(__file__).resolve().parent.parent\n';
     const name = `DATABASES = {'default': {${engine}BASE_DIR / 'db.sqlite3'}}\n`;
     expect(django(base + name).sqlite).toEqual(['db.sqlite3']);
+    // As `django-admin startproject` writes it: other settings, with quotes, right below.
+    const started = `# Build paths inside the project like this: BASE_DIR / 'subdir'.\n${base}\n\n# Quick-start development settings\n\nSECRET_KEY = 'django-insecure-x'\n\n${name}`;
+    expect(django(started).sqlite).toEqual(['db.sqlite3']);
+    expect(django(started).notes.join('\n')).not.toContain('without any setup');
     const older =
       "BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\nDATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': os.path.join(BASE_DIR, 'data/db.sqlite3')}}\n";
     expect(django(older).sqlite).toEqual(['data/db.sqlite3']);

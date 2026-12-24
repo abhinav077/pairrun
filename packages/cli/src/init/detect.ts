@@ -534,18 +534,20 @@ function djangoApp(dir: string, notes: string[]): OtherStack {
   notes.push(
     'Django: ALLOWED_HOSTS needs localhost and 127.0.0.1; a SECRET_KEY read from the environment goes under app.secrets',
   );
+  const postgres = has(/\bpsycopg/);
+  const mysql = !postgres && has(/\b(mysqlclient|pymysql)\b/);
+  const fromSpans = mysql || (!postgres && /sqlite/i.test(settings));
   if (!has(/\bopentelemetry/)) {
     notes.push(
-      "Django: pairrun counts the queries without any setup. To name the line behind each one, copy the guide's tracing.py into the app (guide/django.md)",
+      fromSpans
+        ? "Django: to have pairrun count the queries and name the line behind each one, copy the guide's tracing.py into the app (guide/django.md)"
+        : "Django: pairrun counts the queries without any setup. To name the line behind each one, copy the guide's tracing.py into the app (guide/django.md)",
     );
-  }
-  if (has(/\bopentelemetry/)) {
+  } else if (!fromSpans) {
     notes.push(
       "Django: the app has OpenTelemetry already. If its query spans carry the app's own lines (guide/django.md), set app.database.queries: false to have the queries counted from them",
     );
   }
-  const postgres = has(/\bpsycopg/);
-  const mysql = !postgres && has(/\b(mysqlclient|pymysql)\b/);
   const urlEnv = djangoDatabaseVariable(settings, mysql);
   if ((postgres || mysql) && urlEnv === undefined) {
     notes.push(
@@ -672,7 +674,7 @@ function djangoSqliteFile(dir: string): string | undefined {
     ].map((match) => match[2] ?? ''),
   );
   const bases = files.flatMap(({ path, text }) => {
-    const [, value] = /^BASE_DIR\s*=\s*(.+(?:\n\s+.+)*)/m.exec(text) ?? [];
+    const [, value] = /^BASE_DIR\s*=\s*(.+(?:\n[ \t]+\S.*)*)/m.exec(text) ?? [];
     if (value === undefined) return [];
     if (!value.includes('__file__') || /['"]/.test(value)) return [undefined];
     const up = value.match(/\.parent\b(?!s)|\bdirname\(/g)?.length ?? 0;

@@ -128,6 +128,8 @@ const timingResult = z.object({
   interval,
   delta: z.number(),
   passDelta: optional(z.number()),
+  smallDelta: optional(z.number()),
+  smallUsed: optional(z.literal(true)),
   floor: optional(z.number()),
   deltaFrom: optional(z.literal('calibration')),
   verdict: z.enum(['regression', 'warning', 'improvement', 'pass', 'inconclusive']),

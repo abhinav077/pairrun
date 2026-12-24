@@ -10,6 +10,7 @@ import {
   QUERY_COUNT_SHARE,
   SLOW_QUERY_MIN_EXTRA_MS,
   SLOW_QUERY_RATIO,
+  SMALL_LCP_MS,
   systemName,
   type AppFailure,
   type Bisection,
@@ -419,6 +420,7 @@ export function formatComment(analysis: ComparisonAnalysis, context: CommentCont
     '<details><summary>How this was measured</summary>',
     '',
     ...measuredLines(analysis, context),
+    ...smallChangeLines(analysis),
     '</details>',
   );
   if (context.github !== undefined) lines.push('', dataLine(analysis, context));
@@ -1522,14 +1524,28 @@ function calibrationLines(
   return lines;
 }
 
+/** §13 E4b: which fast pages passed, or could have, on the margin in ms. */
+function smallChangeLines(analysis: ComparisonAnalysis): string[] {
+  const flows = analysis.results.flatMap((r) =>
+    r.kind === 'timing' && r.smallUsed === true && r.verdict === 'pass'
+      ? [`"${escape(r.flow)}"`]
+      : [],
+  );
+  if (flows.length === 0) return [];
+  return [
+    `LCP in ${joinList(flows)} passed because, even at worst, it got less than ${String(SMALL_LCP_MS)} ms slower and nothing suggests it did. On pages this fast, a few percent is less than the noise.`,
+  ];
+}
+
 /** G6c: a calibration older than this many days gets a note in the comment. */
 export const OLD_CALIBRATION_DAYS = 30;
 
-/** That change in the metric's own terms: "5%" or "0.02". */
+/** That change in the metric's own terms: "5%", "0.02", or "16.0% (8 ms)" on a fast page. */
 export function formatDelta(result: TimingResult): string {
   const delta = shownDelta(result);
   if (result.scale === 'diff') return delta.toFixed(3);
-  return `${logShiftToPercent(delta).toFixed(1)}%`;
+  const percent = `${logShiftToPercent(delta).toFixed(1)}%`;
+  return delta === result.smallDelta ? `${percent} (${String(SMALL_LCP_MS)} ms)` : percent;
 }
 
 export function formatValue(value: number, unit: 'ms' | 'score'): string {

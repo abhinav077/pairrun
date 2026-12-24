@@ -6,7 +6,8 @@
  * | regression   | blocking metric: significant after Holm, whole interval above +Δ     |
  * | warning      | other metric: significant after BH, estimate above +Δ                |
  * | improvement  | significantly faster (same correction), estimate below −Δ            |
- * | pass         | the interval's upper bound is below +Δ, or `passDelta` (one-sided)   |
+ * | pass         | the interval's upper bound is below +Δ, or `passDelta` (one-sided);   |
+ * |              | or below `smallDelta`, when nothing suggests the PR is slower         |
  * | inconclusive | anything else                                                         |
  *
  * Exact-count findings are not tested here (see exact-counts.ts).
@@ -37,6 +38,12 @@ export interface MetricInput {
   readonly delta: number;
   /** What a pass must stay below, when that isn't Δ: pairs from several machines (§13 E11l). */
   readonly passDelta?: number;
+  /**
+   * A change too small to notice, when that's more than the margin above (§13 E4b). A pass may
+   * use it only without any sign of a slowdown: the uncorrected test says nothing (p ≥ 0.05),
+   * or the estimate isn't slower.
+   */
+  readonly smallDelta?: number;
 }
 
 export interface MetricDecision {
@@ -47,6 +54,8 @@ export interface MetricDecision {
   readonly pWorseAdjusted: number;
   /** pBetter after the family's correction. */
   readonly pBetterAdjusted: number;
+  /** A pass or inconclusive was judged by `smallDelta`, because Δ alone wouldn't pass. */
+  readonly smallUsed?: true;
 }
 
 export interface DecideOptions {
@@ -83,6 +92,15 @@ export function decideVerdicts(
 
   return metrics.map((m) => {
     const p = adjusted.get(m.id) ?? { worse: 1, better: 1 };
+    const margin = m.passDelta ?? m.delta;
+    const slowerSign = m.pWorse < ALPHA && m.shift > 0;
+    const small =
+      m.smallDelta !== undefined &&
+      m.smallDelta > margin &&
+      m.interval.high >= margin &&
+      !slowerSign
+        ? m.smallDelta
+        : undefined;
     let verdict: Verdict;
     if (m.blocking && p.worse < regressionAlpha && m.interval.low > m.delta) {
       verdict = 'regression';
@@ -90,7 +108,7 @@ export function decideVerdicts(
       verdict = 'warning';
     } else if (p.better < alpha && m.shift < -m.delta) {
       verdict = 'improvement';
-    } else if (m.interval.high < (m.passDelta ?? m.delta)) {
+    } else if (m.interval.high < (small ?? margin)) {
       verdict = 'pass';
     } else {
       verdict = 'inconclusive';
@@ -101,6 +119,9 @@ export function decideVerdicts(
       verdict,
       pWorseAdjusted: p.worse,
       pBetterAdjusted: p.better,
+      ...(small !== undefined && (verdict === 'pass' || verdict === 'inconclusive')
+        ? { smallUsed: true as const }
+        : {}),
     };
   });
 }

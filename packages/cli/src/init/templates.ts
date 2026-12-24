@@ -1,6 +1,6 @@
 /**
- * The files `pairrun init` writes (spec A1): pairrun.yml, the three workflow
- * stubs (measure, report, calibrate, warm), the badge file and a starter flow. The
+ * The files `pairrun init` writes (spec A1): pairrun.yml, the six workflow
+ * stubs (measure, report, command, calibrate, warm, trend), the badge file and a starter flow. The
  * default stubs are the ones the README shows, word for word (a test checks).
  */
 

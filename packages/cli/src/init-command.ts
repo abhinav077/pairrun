@@ -1,6 +1,6 @@
 /**
  * `pairrun init` (spec A1): looks at the app, asks only what it can't work
- * out, and writes pairrun.yml, the two workflow stubs and a starter flow.
+ * out, and writes pairrun.yml, the six workflow stubs and a starter flow.
  * It never overwrites a file without asking.
  */
 
@@ -42,8 +42,8 @@ import {
 
 export const INIT_USAGE = `Usage: pairrun init [options]
 
-Writes pairrun.yml (in this folder), the two workflow files that run pairrun
-on pull requests, and a starter flow in perf/. It reads package.json, Compose
+Writes pairrun.yml (in this folder), the six workflow files that run pairrun on
+GitHub, and a starter flow in perf/. It reads package.json, Compose
 files, playwright.config.* and lighthouserc.* first, and asks only what it
 can't work out. It never overwrites a file without asking.
 

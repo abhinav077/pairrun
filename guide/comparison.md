@@ -40,6 +40,6 @@ From perfgate: running base and PR on one machine, alternating; freezing the rul
 pairrun's limits today:
 
 - Query plans and slower queries only for Postgres. In MySQL, SQLite and others it counts queries and finds an N+1.
-- One machine per run, so a full run takes longer than a page-load check.
+- A full run takes longer than a page-load check: it builds both sides and repeats every flow. `machines: 4` splits it over four GitHub machines, which is faster but uses more machine minutes ([Several machines](../README.md#several-machines)).
 - No Lighthouse-style audit advice: it reports what changed, not how to make a fast page faster.
 - Its false-alarm rate was measured on one app: [1 false block in 1,158 runs](https://github.com/abhinav077/pairrun-aa-study/blob/data/REPORT.md) of umami against itself (pairrun 1.1.0), and 23% of those runs were inconclusive. Yours may be noisier, so it starts warn-only, and the README explains how to measure the noise on your app before letting it block merges.

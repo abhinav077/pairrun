@@ -1998,11 +1998,13 @@ jobs:
             and .[0].cause.file == $file and .[0].cause.how == "stack"
           ' n1.json
           grep -F "$LABEL" "$RUNNER_TEMP"/n1/*/comment.md
+      # 20 pairs, as in a real run: with 10, a page the plant doesn't touch got a false regression
+      # (34 → 36 ms) on main on 24 December 2026.
       - name: The slow handler is found, with its line
         run: |
           set +e
           pnpm --silent pairrun compare --base HEAD --pr slow-handler --config "$APP/pairrun.yml" \
-            --pairs 10 --no-memory --out "$RUNNER_TEMP/slow" --json > slow.json
+            --pairs 20 --no-memory --out "$RUNNER_TEMP/slow" --json > slow.json
           code=$?
           set -e
           echo "pairrun exited with $code"

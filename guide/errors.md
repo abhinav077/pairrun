@@ -111,7 +111,7 @@ The last lines of the app's log are printed with the error (secrets removed). Th
 
 ## PR033
 
-**The login setup fails** (error). `auth.setup` runs once per side, after the seed, and saves the browser's login state for every flow. Check that the user it logs in as is one the seed creates.
+**The login setup fails** (error). `auth.setup` runs once per side, after the seed, and saves the browser's login state for every flow. Check that the user it logs in as is one the seed creates. If the message is only a timeout on a field or a button, the page itself may be broken: an error page, or a service the app needs for its login (often Redis) that isn't there. Start the app with the same command and open the login page yourself; pairrun doesn't save a picture of it.
 
 ## PR034
 

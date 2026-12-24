@@ -38,6 +38,8 @@ Already using Lighthouse CI? `npx pairrun init --from-lhci` turns its URLs and s
 
 If starting the app itself changes tables (migrations in the start script, `sync()` in the code) and that may not be pairrun's database, `init` writes no setup and says why. Without `DB_HOST`, most drivers go to `localhost`, which on your machine can be your own database.
 
+`init` can also be too careful, or guess wrong. It may name a database that only an optional part of the app uses (a connector, a vector store), or add a Postgres the app never reads, because it's the usual choice. If you know which database holds the app's own data, write `app.start` and `app.database` yourself, or leave `app.database` out when the data is in a file.
+
 This is a search for the usual ways, not a proof. It doesn't look at caches and search engines (Redis, Elasticsearch). Look at `app.seed`, `app.build` and `app.start` in `pairrun.yml` before the first run, and don't have the address of a real database in your shell when you try it.
 
 `app.unset`, when `init` writes it, lists variables your shell may have that the app doesn't get. If the app needs one, name it under `app.secrets`.

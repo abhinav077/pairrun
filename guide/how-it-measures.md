@@ -37,6 +37,8 @@ Quick mode and `/pairrun bisect` use one machine. By hand: `pairrun compare --ba
 
 Per flow: LCP, FCP and TTFB of the flow's first page load, CLS over the whole flow, the main thread's CPU time, and the app server's CPU time (Linux). Each base/PR pair is compared (the change, as a ratio), and the median change gets a confidence interval. A regression must be clearly beyond a minimum change: the larger of a floor per metric (`thresholds:` in `pairrun.yml`) and what the measured noise allows. A "pass" means the whole interval is below that; otherwise the result is inconclusive, never a silent pass.
 
+**Very fast pages.** On a page that shows in 50 ms, 5% is 2.5 ms, less than one run moves by itself. So LCP also passes when the whole interval is below 8 ms slower and nothing suggests a slowdown. The comment names the flows that passed this way. It doesn't change what counts as a regression. If you set your own `thresholds: lcp:`, only your number counts.
+
 LCP and CLS can block. The rest warn. (INP is planned.) When the page loads inside a `test.step`, LCP ends with that step: a script that scrolls in a later step can't bring in a larger element and make it the page's LCP.
 
 ## Requests and errors, and quick mode

@@ -9,7 +9,8 @@
  *   project. Either way the project is rewritten so the two sides share
  *   nothing: no ports, volumes, container names or images (compose.ts);
  * - seed its database once; after the saved login, copy it to a template (A4);
- * - around every run: unfreeze it, reset the database from the template and any
+ * - around every run: unfreeze it, reset the database from the copy (Postgres, MySQL or
+ *   the app's SQLite files) and any
  *   other service pairrun.yml's `app.reset` names, send one warm-up request (C5,
  *   C5b), and freeze it again afterwards (C10).
  *
@@ -27,6 +28,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import type { AppConfig } from '@pairrun/config';
 
@@ -57,6 +59,15 @@ import {
   jdbcUrl,
   type PostgresAccess,
 } from './database.js';
+import {
+  isMysqlService,
+  mysqlPort,
+  mysqlSettings,
+  MysqlSnapshots,
+  mysqlUrl,
+  type MysqlAccess,
+} from './mysql.js';
+import { SqliteBusyError, SqliteFiles } from './sqlite.js';
 import { cgroupCpuMs, cgroupDirOf, processGroupSnapshot, type CpuSnapshot } from './cpu-time.js';
 import type { StorageState } from './flow-api.js';
 import {
@@ -169,6 +180,8 @@ export interface SideStudy {
 export interface DatabaseProbe {
   readonly on: boolean;
   readonly reason?: string;
+  /** Off for good, since pairrun reads no log of this kind of database: only spans count (D3.5). */
+  readonly spansOnly?: true;
 }
 
 /** Longest a build may take. */
@@ -177,6 +190,9 @@ const BUILD_TIMEOUT_MS = 30 * 60_000;
 const SEED_TIMEOUT_MS = 10 * 60_000;
 /** Longest one service's reset command (`app.reset`, C5b) may take before a run. */
 const RESET_TIMEOUT_MS = 30_000;
+/** How often, and how long apart, the app runs on so that it lets go of its SQLite file. */
+const SQLITE_TRIES = 40;
+const SQLITE_PAUSE_MS = 50;
 /** Longest `docker compose up` may take, including pulling images on a fresh machine. */
 const UP_TIMEOUT_SEC = 300;
 /** Postgres's port inside its container, unless the service sets PGPORT. */
@@ -234,7 +250,11 @@ export class AppSide {
   #project: ComposeProject | undefined;
   #model: ComposeModel | undefined;
   #process: AppProcess | undefined;
-  #database: DatabaseSnapshots | undefined;
+  #database: DatabaseSnapshots | MysqlSnapshots | undefined;
+  /** The database service runs MySQL or MariaDB; known once the Compose file is read. */
+  #isMysql = false;
+  /** The app's own SQLite files (`app.sqlite`). */
+  readonly #sqlite: SqliteFiles | undefined;
   /** How pairrun reaches the app's own database (D3.4), once it has started. */
   #access: PostgresAccess | undefined;
   #databaseUrl: string | undefined;
@@ -280,6 +300,10 @@ export class AppSide {
   constructor(options: AppSideOptions) {
     this.side = options.side;
     this.#options = { ...options, env: withoutVariables(options.env, options.app) };
+    const { app, appDir, workDir, side } = options;
+    if (app.mode === 'commands' && app.sqlite !== undefined) {
+      this.#sqlite = new SqliteFiles(app.sqlite, appDir, workDir, side);
+    }
   }
 
   /** Why `ANALYZE` failed before the snapshot (D3.4b), when it did. */
@@ -328,6 +352,13 @@ export class AppSide {
    */
   get databaseProbe(): DatabaseProbe | undefined {
     if (this.#options.app.database === undefined) return undefined;
+    if (this.#isMysql) {
+      return {
+        on: false,
+        reason: "pairrun counts MySQL's queries from the app's OpenTelemetry spans",
+        spansOnly: true,
+      };
+    }
     if (this.#queryLog !== undefined) return { on: true };
     return this.#probeOff === undefined ? { on: false } : { on: false, reason: this.#probeOff };
   }
@@ -402,11 +433,14 @@ export class AppSide {
         `pairrun.yml: app.service is "${app.service}", but ${file} has no such service (it has: ${serviceNames(model)})`,
       );
     }
+    this.#isMysql =
+      database !== undefined &&
+      isMysqlService(model.services[database]?.image, environmentOf(model, database));
     const expose = [
       ...(app.mode === 'compose' ? [{ service: app.service, port: app.port }] : []),
       ...(database === undefined
         ? []
-        : [{ service: database, port: this.#postgresPort(model, database) }]),
+        : [{ service: database, port: this.#databasePort(model, database) }]),
     ];
     const isolated = isolateModel(model, {
       project: this.#options.project,
@@ -654,6 +688,7 @@ export class AppSide {
       this.#analyzeFailed = await analyzeDatabase(this.#access);
     }
     await this.#database?.snapshot();
+    await this.#saveSqlite();
     if (this.#pauses()) {
       await this.#freezeServices();
     } else {
@@ -735,7 +770,7 @@ export class AppSide {
    */
   #withQueryProbe(model: ComposeModel): ComposeModel {
     const database = this.#options.app.database;
-    if (database === undefined) return model;
+    if (database === undefined || this.#isMysql) return model;
     if (!database.queries) {
       this.#probeOff = 'app.database.queries is false in pairrun.yml';
       return model;
@@ -814,7 +849,7 @@ export class AppSide {
    */
   async #startQueryLog(project: ComposeProject, service: string): Promise<void> {
     const database = this.#database;
-    if (!this.#statementLog || database === undefined) return;
+    if (!this.#statementLog || !(database instanceof DatabaseSnapshots)) return;
     const opened = await openQueryLog({
       service,
       show: (name) => database.show(name),
@@ -883,12 +918,46 @@ export class AppSide {
     this.#keepQueryLog();
     await unpauseContainers(this.#serviceContainers);
     const databaseMs = await this.#database?.reset();
+    const filesMs = await this.#withoutLocks((files) => files.restore());
     const servicesMs = await this.#resetServices();
     this.#process?.resume();
     await unpauseContainers(this.#appContainers);
     await this.#warmUpRequest();
-    if (databaseMs === undefined && servicesMs === undefined) return {};
-    return { resetMs: (databaseMs ?? 0) + (servicesMs ?? 0) };
+    const times = [databaseMs, filesMs, servicesMs].filter((ms) => ms !== undefined);
+    return times.length === 0 ? {} : { resetMs: times.reduce((sum, ms) => sum + ms, 0) };
+  }
+
+  /** Saves the app's SQLite files. A wrong path in pairrun.yml shows here, after the seed. */
+  async #saveSqlite(): Promise<void> {
+    const files = this.#sqlite;
+    if (files === undefined) return;
+    this.#options.cleanup.add(`remove the ${this.side} copies of the SQLite files`, () => {
+      for (const path of files.saved) rmSync(path, { force: true });
+      return Promise.resolve();
+    });
+    try {
+      await this.#withoutLocks((own) => own.snapshot());
+    } catch (error) {
+      throw this.#stageError('seed', "the app's SQLite files can't be saved", error);
+    }
+  }
+
+  /**
+   * Works on the SQLite files while the app is frozen. If it was frozen in the middle of a write,
+   * it holds a lock: then it runs on for a moment, and pairrun tries again.
+   */
+  async #withoutLocks<T>(work: (files: SqliteFiles) => Promise<T>): Promise<T | undefined> {
+    if (this.#sqlite === undefined) return undefined;
+    for (let tries = 1; ; tries++) {
+      try {
+        return await work(this.#sqlite);
+      } catch (error) {
+        if (!(error instanceof SqliteBusyError) || tries === SQLITE_TRIES) throw error;
+        this.#process?.resume();
+        await delay(SQLITE_PAUSE_MS);
+        this.#process?.pause();
+      }
+    }
   }
 
   /**
@@ -1012,12 +1081,19 @@ export class AppSide {
     if (database === undefined) return;
     try {
       const model = this.#modelOrThrow();
-      const settings = postgresSettings(environmentOf(model, database.service));
-      const access: PostgresAccess = {
-        host: '127.0.0.1',
-        port: await project.hostPort(database.service, this.#postgresPort(model, database.service)),
-        ...settings,
-      };
+      const environment = environmentOf(model, database.service);
+      const host = '127.0.0.1';
+      const port = await project.hostPort(
+        database.service,
+        this.#databasePort(model, database.service),
+      );
+      if (this.#isMysql) {
+        const access: MysqlAccess = { host, port, ...mysqlSettings(environment) };
+        this.#databaseUrl = mysqlUrl(access);
+        this.#database = await MysqlSnapshots.connect(access, this.#signal());
+        return;
+      }
+      const access: PostgresAccess = { host, port, ...postgresSettings(environment) };
       this.#databaseUrl = postgresUrl(access);
       this.#database = await DatabaseSnapshots.connect(access, this.#signal());
       this.#access = access;
@@ -1182,7 +1258,8 @@ export class AppSide {
   }
 
   /** The database's port in its container: PGPORT if the service sets it, else 5432. */
-  #postgresPort(model: ComposeModel, service: string): number {
+  #databasePort(model: ComposeModel, service: string): number {
+    if (this.#isMysql) return mysqlPort(environmentOf(model, service));
     const port = Number(environmentOf(model, service)['PGPORT'] ?? POSTGRES_PORT);
     return Number.isInteger(port) && port > 0 ? port : POSTGRES_PORT;
   }

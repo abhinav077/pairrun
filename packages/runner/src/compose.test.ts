@@ -382,6 +382,7 @@ describe('isolateModel', () => {
       '/var/lib/postgresql/data',
     ],
     ["Postgres 18's folder", {}, '/var/lib/postgresql'],
+    ["MySQL's and MariaDB's folder", {}, '/var/lib/mysql'],
     ['a path with a trailing slash', {}, '/var/lib/postgresql/data/'],
   ])('finds the data folder from %s', (_case, environment: Record<string, string>, target) => {
     const { model } = isolateModel(

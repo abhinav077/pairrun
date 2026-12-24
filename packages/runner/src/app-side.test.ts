@@ -356,6 +356,31 @@ describe('AppSide.databaseProbe before anything starts', () => {
   );
 
   it.skipIf(!composeInstalled)(
+    "leaves MySQL's command alone and says its queries come from spans (§13 M39)",
+    { timeout: 60_000 },
+    async () => {
+      const { side, cleanup, workDir } = makeSide(
+        composeApp({ database: DATABASE }),
+        {
+          'docker-compose.yml': composeFile('    command: ["mysqld", "--skip-log-bin"]\n').replace(
+            'postgres:17-alpine',
+            'mysql:8.4',
+          ),
+        },
+        { env },
+      );
+      await side.prepare();
+      const written = JSON.parse(readFileSync(join(workDir, 'pr.compose.json'), 'utf8')) as {
+        services: Record<string, { command?: string[]; ports?: { target?: number }[] }>;
+      };
+      expect(written.services['db']?.command).toEqual(['mysqld', '--skip-log-bin']);
+      expect(written.services['db']?.ports?.map((port) => port.target)).toEqual([3306]);
+      expect(side.databaseProbe).toMatchObject({ on: false, spansOnly: true });
+      await cleanup.runAll();
+    },
+  );
+
+  it.skipIf(!composeInstalled)(
     'is off, with the reason, when the database service runs a command of its own',
     { timeout: 60_000 },
     async () => {

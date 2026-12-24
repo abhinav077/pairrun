@@ -62,7 +62,12 @@ const POSTGRES_DEFAULT_DATA = '/var/lib/postgresql/data';
  * Mount points that hold the official Postgres image's data: /var/lib/postgresql/data up to
  * Postgres 17, and /var/lib/postgresql from Postgres 18 on (the data sits in a folder inside it).
  */
-const POSTGRES_DATA_FOLDERS: readonly string[] = [POSTGRES_DEFAULT_DATA, '/var/lib/postgresql'];
+const DATA_FOLDERS: readonly string[] = [
+  POSTGRES_DEFAULT_DATA,
+  '/var/lib/postgresql',
+  // MySQL's and MariaDB's.
+  '/var/lib/mysql',
+];
 
 /** How often up() looks again at services that are still starting, after `--wait` gave up early. */
 const STATE_POLL_MS = 500;
@@ -692,13 +697,13 @@ function postgresDataFolder(service: ComposeService): string {
 
 /**
  * True when a mount at `target` holds the database's data: `target` is one of the official
- * image's data folders, or the data folder itself, or a folder above it (PGDATA is often a
+ * images' data folders, or the data folder itself, or a folder above it (PGDATA is often a
  * folder inside the mount, such as /var/lib/postgresql/data/pgdata).
  */
 function holdsDatabaseData(target: string, dataFolder: string): boolean {
   const folder = containerPath(target);
   const data = containerPath(dataFolder);
-  return POSTGRES_DATA_FOLDERS.includes(folder) || data === folder || data.startsWith(`${folder}/`);
+  return DATA_FOLDERS.includes(folder) || data === folder || data.startsWith(`${folder}/`);
 }
 
 /** A path inside a container, spelled one way: no doubled or trailing slashes. */

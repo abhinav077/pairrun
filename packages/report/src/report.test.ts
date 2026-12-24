@@ -495,6 +495,25 @@ describe('calibration note (G6)', () => {
     expect(formatDelta(lcp({ ...wide, verdict: 'regression' }))).toBe('6.0%');
   });
 
+  it('shows the 8 ms a fast page passed on, and names its flow (E4b)', () => {
+    const fast = { base: 50, delta: Math.log(1.06), smallDelta: Math.log(58 / 50) } as const;
+    const comment = (result: TimingResult): string =>
+      formatComment(analysisWith({ results: [result] }), context);
+    const passed = comment(lcp({ ...fast, verdict: 'pass', smallUsed: true }));
+    expect(passed).toContain('16.0% (8 ms)');
+    expect(passed).toContain(
+      'LCP in "home page" passed because, even at worst, it got less than 8 ms',
+    );
+    // Behind the short answer, with how it was measured.
+    expect(passed.indexOf('LCP in "home page"')).toBeGreaterThan(
+      passed.indexOf('How this was measured'),
+    );
+    // Not needed for the pass, or not what kept it open: Δ, and no line.
+    expect(comment(lcp({ ...fast, verdict: 'pass' }))).not.toContain('8 ms');
+    expect(formatDelta(lcp({ ...fast, verdict: 'inconclusive' }))).toBe('6.0%');
+    expect(formatDelta(lcp({ ...fast, verdict: 'regression' }))).toBe('6.0%');
+  });
+
   it('says when the calibration is old or the setup changed after it (G6c)', () => {
     const calibrated = analysisWith({ results: [lcp({ deltaFrom: 'calibration' })] });
     const withStatus = (ageDays: number, setupChanged: boolean): string =>

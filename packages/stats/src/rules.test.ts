@@ -59,6 +59,40 @@ describe('the margin of a pass (E11l)', () => {
   });
 });
 
+describe('a change too small to notice (§13 E4b)', () => {
+  const noisy = { shift: 0.02, interval: { low: -0.02, high: 0.09 }, smallDelta: 0.1 };
+  const decide = (m: Partial<MetricInput>) => decideVerdicts([metric(m)])[0];
+
+  it('lets a pass reach up to it when nothing suggests a slowdown, and says so', () => {
+    expect(decide({ ...noisy, pWorse: 0.05 })).toMatchObject({ verdict: 'pass', smallUsed: true });
+    expect(decide({ ...noisy, interval: { low: -0.02, high: 0.1 } })).toMatchObject({
+      verdict: 'inconclusive',
+      smallUsed: true,
+    });
+  });
+
+  it('is not used with a sign of a slowdown, even one that a correction would hide', () => {
+    const signed = decide({ ...noisy, pWorse: 0.049 });
+    expect(signed?.verdict).toBe('inconclusive');
+    expect(signed).not.toHaveProperty('smallUsed');
+    // A low p-value with an estimate that isn't slower is no sign.
+    expect(decide({ ...noisy, shift: 0, pWorse: 0.01 })?.verdict).toBe('pass');
+  });
+
+  it('says nothing when Δ or the wider margin was enough', () => {
+    expect(decide({ smallDelta: 0.1 })).not.toHaveProperty('smallUsed');
+    expect(decide({ ...noisy, passDelta: 0.095 })).not.toHaveProperty('smallUsed');
+    expect(decide({ ...noisy, smallDelta: 0.03 })?.verdict).toBe('inconclusive');
+  });
+
+  it('never softens a regression or hides an improvement', () => {
+    const slower = { pWorse: 0.001, shift: 0.1, interval: { low: 0.06, high: 0.14 } };
+    expect(decide({ ...slower, smallDelta: 0.5 })?.verdict).toBe('regression');
+    const faster = { pBetter: 0.001, shift: -0.1, interval: { low: -0.14, high: 0.06 } };
+    expect(decide({ ...faster, smallDelta: 0.5 })?.verdict).toBe('improvement');
+  });
+});
+
 describe('verdicts (E4)', () => {
   it('blocks only when significant and the whole interval is above Δ', () => {
     const slower = { pWorse: 0.001, shift: 0.1, interval: { low: 0.07, high: 0.13 } };

@@ -217,11 +217,13 @@ export function summaryLine(analysis: ComparisonAnalysis): string {
 
 /**
  * The smallest change the verdict answers for: Δ, or on a ✅ or ❔ the wider margin a pass had
- * to stay below, when there is one (§13 E11l).
+ * to stay below, when there is one (§13 E11l, E4b).
  */
 export function shownDelta(result: TimingResult): number {
   const passing = result.verdict === 'pass' || result.verdict === 'inconclusive';
-  return passing ? (result.passDelta ?? result.delta) : result.delta;
+  if (!passing) return result.delta;
+  if (result.smallUsed === true && result.smallDelta !== undefined) return result.smallDelta;
+  return result.passDelta ?? result.delta;
 }
 
 /** `+1.0 MB`, `−0.2 MB`, `±0.0 MB`, as the comment writes them. */

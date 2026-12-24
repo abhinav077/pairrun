@@ -44,6 +44,16 @@ export const DEFAULT_FLOORS = {
 } as const;
 
 /**
+ * On very fast pages 5% is a few milliseconds, about what one paint moves by itself. An LCP
+ * change below this many ms counts as too small to notice, so it can't keep a pass away
+ * (spec §13 E4b). It never makes a regression harder to report.
+ *
+ * Set from the M38 study (24 December 2026): 2,058 A/A comparisons replayed. 8 ms took
+ * inconclusive runs on the example shop from 38% to 14%, and on 15 public apps from 13% to 11%.
+ */
+export const SMALL_LCP_MS = 8;
+
+/**
  * Pairs per comparison (spec E7) on a public repo's free 4-CPU machines: 20, then 30 and 40 only
  * when the result is still unclear (CHECKPOINTS). In the study more pairs didn't make A/A
  * comparisons less often inconclusive (about half at 20 and at 40), so starting with more isn't worth it.

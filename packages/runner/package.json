@@ -19,6 +19,7 @@
     "@pairrun/config": "workspace:*",
     "@pairrun/probes": "workspace:*",
     "@playwright/test": "^1.65.2",
+    "mysql2": "^3.27.0",
     "pg": "^8.23.1"
   },
   "devDependencies": {

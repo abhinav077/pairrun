@@ -9,4 +9,9 @@
       <li>{{ $recipe->name }}</li>
     @endforeach
   </ul>
+  <form method="post" action="/my/recipes">
+    @csrf
+    <label>Name <input name="name" required></label>
+    <button>Add recipe</button>
+  </form>
 @endsection

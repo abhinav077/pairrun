@@ -49,7 +49,7 @@ What it finds, and what to do:
 - **Settings from a config server, a secrets service or a file outside the repository.** Turn that off in `app.start`, for example with `SPRING_CLOUD_CONFIG_ENABLED=false`, and check that nothing else names an address.
 - **Redis, MongoDB, Kafka and others.** Add them to the Compose file in `services`, and set their addresses in `app.start`.
 - **A library or parent `pom.xml` of your company's, or a Gradle plugin pairrun doesn't know.** It isn't in the repository, so pairrun can't read it. If it sets up no database, nothing has to change.
-- **MySQL, MariaDB, SQL Server, Oracle.** With plain commands pairrun starts only Postgres. Use Docker Compose (below).
+- **MySQL, MariaDB, SQL Server, Oracle.** For a Java app `init` sets up only Postgres with plain commands. Use Docker Compose (below).
 
 Then write `app.start` yourself; the message has the command to begin with. Keep the `:?` and `unset`.
 
@@ -94,4 +94,4 @@ COPY --from=build /src/target/*.jar app.jar
 
 ## H2 and SQLite
 
-Both work. What a flow writes stays for the next run, because pairrun can only put Postgres back. `init` writes the in-memory address into `app.start`, so a variable can't change it. For a file, it does so only when the file is in the app's folder.
+Both work, but what a flow writes stays for the next run. A SQLite file is put back when you name it in [`app.sqlite`](real-apps.md#mysql-mariadb-and-sqlite); an H2 database isn't. `init` writes the in-memory address into `app.start`, so a variable can't change it. For a file, it does so only when the file is in the app's folder.

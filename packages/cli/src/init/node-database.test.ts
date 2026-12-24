@@ -643,7 +643,98 @@ describe('whose database a Node app uses (§13 M36)', () => {
     );
   });
 
-  it('keeps a SQLite app in its own folder', () => {
+  describe('MySQL (§13 M39)', () => {
+    const app = (db: string, driver = 'mysql2', more: Files = {}): Files => ({
+      'package.json': JSON.stringify({
+        scripts: { start: 'node server.js', seed: 'node seed.js' },
+        dependencies: { express: '5', [driver]: '3' },
+      }),
+      'server.js': "import './db.js';",
+      'seed.js': "import './db.js';",
+      'db.js': `import mysql from '${driver}';\n${db}`,
+      ...more,
+    });
+
+    it.each([
+      ['mysql.createPool(process.env.DATABASE_URL);', 'DATABASE_URL'],
+      ['mysql.createPool({ uri: process.env.MYSQL_URL, connectionLimit: 5 });', 'MYSQL_URL'],
+      ['const url = process.env.DATABASE_URL;\nmysql.createConnection(url);', 'DATABASE_URL'],
+    ])('starts one for an app that reads its address: %s', async (db, urlEnv) => {
+      const found = detect(app(db));
+      expect(found.foreignReason).toBeUndefined();
+      expect(found.mysql).toEqual({ urlEnv, image: 'mysql' });
+      expect(found).not.toHaveProperty('postgres');
+      const { app: written } = await setup(app(db));
+      expect(written).toMatchObject({ seed: 'npm run seed', database: { service: 'db', urlEnv } });
+    });
+
+    it.each([
+      ['a host of its own', "mysql.createPool({ host: process.env.DB_HOST, database: 'x' });"],
+      ['a MySQL host', "mysql.createPool({ host: process.env.MYSQL_HOST, database: 'x' });"],
+      ['no place at all', "mysql.createPool({ user: 'me', database: 'x' });"],
+      ['nothing', 'mysql.createConnection();'],
+      [
+        'parts next to an address',
+        "const url = process.env.DATABASE_URL;\nmysql.createPool({ user: 'me', database: 'x' });",
+      ],
+      ['a cluster', 'mysql.createPoolCluster().add(process.env.DATABASE_URL);'],
+      ['an address in the code', "mysql.createPool('mysql://me@live.example.com/x');"],
+      [
+        'two addresses',
+        'mysql.createPool(process.env.DATABASE_URL);\nmysql.createPool(process.env.MYSQL_URL);',
+      ],
+      ['a variable of another name', 'mysql.createPool(process.env.SHOP);'],
+    ])('writes no seed with %s', async (_, db) => {
+      expect(detect(app(db)).foreignReason).toBeDefined();
+      expect((await setup(app(db))).app).not.toHaveProperty('seed');
+    });
+
+    it("starts MariaDB for the older driver, which can't log in to MySQL 8.4", () => {
+      const db = 'mysql.createPool(process.env.DATABASE_URL);';
+      expect(detect(app(db, 'mysql')).mysql?.image).toBe('mariadb');
+      const compose = {
+        'docker-compose.yml':
+          'services:\n  db:\n    image: mariadb:11\n    environment: [MARIADB_ROOT_PASSWORD=x, MARIADB_DATABASE=x]\n',
+      };
+      expect(detect(app(db, 'mysql2', compose)).mysql?.image).toBe('mariadb');
+    });
+
+    it('knows it from an ORM, and leaves the mariadb package to Docker Compose', () => {
+      const prisma = {
+        'package.json': JSON.stringify({
+          scripts: { start: 'node server.js', seed: 'node seed.js' },
+          dependencies: { '@prisma/client': '6' },
+        }),
+        'server.js': '',
+        'seed.js': '',
+        'db.js': '',
+        'prisma/schema.prisma':
+          'datasource db {\n  provider = "mysql"\n  url = env("DATABASE_URL")\n}\n',
+      };
+      expect(detect(prisma)).toMatchObject({ mysql: { urlEnv: 'DATABASE_URL' } });
+      const found = detect(app('mariadb.createPool(process.env.DATABASE_URL);', 'mariadb'));
+      expect(found).not.toHaveProperty('mysql');
+      expect(found.otherDatabase).toBe('MariaDB (mariadb)');
+    });
+
+    it('stops for a PR that moves to another kind of database', async () => {
+      const base = app('mysql.createPool(process.env.DATABASE_URL);');
+      const guess = (prFiles: Files) =>
+        guessSetup({
+          dir: folder(base),
+          prDir: () => Promise.resolve(folder(prFiles)),
+          configPath: 'pairrun.yml',
+          baseFiles: [],
+          prFiles: [],
+        });
+      expect((await guess(base)).config.app).toHaveProperty('seed');
+      const moved = await guess({ ...SAFE });
+      expect(moved.config.app).not.toHaveProperty('seed');
+      expect(moved.text).toContain('another kind of database');
+    });
+  });
+
+  it('keeps a SQLite app in its own folder', async () => {
     const sqlite = {
       'package.json': JSON.stringify({
         scripts: { start: 'node server.js', seed: 'node seed.js' },
@@ -652,6 +743,23 @@ describe('whose database a Node app uses (§13 M36)', () => {
     };
     const db = (file: string): Files => ({ ...sqlite, 'db.js': `new Database(${file});` });
     expect(detect(db("'data/app.db'")).foreignReason).toBeUndefined();
+    expect(detect(db("'data/app.db'")).sqlite).toEqual(['data/app.db']);
+    expect(detect(db("process.env.DB_PATH ?? './app.db'")).sqlite).toEqual(['app.db']);
+    for (const file of ["join(dir, 'app.db')", 'file', "'a.db'); new Database('b.db'"]) {
+      expect(detect(db(file))).not.toHaveProperty('sqlite');
+      expect(detect(db(file)).notes.join('\n')).toContain('app.sqlite');
+    }
+    // A PR that keeps its rows in another file: base's setup would look for one that isn't there.
+    const guess = (theirs: Files) =>
+      guessSetup({
+        dir: folder({ ...SAFE, ...db("'data/app.db'") }),
+        prDir: () => Promise.resolve(folder({ ...SAFE, ...theirs })),
+        configPath: 'pairrun.yml',
+        baseFiles: [],
+        prFiles: [],
+      });
+    expect((await guess(db("'data/app.db'"))).config.app).toHaveProperty('sqlite');
+    expect((await guess(db("'data/new.db'"))).config.app).not.toHaveProperty('sqlite');
     expect(detect(db("process.env.DATABASE_URL ?? 'app.db'")).unset).toEqual(['DATABASE_URL']);
     expect(detect(db("process.env.DB_PATH ?? 'app.db'")).unset).toEqual(['DB_PATH']);
     expect(

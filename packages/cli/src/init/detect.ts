@@ -1,13 +1,14 @@
 /**
  * What `pairrun init` can work out about an app before asking anything (spec
  * A1): its package manager and framework, how to build and start it, its
- * Compose files and Postgres service, a seed script, existing Playwright tests
+ * Compose files and database service, a seed script, existing Playwright tests
  * and a Lighthouse CI config. Reads files only; runs nothing.
  */
 
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { dirname, join, posix, relative } from 'node:path';
 
+import { MYSQL_IMAGE } from '@pairrun/runner';
 import { parse } from 'yaml';
 
 import { isDirectory, isRecord, listDirs, listFiles, readText } from './files.js';
@@ -18,6 +19,8 @@ import { isSpring, isSpringApp, springApp } from './spring.js';
 
 export type PackageManager = 'npm' | 'pnpm' | 'yarn' | 'bun';
 
+export type MysqlImage = 'mysql' | 'mariadb';
+
 export interface ComposeInfo {
   /** Relative to the app's folder. */
   readonly file: string;
@@ -25,6 +28,10 @@ export interface ComposeInfo {
   readonly appServices: readonly { readonly name: string; readonly port?: number }[];
   /** Services running a Postgres image. */
   readonly postgres: readonly string[];
+  /** Services running MySQL or MariaDB, with the root login and database name pairrun needs. */
+  readonly mysql: readonly string[];
+  /** Which of the two the file runs, also when pairrun can't use the service. */
+  readonly mysqlImage?: MysqlImage;
   /**
    * Services that run a ready-made image of an app (no `build:`), like the project's own
    * published image: a file with one can't serve as the database-only file, since it would
@@ -62,14 +69,18 @@ export interface Detection {
     /** The app's spans carry the line of each query, so they are counted from those (D6d). */
     readonly fromSpans?: boolean;
   };
+  /** The same for an app that talks to MySQL or MariaDB; `image` is the one to start (§13 M39). */
+  readonly mysql?: { readonly urlEnv: string; readonly image: MysqlImage };
+  /** The app's SQLite files, when it is certain where they are (§13 M39). */
+  readonly sqlite?: readonly string[];
   /**
    * The app may talk to a database pairrun didn't start: no variable for its address was found, or
-   * it isn't Postgres. Then nothing that changes a database is written for plain commands.
+   * it is of another kind. Then nothing that changes a database is written for plain commands.
    */
   readonly foreignDatabase?: boolean;
   /** What was found that could lead to another database, in plain words (Node apps, §13 M36). */
   readonly foreignReason?: string;
-  /** A database other than Postgres that a Node app's packages name, like `MongoDB (mongoose)`. */
+  /** A database pairrun can't start that a Node app's packages name, like `MongoDB (mongoose)`. */
   readonly otherDatabase?: string;
   /** The same questions for a Compose file that runs the app (Node apps). */
   readonly inCompose?: NodeDatabase['compose'];
@@ -80,7 +91,7 @@ export interface Detection {
   readonly noStart?: string;
   /** Where there is an app when this folder has nothing to start, in a sentence. */
   readonly below?: string;
-  /** Variables that get the same address as `postgres.urlEnv`, like DIRECT_URL. */
+  /** Variables that get the same address as the database's `urlEnv`, like DIRECT_URL. */
   readonly sameAddress?: readonly string[];
   /** Variables of the shell that the app must not get (`app.unset`, spec §13 M35). */
   readonly unset?: readonly string[];
@@ -145,10 +156,11 @@ export function detectProject(dir: string): Detection {
   const playwright = findPlaywright(dir);
   const lhci = findLhci(dir);
   const health = whole === undefined ? (other.health ?? findHealthPath(dir)) : other.health;
-  const node = pkg === undefined ? undefined : nodeStack(dir, pkg, commands);
+  const node = pkg === undefined ? undefined : nodeStack(dir, pkg, commands, notes);
   const postgres = node?.postgres ?? other.postgres;
+  const mysql = node?.mysql ?? other.mysql;
   const envExample = (whole?.envExample ?? exampleVariables(dir)).filter(
-    (name) => name !== postgres?.urlEnv,
+    (name) => name !== (postgres ?? mysql)?.urlEnv,
   );
   const found = { ...commands, ...other, ...node };
   const below =
@@ -163,6 +175,9 @@ export function detectProject(dir: string): Detection {
     ...(lhci === undefined ? {} : { lhci }),
     ...(health === undefined ? {} : { health }),
     ...(postgres === undefined ? {} : { postgres }),
+    ...(mysql === undefined
+      ? {}
+      : { mysql: { ...mysql, image: mysqlImage(mysql.image, compose) } }),
     envExample,
     notes,
   };
@@ -427,6 +442,8 @@ export type OtherStack = Pick<
   | 'migrate'
   | 'seed'
   | 'postgres'
+  | 'mysql'
+  | 'sqlite'
   | 'foreignDatabase'
   | 'noStart'
   | 'unset'
@@ -449,6 +466,10 @@ function isDjangoWithAssets(dir: string, pkg: PackageJson): boolean {
     (start === undefined || isDevServer(start) || /\bwatch\b/.test(start))
   );
 }
+
+/** After the name of the framework: what to do about a SQLite file pairrun couldn't find. */
+export const UNKNOWN_SQLITE =
+  "the app uses SQLite, and pairrun couldn't tell where its file is. Name it in pairrun.yml (app.sqlite, like sqlite: data/app.sqlite3), and pairrun puts it back before every run. Without that, what a flow writes stays for the next run";
 
 const VENV_PYTHON = '.venv/bin/python';
 
@@ -513,29 +534,36 @@ function djangoApp(dir: string, notes: string[]): OtherStack {
   notes.push(
     'Django: ALLOWED_HOSTS needs localhost and 127.0.0.1; a SECRET_KEY read from the environment goes under app.secrets',
   );
+  const postgres = has(/\bpsycopg/);
+  const mysql = !postgres && has(/\b(mysqlclient|pymysql)\b/);
+  const fromSpans = mysql || (!postgres && /sqlite/i.test(settings));
   if (!has(/\bopentelemetry/)) {
     notes.push(
-      "Django: pairrun counts the queries without any setup. To name the line behind each one, copy the guide's tracing.py into the app (guide/django.md)",
+      fromSpans
+        ? "Django: to have pairrun count the queries and name the line behind each one, copy the guide's tracing.py into the app (guide/django.md)"
+        : "Django: pairrun counts the queries without any setup. To name the line behind each one, copy the guide's tracing.py into the app (guide/django.md)",
     );
-  }
-  if (has(/\bopentelemetry/)) {
+  } else if (!fromSpans) {
     notes.push(
       "Django: the app has OpenTelemetry already. If its query spans carry the app's own lines (guide/django.md), set app.database.queries: false to have the queries counted from them",
     );
   }
-  const urlEnv = djangoDatabaseVariable(settings);
-  const postgres = has(/\bpsycopg/);
-  if (postgres && urlEnv === undefined) {
+  const urlEnv = djangoDatabaseVariable(settings, mysql);
+  if ((postgres || mysql) && urlEnv === undefined) {
     notes.push(
       "Django: the settings don't seem to read one database address. pairrun gives the app its database as DATABASE_URL: read that in the settings when it's set (dj-database-url does it in one line), or the app would use another database",
     );
   }
 
   // SQLite's file is in pairrun's own copy of the app; the others may be anywhere.
-  const foreign = postgres
-    ? urlEnv === undefined
-    : has(/\b(mysqlclient|pymysql|mysql-connector|oracledb|cx[-_]oracle|mssql-django)\b/) ||
-      /backends\.(postgresql|mysql|oracle)\b/.test(settings);
+  const foreign =
+    postgres || mysql
+      ? urlEnv === undefined
+      : has(/\b(mysql-connector|oracledb|cx[-_]oracle|mssql-django)\b/) ||
+        /backends\.(postgresql|mysql|oracle)\b/.test(settings);
+  const sqlite = !postgres && !mysql && !foreign && /sqlite/i.test(settings);
+  const file = sqlite ? djangoSqliteFile(dir) : undefined;
+  if (sqlite && file === undefined) notes.push(`Django: ${UNKNOWN_SQLITE}`);
 
   const command = seedCommand(dir);
   const urls = djangoUrls(dir, settings);
@@ -551,6 +579,10 @@ function djangoApp(dir: string, notes: string[]): OtherStack {
     migrate: `${VENV_PYTHON} manage.py migrate --noinput`,
     ...(command === undefined ? {} : { seed: `${VENV_PYTHON} manage.py ${command}` }),
     ...(postgres ? { postgres: { urlEnv: urlEnv ?? 'DATABASE_URL' } } : {}),
+    ...(mysql ? { mysql: { urlEnv: urlEnv ?? 'DATABASE_URL', image: 'mysql' } } : {}),
+    ...(file === undefined ? {} : { sqlite: [file] }),
+    // An address in the shell would win over the file.
+    ...(file === undefined || urlEnv === undefined ? {} : { unset: [urlEnv] }),
     ...(foreign ? { foreignDatabase: true } : {}),
     ...(health === undefined ? {} : { health: `${health}${slash}` }),
   };
@@ -626,15 +658,43 @@ function djangoUrls(dir: string, settings: string): string {
   return [top, ...[...included].map((match) => read(match[1] ?? ''))].join('\n');
 }
 
+/**
+ * The one SQLite file the settings name in the app's folder: `BASE_DIR / 'db.sqlite3'`, with a
+ * BASE_DIR that is surely that folder.
+ */
+function djangoSqliteFile(dir: string): string | undefined {
+  const files = findPythonFiles(dir)
+    .filter((path) => /(^|[\\/])settings(\.py$|[\\/])/.test(relative(dir, path)))
+    .map((path) => ({ path, text: readText(path).replace(/^\s*#.*$/gm, '') }));
+  const names = files.flatMap(({ text }) =>
+    [
+      ...text.matchAll(
+        /\bBASE_DIR\s*(?:\/|,)\s*(['"])([\w-][\w.-]*(?:\/[\w-][\w.-]*)*\.(?:sqlite3?|db3?))\1/g,
+      ),
+    ].map((match) => match[2] ?? ''),
+  );
+  const bases = files.flatMap(({ path, text }) => {
+    const [, value] = /^BASE_DIR\s*=\s*(.+(?:\n[ \t]+\S.*)*)/m.exec(text) ?? [];
+    if (value === undefined) return [];
+    if (!value.includes('__file__') || /['"]/.test(value)) return [undefined];
+    const up = value.match(/\.parent\b(?!s)|\bdirname\(/g)?.length ?? 0;
+    let base = path;
+    for (let at = 0; at < up; at++) base = dirname(base);
+    return [relative(dir, base)];
+  });
+  const [name, second] = [...new Set(names)];
+  return second === undefined && bases.length > 0 && bases.every((base) => base === '')
+    ? name
+    : undefined;
+}
+
 /** The variable the settings read the database's address from, if they read one. */
-function djangoDatabaseVariable(settings: string): string | undefined {
-  const named =
-    (/environ(?:\.get\(|\[)\s*['"]([A-Z_]*(?:DATABASE|POSTGRES|PG|DB)[A-Z_]*URL)['"]/.exec(
+function djangoDatabaseVariable(settings: string, mysql: boolean): string | undefined {
+  const name = `['"]([A-Z_]*(?:DATABASE|${mysql ? 'MYSQL' : 'POSTGRES|PG'}|DB)[A-Z_]*URL)['"]`;
+  const named = (new RegExp(`environ(?:\\.get\\(|\\[)\\s*${name}`).exec(settings) ??
+    new RegExp(`\\b(?:env|config|getenv|db|db_url)\\(\\s*(?:env\\s*=\\s*)?${name}`).exec(
       settings,
-    ) ??
-      /\b(?:env|config|getenv|db|db_url)\(\s*(?:env\s*=\s*)?['"]([A-Z_]*(?:DATABASE|POSTGRES|PG|DB)[A-Z_]*URL)['"]/.exec(
-        settings,
-      ))?.[1];
+    ))?.[1];
   // dj-database-url and django-environ read DATABASE_URL when nothing else is named.
   return (
     named ?? (/\bdj_database_url\b|\bdb(?:_url)?\(/.test(settings) ? 'DATABASE_URL' : undefined)
@@ -662,6 +722,36 @@ export const POSTGRES_IMAGE = /(^|\/)postgres(:|$)|postgis|pgvector|timescaledb/
 export const BACKING_SERVICE =
   /\b(redis|valkey|memcached|rabbitmq|kafka|zookeeper|mongo|mysql|mariadb|elasticsearch|opensearch|minio|mailhog|mailpit|clickhouse|nats|localstack|adminer|pgadmin)\b/;
 
+/** MariaDB when the project's own Compose file runs that, whatever the app's driver is called. */
+function mysqlImage(image: MysqlImage, compose: readonly ComposeInfo[]): MysqlImage {
+  return compose.find((file) => file.mysqlImage !== undefined)?.mysqlImage ?? image;
+}
+
+/**
+ * Whether pairrun can log in to a MySQL service as root and knows the app's database. A value
+ * that only a shell or a .env file has (`${DB_PASSWORD}`) isn't there on GitHub's machines.
+ */
+function isUsableMysql(service: ComposeService): boolean {
+  const written = service.environment;
+  const pairs = Array.isArray(written)
+    ? written.map((line) => /^([^=]*)=?([\s\S]*)$/.exec(String(line))?.slice(1) ?? [])
+    : isRecord(written)
+      ? Object.entries(written).map(([name, value]) => [
+          name,
+          typeof value === 'string' || typeof value === 'number' ? String(value) : '',
+        ])
+      : [];
+  const names = pairs
+    .filter(([, value = '']) => value !== '' && !/\$(?!\{\w+:?-[^}])/.test(value))
+    .map(([name = '']) => name.replace(/^(MYSQL|MARIADB)_/, ''));
+  return (
+    names.includes('DATABASE') &&
+    ['ROOT_PASSWORD', 'ALLOW_EMPTY_PASSWORD', 'ALLOW_EMPTY_ROOT_PASSWORD'].some((name) =>
+      names.includes(name),
+    )
+  );
+}
+
 const COMPOSE_NAME = /^(docker-)?compose(\.[\w-]+)?\.ya?ml$/;
 
 function findCompose(dir: string): ComposeInfo[] {
@@ -677,6 +767,7 @@ export interface ComposeService {
   readonly image?: unknown;
   readonly ports?: unknown;
   readonly expose?: unknown;
+  readonly environment?: unknown;
 }
 
 function readCompose(dir: string, file: string): ComposeInfo | undefined {
@@ -684,7 +775,9 @@ function readCompose(dir: string, file: string): ComposeInfo | undefined {
   if (services === undefined) return undefined;
   const appServices: { name: string; port?: number }[] = [];
   const postgres: string[] = [];
+  const mysql: string[] = [];
   const prebuilt: string[] = [];
+  let mysqlImage: MysqlImage | undefined;
   for (const [name, service] of services) {
     const image = typeof service.image === 'string' ? service.image : '';
     if (POSTGRES_IMAGE.test(image)) {
@@ -692,11 +785,21 @@ function readCompose(dir: string, file: string): ComposeInfo | undefined {
     } else if (service.build !== undefined) {
       const port = containerPort(service);
       appServices.push(port === undefined ? { name } : { name, port });
+    } else if (MYSQL_IMAGE.test(image)) {
+      mysqlImage ??= image.includes('mariadb') ? 'mariadb' : 'mysql';
+      if (isUsableMysql(service)) mysql.push(name);
     } else if (!BACKING_SERVICE.test(image)) {
       prebuilt.push(name);
     }
   }
-  return { file, appServices, postgres, prebuilt };
+  return {
+    file,
+    appServices,
+    postgres,
+    mysql,
+    ...(mysqlImage === undefined ? {} : { mysqlImage }),
+    prebuilt,
+  };
 }
 
 /**
@@ -761,9 +864,12 @@ function nodeStack(
   dir: string,
   pkg: PackageJson,
   commands: Pick<Detection, 'migrate' | 'seed'>,
+  notes: string[],
 ): Pick<
   Detection,
   | 'postgres'
+  | 'mysql'
+  | 'sqlite'
   | 'foreignDatabase'
   | 'foreignReason'
   | 'otherDatabase'
@@ -782,8 +888,13 @@ function nodeStack(
       ...(migrate.length > 0 || commands.migrate === undefined ? migrate : [commands.migrate]),
     ],
   });
+  if (found.sqlite === 'unknown') notes.push(UNKNOWN_SQLITE);
   return {
     ...(found.postgres ? { postgres: { urlEnv: found.urlEnv ?? 'DATABASE_URL' } } : {}),
+    ...(found.mysql === undefined
+      ? {}
+      : { mysql: { urlEnv: found.urlEnv ?? 'DATABASE_URL', image: found.mysql } }),
+    ...(found.sqlite === undefined || found.sqlite === 'unknown' ? {} : { sqlite: [found.sqlite] }),
     ...(found.foreign === undefined ? {} : { foreignDatabase: true, foreignReason: found.foreign }),
     ...(found.other === undefined ? {} : { otherDatabase: found.other }),
     ...(found.noStart === undefined ? {} : { noStart: found.noStart }),

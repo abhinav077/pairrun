@@ -6,7 +6,7 @@
 //   pnpm build:npm                    # then: cd .npm-package && npm publish
 //
 // Kept as real dependencies, not bundled: Playwright (its browsers and its own
-// files), pg (it loads optional native code by name) and web-vitals (pairrun
+// files), the database drivers pg and mysql2 (they load optional code by name) and web-vitals (pairrun
 // reads its script file from disk and injects it into pages).
 
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -26,10 +26,11 @@ const read = (path: string): PackageJson =>
 const cli = read('packages/cli/package.json');
 const runner = read('packages/runner/package.json');
 const probes = read('packages/probes/package.json');
-const { pg } = runner.dependencies;
+const { pg, mysql2 } = runner.dependencies;
 const external = {
   '@playwright/test': runner.dependencies['@playwright/test'] ?? '',
   pg: pg ?? '',
+  mysql2: mysql2 ?? '',
   'web-vitals': probes.dependencies['web-vitals'] ?? '',
 };
 

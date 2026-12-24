@@ -134,12 +134,12 @@ function setting(
  * as parameters, user and password also win over those an app sets apart from the address.
  */
 export function jdbcUrl(url: string): string {
-  const [, user = '', password, rest = ''] =
-    /^postgres(?:ql)?:\/\/([^:@/]*)(?::([^@/]*))?@(.*)$/.exec(url) ?? [];
+  const [, scheme = '', user = '', password, rest = ''] =
+    /^(\w+):\/\/([^:@/]*)(?::([^@/]*))?@(.*)$/.exec(url) ?? [];
   const login = `user=${user}${password === undefined ? '' : `&password=${password}`}`;
   // Java's driver reads a `+` in the database's name as a space.
   const at = rest.replace(/^[^?]*/, (path) => path.replaceAll('+', '%2B'));
-  return `jdbc:postgresql://${at}${rest.includes('?') ? '&' : '?'}${login}`;
+  return `jdbc:${scheme === 'mysql' ? 'mysql' : 'postgresql'}://${at}${rest.includes('?') ? '&' : '?'}${login}`;
 }
 
 /** Whether a variable holds a JDBC address, going by its name. */

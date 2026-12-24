@@ -555,7 +555,14 @@ export function queryCount(
   const probe = result.databaseProbe;
   if (probe === undefined) return undefined;
   if (probe.on) return 'database queries are counted';
-  if (result.config.app.database?.queries !== false) {
+  if (probe.spansOnly === true && !spansArrive) {
+    return {
+      code: 'PR050',
+      detail: `${probe.reason ?? ''}, and none arrived while the flows ran.`,
+      fix: "Add the tracing file from the guide for the app's framework. A Node app needs none: check that app.start keeps the NODE_OPTIONS pairrun sets.",
+    };
+  }
+  if (probe.spansOnly !== true && result.config.app.database?.queries !== false) {
     return { code: 'PR050', detail: probe.reason ?? 'The query log could not be read.' };
   }
   if (!spansArrive) {

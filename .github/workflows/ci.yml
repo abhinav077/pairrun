@@ -2051,6 +2051,183 @@ jobs:
           { pgrep --list-full --full '[n]ode server.js' || [ $? -eq 1 ]; } | tee --append leftovers
           [ ! -s leftovers ]
 
+  # M39 (C5): the same promise for a live MySQL and a live SQLite file, and the resets on real servers.
+  mysql-sqlite-safety:
+    name: MySQL and SQLite (resets, first run leaves live data alone)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Data put back on MySQL and on MariaDB
+        run: |
+          set -o pipefail
+          urls=()
+          for image in mysql:8.4 mariadb:11.4; do
+            id=$(docker run --rm --detach --publish 127.0.0.1::3306 --env MYSQL_ROOT_PASSWORD=app "$image")
+            echo "$id" >> servers
+            urls+=("mysql://root:app@$(docker port "$id" 3306/tcp | head -n 1)")
+          done
+          # Over the network: a first start answers on its socket while it isn't ready yet.
+          while read -r id; do
+            until docker exec "$id" sh -c '$(command -v mysql || command -v mariadb) -h 127.0.0.1 -uroot -papp -e "SELECT 1"' > /dev/null 2>&1; do
+              sleep 0.5
+            done
+          done < servers
+          PAIRRUN_TEST_MYSQL_URLS=$(IFS=,; echo "${urls[*]}") \
+            pnpm exec vitest run packages/runner/src/mysql.test.ts --reporter=verbose | tee tests.log
+          # A skipped test here would mean that no real server was asked.
+          if grep skipped tests.log; then exit 1; fi
+          xargs docker stop < servers
+      - run: scripts/first-run-safety-mysql.sh
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          { pgrep --list-full --full '[n]ode server.js' || [ $? -eq 1 ]; } | tee --append leftovers
+          [ ! -s leftovers ]
+
+  # M39 (C5, A1): a Laravel app on MySQL and a Rails app on SQLite, set up by `pairrun init --yes`.
+  # One flow adds a row and checks that the list was as after the seed, so it fails if a run left one.
+  other-databases:
+    name: other databases (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Laravel on MySQL
+            app: laravel-recipes
+            plant: php plant.php
+            file: app/Http/Controllers/RecipeController.php
+            label: N+1 queries (MySQL)
+            setup: 'service: db  # MySQL: reset between runs'
+          - name: Rails on SQLite
+            app: rails-events
+            plant: ruby plant.rb
+            file: app/controllers/events_controller.rb
+            label: N+1 queries (SQLite)
+            setup: 'sqlite: [storage/production.sqlite3, storage/production_cache.sqlite3]'
+    env:
+      APP: examples/${{ matrix.app }}
+      FILE: examples/${{ matrix.app }}/${{ matrix.file }}
+      LABEL: ${{ matrix.label }}
+      PLANT: ${{ matrix.plant }}
+      SETUP: ${{ matrix.setup }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Ruby, for Rails
+        run: |
+          source scripts/action-ruby.sh
+          pairrun_ruby "$APP" >> "$GITHUB_PATH"
+      - name: Move the Laravel app to MySQL
+        if: matrix.app == 'laravel-recipes'
+        run: |
+          cd "$APP"
+          git rm --quiet pairrun.yml pairrun.compose.yml docker-compose.yml docker-compose.db.yml
+          sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=mysql/' .env.example
+      - name: Move the Rails app to SQLite
+        if: matrix.app == 'rails-events'
+        run: |
+          cd "$APP"
+          git rm --quiet pairrun.yml docker-compose.db.yml
+          sed -i 's/^gem "pg".*/gem "sqlite3", ">= 2.1"/' Gemfile
+          sed -i '/enable_extension/d' db/schema.rb
+          # As in a new Rails 8 app: the app's file, and Solid Cache's.
+          cat > config/database.yml << 'YML'
+          default: &default
+            adapter: sqlite3
+            max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>
+            timeout: 5000
+
+          production:
+            primary:
+              <<: *default
+              database: storage/production.sqlite3
+            cache:
+              <<: *default
+              database: storage/production_cache.sqlite3
+              migrations_paths: db/cache_migrate
+          YML
+          bundle lock
+      - name: Let init write the setup, and plant an N+1 on a branch
+        run: |
+          commit() { git -c user.name=ci -c user.email=ci@example.invalid commit --allow-empty --all --quiet --message "$1"; }
+          git switch --quiet --create base
+          commit 'Another database'
+          (cd "$APP" && node ../../packages/cli/dist/bin.js init --yes)
+          sed -i '/^flows:/,/^$/d' "$APP/pairrun.yml"
+          printf 'flows: [list.flow.ts, account.flow.ts, add.flow.ts]\nauth: { setup: login.setup.ts }\n' >> "$APP/pairrun.yml"
+          cat "$APP/pairrun.yml"
+          grep -F "$SETUP" "$APP/pairrun.yml"
+          git add "$APP" && commit 'pairrun init --yes'
+          git switch --quiet --create same && commit 'No change'
+          git switch --quiet --create n-plus-one
+          (cd "$APP" && $PLANT n-plus-one) && commit 'Plant an N+1'
+          git clean --quiet --force -d .github
+          git switch --quiet --detach base
+      - name: Compared with itself, no run sees what another one wrote
+        run: |
+          pnpm --silent pairrun compare --base base --pr same --config "$APP/pairrun.yml" \
+            --quick --pairs 3 --out "$RUNNER_TEMP/same" --json > same.json
+          cat "$RUNNER_TEMP"/same/*/comment.md
+          jq --exit-status '.appFailure == null and .findings == []' same.json
+      - name: The N+1 is found, with its line
+        run: |
+          code=0
+          pnpm --silent pairrun compare --base same --pr n-plus-one --config "$APP/pairrun.yml" \
+            --quick --pairs 2 --out "$RUNNER_TEMP/n1" --json > n1.json || code=$?
+          cat "$RUNNER_TEMP"/n1/*/comment.md
+          [ "$code" -eq 1 ]
+          jq --exit-status --arg file "$FILE" '
+            [.findings[] | select(.verdict == "regression")] | length == 1
+            and .[0].type == "query-n-plus-one" and .[0].flow == "list"
+            and .[0].cause.file == $file and .[0].cause.how == "stack"
+          ' n1.json
+          grep -F "$LABEL" "$RUNNER_TEMP"/n1/*/comment.md
+      - name: Without the reset, the flow that writes notices
+        if: matrix.app == 'rails-events'
+        run: |
+          git switch --quiet --create no-reset same
+          sed -i '/^  sqlite:/d' "$APP/pairrun.yml"
+          git -c user.name=ci -c user.email=ci@example.invalid commit --all --quiet --message 'No reset'
+          code=0
+          pnpm --silent pairrun compare --base no-reset --pr no-reset --config "$APP/pairrun.yml" \
+            --quick --pairs 1 --out "$RUNNER_TEMP/no-reset" --json > no-reset.json 2> no-reset.log || code=$?
+          tail -n 5 no-reset.log
+          [ "$code" -eq 2 ]
+          grep -F 'toHaveCount' no-reset.log
+      - name: Nothing is left behind
+        if: always()
+        run: |
+          set -o pipefail
+          docker ps --all --filter name=pairrun- --format '{{.Names}}' | tee leftovers
+          { pgrep --list-full --full '[p]hp -S|[p]uma' || [ $? -eq 1 ]; } | tee --append leftovers
+          git worktree list
+          [ ! -s leftovers ] && [ "$(git worktree list | wc -l)" -eq 1 ]
+
   # M33 (A1, A7): Laravel without a hand-written setup: from `pairrun init --yes`, and with no
   # pairrun.yml at all. Then the same app on a real PHP server (FrankenPHP) in Docker Compose.
   laravel-setup:

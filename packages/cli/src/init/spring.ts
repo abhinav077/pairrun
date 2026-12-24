@@ -360,7 +360,7 @@ function findDatabase(
     )?.[1];
     return {
       kind: 'other',
-      what: `it uses ${what ?? 'another database'}, and pairrun starts only Postgres`,
+      what: `it uses ${what ?? 'another database'}, and init sets up only Postgres for Java apps`,
     };
   }
   if (effective.unknownProfiles && effective.has(key)) {
@@ -382,7 +382,10 @@ function findDatabase(
   }
   if (postgres && others.length === 0) return own;
   if (others.length > 0 && !postgres) {
-    return { kind: 'other', what: `it uses ${others[0] ?? ''}, and pairrun starts only Postgres` };
+    return {
+      kind: 'other',
+      what: `it uses ${others[0] ?? ''}, and init sets up only Postgres for Java apps`,
+    };
   }
   return {
     kind: 'other',
@@ -424,7 +427,7 @@ function foreignReason(
   if (elsewhere !== undefined) return elsewhere;
   if (database.kind === 'other') return database.what;
   if (stores.length > 0) {
-    return `it also uses ${stores.join(' and ')}, and pairrun starts only Postgres with plain commands`;
+    return `it also uses ${stores.join(' and ')}, and init sets up only Postgres for Java apps`;
   }
   if (
     database.kind === 'none' &&

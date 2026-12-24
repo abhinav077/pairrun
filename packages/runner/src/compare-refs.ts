@@ -871,7 +871,7 @@ export async function compareRefs(options: CompareRefsOptions): Promise<CompareR
         }
       }
     }
-    log('pairrun: saving each seeded database as a template…');
+    log('pairrun: saving each seeded database…');
     await Promise.all([sides.base.snapshot(), sides.pr.snapshot()]);
     checkAborted();
 
@@ -1080,7 +1080,7 @@ export function probeNotes(
   const notes: string[] = [];
   for (const side of ['base', 'pr'] as const) {
     const probe = probes[side];
-    if (probe === undefined || probe.on) continue;
+    if (probe === undefined || probe.on || probe.spansOnly === true) continue;
     if (before?.[side]?.on === false) continue;
     notes.push(
       `pairrun: note: database queries are not counted on ${side}: ${probe.reason ?? "the database's log isn't being read"}`,

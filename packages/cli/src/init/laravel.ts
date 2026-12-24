@@ -6,7 +6,13 @@
 import { existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
-import { type ComposeInfo, composeServices, HEALTH_PATHS, type OtherStack } from './detect.js';
+import {
+  type ComposeInfo,
+  composeServices,
+  HEALTH_PATHS,
+  type OtherStack,
+  UNKNOWN_SQLITE,
+} from './detect.js';
 import { isRecord, listFiles, readText, readTextUpTo } from './files.js';
 
 /** PHP on GitHub's machines (ubuntu-latest, which is ubuntu-26.04), and on the older ones. */
@@ -62,7 +68,15 @@ export function laravelApp(
 
   const seeder = readText(join(dir, 'database/seeders/DatabaseSeeder.php'));
   const database = findDatabase(dir, env, required, compose);
-  const connection = database.setConnection ? 'DB_CONNECTION=pgsql ' : '';
+  const connection = [
+    ...(database.setConnection ? [`DB_CONNECTION=${database.kind}`] : []),
+    // The address's first word picks the driver, and pairrun's says mysql.
+    ...(database.kind === 'mariadb'
+      ? [`${database.urlEnv}="mariadb\${${database.urlEnv}#mysql}"`]
+      : []),
+  ]
+    .map((part) => `${part} `)
+    .join('');
   if (!existsSync(join(dir, 'composer.lock'))) {
     notes.push(
       'Laravel: there is no composer.lock, so base and the PR could install different versions of a package. Commit it',
@@ -70,14 +84,15 @@ export function laravelApp(
   }
   // As chooseApp decides: a Compose file with the app and its database, and none with only that.
   const usable = compose.filter((file) => !runsOnlyPartOfTheApp(dir, file));
+  const service = isMysql(database) ? 'mysql' : 'postgres';
   const inCompose =
-    usable.some((file) => file.appServices.length > 0 && file.postgres.length > 0) &&
-    !usable.some((file) => file.appServices.length === 0 && file.postgres.length > 0);
+    usable.some((file) => file.appServices.length > 0 && file[service].length > 0) &&
+    !usable.some((file) => file.appServices.length === 0 && file[service].length > 0);
   if (!inCompose) {
     phpNotes(dir, composer, required, seeder !== '', notes);
     serviceNotes(env, notes);
   }
-  databaseNotes(database, notes);
+  if (!inCompose || !isMysql(database)) databaseNotes(database, notes);
   if (seeder !== '' && usesRandomData(dir, seeder)) {
     notes.push(
       "Laravel: the seeder makes random data, so base and the PR would get different rows. Add fake()->seed(1); at the top of DatabaseSeeder's run()",
@@ -134,6 +149,13 @@ export function laravelApp(
     ? '../server.php'
     : '../vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php';
   const health = healthRoute(dir, env) ?? staticFile(dir);
+  // The shell's would win over the file, or over the address (a socket does).
+  const unset =
+    database.kind === 'sqlite'
+      ? [database.urlEnv, 'DB_DATABASE']
+      : isMysql(database) && database.socketEnv !== undefined
+        ? [database.socketEnv]
+        : [];
   return {
     stack: {
       framework: 'Laravel',
@@ -141,6 +163,8 @@ export function laravelApp(
         // Seeders and factories use Faker, which is a development package.
         `composer install --no-interaction --no-progress${seeder === '' ? ' --no-dev' : ''}`,
         example === undefined ? 'touch .env' : `([ -f .env ] || cp ${example} .env)`,
+        // It isn't committed, and older versions of Laravel don't make it.
+        ...(database.file === undefined ? [] : [`touch ${database.file}`]),
         `(grep -qE '^APP_KEY="?[^"[:space:]]' .env || (echo; echo APP_KEY=${TEST_KEY}) >> .env)`,
         ...(assets === undefined ? [] : [assets]),
       ].join(' && '),
@@ -156,6 +180,9 @@ export function laravelApp(
             },
           }
         : {}),
+      ...(isMysql(database) ? { mysql: { urlEnv: database.urlEnv, image: database.kind } } : {}),
+      ...(database.file === undefined ? {} : { sqlite: [database.file] }),
+      ...(unset.length === 0 ? {} : { unset }),
       ...(ownDatabase(database) ? {} : { foreignDatabase: true }),
       ...(health === undefined ? {} : { health }),
     },
@@ -173,12 +200,24 @@ interface Database {
   /** Laravel's driver name: `pgsql`, `mysql`, `mariadb`, `sqlite`, `sqlsrv`; `unknown` if no file says. */
   readonly kind: string;
   readonly urlEnv: string;
-  /** The app's default connection is another one: DB_CONNECTION has to say pgsql. */
+  /** The app's default connection is another one: DB_CONNECTION has to say `kind`. */
   readonly setConnection: boolean;
-  /** config/database.php reads no address for its Postgres connection. */
+  /** config/database.php reads no address for this connection. */
   readonly noUrl: boolean;
   /** The connection is made in a variable (`$pgsql`) that later lines change. */
   readonly changed?: string;
+  /** Settings that win over the address, like a socket or a `read` host. */
+  readonly around?: string;
+  /** The variable with MySQL's socket, which wins over the address when it is set. */
+  readonly socketEnv?: string;
+  /** The SQLite file, when it is certain where it is. */
+  readonly file?: string;
+}
+
+function isMysql(
+  database: Database,
+): database is Database & { readonly kind: 'mysql' | 'mariadb' } {
+  return database.kind === 'mysql' || database.kind === 'mariadb';
 }
 
 function findDatabase(
@@ -201,21 +240,70 @@ function findDatabase(
     compose.some((file) => file.postgres.length > 0) ||
     'ext-pdo_pgsql' in required ||
     'ext-pgsql' in required;
-  const kind = (driver === 'sqlite' || driver === 'unknown') && postgresAround ? 'pgsql' : driver;
-  const used = kind === driver ? block : connectionBlock(config, 'pgsql');
+  const mysqlAround =
+    compose.find((file) => file.mysqlImage !== undefined)?.mysqlImage ??
+    ('ext-pdo_mysql' in required ? 'mysql' : undefined);
+  const around = postgresAround ? 'pgsql' : mysqlAround;
+  const kind = (driver === 'sqlite' || driver === 'unknown') && around ? around : driver;
+  const used = kind === driver ? block : connectionBlock(config, kind);
   const urlEnv = /['"]url['"]\s*=>\s*env\(\s*['"](\w+)['"]/.exec(used)?.[1];
   return {
     kind,
     urlEnv: urlEnv ?? 'DB_URL',
     setConnection: kind !== driver,
     noUrl: config !== '' && urlEnv === undefined,
-    ...changedLater(config, kind === driver ? named : 'pgsql'),
+    ...changedLater(config, kind === driver ? named : kind),
+    ...winsOverAddress(used, kind, env),
+    ...(kind === 'sqlite' ? sqliteFile(used, env) : {}),
   };
 }
 
-/** Postgres at the address pairrun gives it, or a SQLite file in pairrun's own copy of the app. */
+/** What in a connection's settings Laravel still uses when it has an address. */
+function winsOverAddress(
+  block: string,
+  kind: string,
+  env: ReadonlyMap<string, string>,
+): Pick<Database, 'around' | 'socketEnv'> {
+  if (kind === 'sqlite') return {};
+  const split = /['"](read|write)['"]\s*=>/.exec(block)?.[1];
+  if (split !== undefined) return { around: `a '${split}' connection of its own` };
+  if (kind !== 'mysql' && kind !== 'mariadb') return {};
+  const written = /['"]unix_socket['"]\s*=>\s*([^\n]*)/.exec(block)?.[1];
+  // Laravel's own settings, when the app has none.
+  const [, name, fallback] =
+    written === undefined
+      ? block === ''
+        ? ['', 'DB_SOCKET', '']
+        : []
+      : (/^env\(\s*['"](\w+)['"]\s*(?:,\s*(.*?))?\)/.exec(written) ?? ['', undefined, written]);
+  const isEmpty = (value: string | undefined): boolean =>
+    value === undefined || /^\s*(?:''|""|null)?\s*,?\s*$/.test(value);
+  if (!isEmpty(fallback) || (name !== undefined && env.has(name))) return { around: 'a socket' };
+  return name === undefined ? {} : { socketEnv: name };
+}
+
+/** `database/database.sqlite`, unless the settings say another file or one that isn't certain. */
+function sqliteFile(
+  block: string,
+  env: ReadonlyMap<string, string>,
+): Pick<Database, 'file' | 'around'> {
+  const written =
+    block === ''
+      ? "env('DB_DATABASE', database_path('database.sqlite'))"
+      : (/['"]database['"]\s*=>\s*([^\n]*)/.exec(block)?.[1] ?? '');
+  const [, name, path] =
+    /^(?:env\(\s*['"](\w+)['"]\s*,\s*)?database_path\(\s*['"](\w[\w.-]*(?:\/\w[\w.-]*)*)['"]\s*\)/.exec(
+      written,
+    ) ?? [];
+  const set = name === undefined ? undefined : env.get(name);
+  if (set?.startsWith('/') === true) return { around: `a file outside the app's folder (${set})` };
+  return path === undefined || set !== undefined ? {} : { file: `database/${path}` };
+}
+
+/** Its own server at the address pairrun gives it, or a file in pairrun's own copy of the app. */
 function ownDatabase(database: Database): boolean {
-  return database.kind === 'pgsql'
+  if (database.around !== undefined) return false;
+  return database.kind === 'pgsql' || isMysql(database)
     ? !database.noUrl && database.changed === undefined
     : database.kind === 'sqlite';
 }
@@ -252,33 +340,41 @@ function changedLater(config: string, name: string): { readonly changed?: string
 }
 
 function databaseNotes(database: Database, notes: string[]): void {
-  if (database.kind === 'pgsql') {
+  const name = { pgsql: 'Postgres', mysql: 'MySQL', mariadb: 'MariaDB', sqlite: 'SQLite' }[
+    database.kind
+  ];
+  if (name !== undefined && database.around !== undefined) {
+    notes.push(
+      `Laravel: the ${name} connection has ${database.around}, which wins over the address pairrun gives the app. Take it out for pairrun, then add app.seed, or the app would use another database (guide/laravel.md)`,
+    );
+  }
+  if (name !== undefined && database.kind !== 'sqlite') {
     if (database.noUrl) {
       notes.push(
-        "Laravel: the Postgres connection in config/database.php reads no address. Add 'url' => env('DB_URL') to it, or the app would use another database than the one pairrun gives it",
+        `Laravel: the ${name} connection in config/database.php reads no address. Add 'url' => env('DB_URL') to it, or the app would use another database than the one pairrun gives it`,
       );
     }
     if (!database.noUrl && database.changed !== undefined) {
       notes.push(
-        `Laravel: config/database.php uses the Postgres connection (${database.changed}) again after it is made, so pairrun can't be sure every query goes to the address in ${database.urlEnv}. Check that, then add app.seed`,
+        `Laravel: config/database.php uses the ${name} connection (${database.changed}) again after it is made, so pairrun can't be sure every query goes to the address in ${database.urlEnv}. Check that, then add app.seed`,
       );
     }
     if (database.setConnection) {
       notes.push(
-        "Laravel: .env.example doesn't say Postgres, but the app has it next to it, so pairrun.yml sets DB_CONNECTION=pgsql. Take that out if the app runs on another database",
+        `Laravel: .env.example doesn't say ${name}, but the app has it next to it, so pairrun.yml sets DB_CONNECTION=${database.kind}. Take that out if the app runs on another database`,
       );
     }
   } else if (database.kind === 'sqlite') {
-    notes.push(
-      "Laravel: the app uses SQLite. pairrun can't put a SQLite file back between runs, so what a flow writes stays for the next run. It counts SQLite queries only from spans (guide/laravel.md)",
-    );
+    if (database.file === undefined && database.around === undefined) {
+      notes.push(`Laravel: ${UNKNOWN_SQLITE}`);
+    }
   } else if (database.kind === 'unknown') {
     notes.push(
-      "Laravel: pairrun couldn't tell which database the app uses: neither .env.example (DB_CONNECTION) nor config/database.php says. With Postgres, add app.database to pairrun.yml; with MySQL, run the app and its database with Docker Compose (app.compose); SQLite, Laravel's own default, needs nothing (guide/laravel.md)",
+      "Laravel: pairrun couldn't tell which database the app uses: neither .env.example (DB_CONNECTION) nor config/database.php says. With Postgres or MySQL, add app.database to pairrun.yml; with SQLite, add app.sqlite (guide/laravel.md)",
     );
   } else {
     notes.push(
-      `Laravel: the app uses ${database.kind === 'mysql' ? 'MySQL' : database.kind === 'mariadb' ? 'MariaDB' : database.kind}. pairrun starts and resets only Postgres with plain commands. Run the app and its database with Docker Compose (app.compose) instead, so each side gets its own (guide/laravel.md)`,
+      `Laravel: the app uses ${database.kind}, which pairrun can't start or reset with plain commands. Run the app and its database with Docker Compose (app.compose) instead, so each side gets its own (guide/laravel.md)`,
     );
   }
 }

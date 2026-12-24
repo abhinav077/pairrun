@@ -148,7 +148,7 @@ return ['default' => env('DB_CONNECTION', 'pgsql'), 'connections' => ['pgsql' =>
     const fixed = { 'config/database.php': connections("'host' => 'db.example.com'") };
     expect(await setup(mine)).toMatch(/^ {2}seed: php artisan migrate --force/m);
     expect(await setup({ '.env.example': 'DB_CONNECTION=sqlite\n' })).toMatch(/^ {2}seed: /m);
-    for (const changes of [fixed, { '.env.example': 'DB_CONNECTION=mysql\nDB_HOST=db\n' }]) {
+    for (const changes of [fixed, { '.env.example': 'DB_CONNECTION=sqlsrv\nDB_HOST=db\n' }]) {
       const text = await setup(changes);
       expect(text).not.toMatch(/^ {2}seed: /m);
       expect(text).toContain("# no app.seed: pairrun can't be sure");
@@ -245,11 +245,91 @@ return ['default' => env('DB_CONNECTION', 'pgsql'), 'connections' => ['pgsql' =>
     const sqlite = app({ '.env.example': 'APP_KEY=\nDB_CONNECTION=sqlite\n# DB_HOST=x\n' });
     expect(sqlite).not.toHaveProperty('postgres');
     expect(sqlite.migrate).toBe('php artisan migrate --force');
-    expect(notes(sqlite)).toContain('SQLite');
+    expect(sqlite.sqlite).toEqual(['database/database.sqlite']);
+    expect(sqlite.unset).toEqual(['DB_URL', 'DB_DATABASE']);
+    expect(sqlite.build).toContain(' && touch database/database.sqlite');
     const mysql = app({ '.env.example': 'DB_CONNECTION=mysql\n' });
     expect(mysql).not.toHaveProperty('postgres');
-    expect(notes(mysql)).toContain('the app uses MySQL');
+    expect(mysql.mysql).toEqual({ urlEnv: 'DB_URL', image: 'mysql' });
+    expect(mysql.foreignDatabase).toBeUndefined();
+    // A socket wins over the address, so the shell's is kept away.
+    expect(mysql.unset).toEqual(['DB_SOCKET']);
     expect(notes(mysql)).not.toContain('counts Postgres queries');
+  });
+
+  it('writes a MySQL server of its own, and one of MariaDB (§13 M39)', async () => {
+    const setup = (changes: Record<string, string>) => {
+      const files = { ...APP, ...changes };
+      return guessSetup({
+        dir: folder(files),
+        configPath: 'pairrun.yml',
+        baseFiles: Object.keys(files),
+        prFiles: Object.keys(files),
+      });
+    };
+    const mysql = await setup({ '.env.example': 'DB_CONNECTION=mysql\n' });
+    expect(mysql.text).toContain('  services: docker-compose.pairrun-db.yml');
+    expect(mysql.config.app).toMatchObject({
+      seed: 'php artisan migrate --force',
+      database: { service: 'db', urlEnv: 'DB_URL' },
+    });
+    expect(mysql.files[0]?.text).toContain('image: mysql:8.4\n');
+    // Laravel picks the driver by the first word of the address.
+    const maria = await setup({ '.env.example': 'DB_CONNECTION=mariadb\n' });
+    expect(maria.files[0]?.text).toContain('image: mariadb:11.4\n');
+    expect(maria.config.app.seed).toBe(
+      'DB_URL="mariadb${DB_URL#mysql}" php artisan migrate --force',
+    );
+    const service = (more: string): string =>
+      `services:\n  mysql:\n    image: mysql:8.0\n    environment:\n      MYSQL_DATABASE: shop\n${more}`;
+    const own = await setup({
+      '.env.example': 'DB_CONNECTION=sqlite\n',
+      'docker-compose.yml': service('      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-secret}\n'),
+    });
+    expect(own.config.app).toMatchObject({
+      services: 'docker-compose.yml',
+      seed: 'DB_CONNECTION=mysql php artisan migrate --force',
+    });
+    // Without a root password that is always there, pairrun can't use that service.
+    for (const more of ['      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD}\n', '      MYSQL_USER: me\n']) {
+      const without = await setup({
+        '.env.example': 'DB_CONNECTION=mysql\n',
+        'docker-compose.yml': service(more),
+      });
+      expect(without.config.app).toMatchObject({ services: 'docker-compose.pairrun-db.yml' });
+    }
+    const sqlite = await setup({ '.env.example': 'DB_CONNECTION=sqlite\n' });
+    expect(sqlite.config.app).toMatchObject({ sqlite: ['database/database.sqlite'] });
+    expect(sqlite.config.app).not.toHaveProperty('services');
+  });
+
+  it('writes no seed when something wins over the address (§13 M39)', () => {
+    const settings = (kind: string, more: string): Record<string, string> => ({
+      '.env.example': `DB_CONNECTION=${kind}\n`,
+      'config/database.php': `<?php return ['connections' => ['${kind}' => ['driver' => '${kind}', 'url' => env('DB_URL'),\n${more}\n]]];`,
+    });
+    const foreign = (files: Record<string, string>): unknown => app(files).foreignDatabase;
+    expect(foreign(settings('mysql', "'unix_socket' => env('DB_SOCKET', ''),"))).toBeUndefined();
+    expect(foreign(settings('mysql', "'unix_socket' => '/run/live.sock',"))).toBe(true);
+    expect(foreign(settings('mysql', "'unix_socket' => env('DB_SOCKET', '/run/x.sock'),"))).toBe(
+      true,
+    );
+    expect(foreign({ '.env.example': 'DB_CONNECTION=mysql\nDB_SOCKET=/run/x.sock\n' })).toBe(true);
+    for (const kind of ['mysql', 'pgsql']) {
+      const split = app(settings(kind, "'read' => ['host' => ['10.0.0.1']],"));
+      expect(split.foreignDatabase, kind).toBe(true);
+      expect(notes(split)).toContain('wins over the address');
+    }
+    // SQLite: a file elsewhere is not the app's own, and one that isn't certain is not written.
+    const file = (line: string): Detection =>
+      app({ '.env.example': `DB_CONNECTION=sqlite\nDB_DATABASE=${line}\n` });
+    expect(file('/home/me/live.sqlite').foreignDatabase).toBe(true);
+    expect(file('/home/me/live.sqlite')).not.toHaveProperty('sqlite');
+    expect(file('app.sqlite')).not.toHaveProperty('sqlite');
+    expect(notes(file('app.sqlite'))).toContain('app.sqlite');
+    expect(app(settings('sqlite', "'database' => database_path('shop.sqlite'),")).sqlite).toEqual([
+      'database/shop.sqlite',
+    ]);
   });
 
   it('reads settings in app/Config, and says when no file names the database', () => {
@@ -259,7 +339,9 @@ return ['default' => env('DB_CONNECTION', 'pgsql'), 'connections' => ['pgsql' =>
       'app/Config/database.php': "<?php return ['default' => env('DB_CONNECTION', 'mysql')];",
     });
     expect(bookstack).not.toHaveProperty('postgres');
-    expect(notes(bookstack)).toContain('the app uses MySQL');
+    expect(bookstack.mysql).toEqual({ urlEnv: 'DB_URL', image: 'mysql' });
+    expect(bookstack.foreignDatabase).toBe(true);
+    expect(notes(bookstack)).toContain('the MySQL connection in config/database.php reads no');
     for (const example of [host, 'APP_KEY=\n', undefined]) {
       const unknown = app({ '.env.example': example });
       expect(unknown).not.toHaveProperty('postgres');

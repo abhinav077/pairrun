@@ -275,6 +275,9 @@ describe('jdbcUrl', () => {
     expect(jdbcUrl(postgresUrl({ ...ACCESS, password: '' }))).toBe(
       'jdbc:postgresql://127.0.0.1:55432/shop?user=shop',
     );
+    expect(jdbcUrl('mysql://root:app@127.0.0.1:3307/shop')).toBe(
+      'jdbc:mysql://127.0.0.1:3307/shop?user=root&password=app',
+    );
     expect(jdbcUrl('postgres://a:b@[::1]:1/d?sslmode=disable')).toBe(
       'jdbc:postgresql://[::1]:1/d?sslmode=disable&user=a&password=b',
     );

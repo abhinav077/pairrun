@@ -58,7 +58,7 @@ export const CODES = {
   PR016: {
     severity: 'warning',
     title: "A stateful service isn't reset between runs",
-    fix: 'Only Postgres is reset between runs unless pairrun.yml says otherwise. If the app keeps state in this service (a cache, a queue), runs can affect each other: give it a reset command in app.reset (like redis: redis-cli FLUSHALL), or leave it out.',
+    fix: 'Only the app’s database (app.database, app.sqlite) is reset between runs unless pairrun.yml says otherwise. If the app keeps state in this service (a cache, a queue), runs can affect each other: give it a reset command in app.reset (like redis: redis-cli FLUSHALL), or leave it out.',
   },
   PR020: {
     severity: 'error',

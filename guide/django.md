@@ -24,6 +24,23 @@ app:
 - **`ready`** should be a route that doesn't touch the database, because pairrun seeds after the app answers.
 - **No `seed`?** `init` leaves it out when it can't be sure your app uses the database pairrun starts: the command would then change another one, like your own. Once the app reads its address from a variable, add the command `init` printed.
 
+## MySQL and SQLite
+
+Both work like Postgres, and `init` sets them up ([how](real-apps.md#mysql-mariadb-and-sqlite)).
+
+- **MySQL or MariaDB** (`mysqlclient` or `PyMySQL`): the settings have to read one address, as for Postgres (`dj-database-url` or `django-environ`). For `mysqlclient` the machine needs MySQL's headers; if `pip install` fails without them, use `PyMySQL` or put the `apt-get` line in `app.build`.
+- **SQLite:** `init` writes `sqlite: db.sqlite3` when the settings say `BASE_DIR / 'db.sqlite3'`. With a path from somewhere else, write it yourself.
+
+For both, the queries are counted only from spans, so add the file below. Take the OpenTelemetry package of your driver instead of the `psycopg` one, and leave out step 3 (`queries: false`):
+
+| Driver        | Package                                     | In `tracing.py`                                                                 |
+| ------------- | ------------------------------------------- | ------------------------------------------------------------------------------- |
+| SQLite        | `opentelemetry-instrumentation-sqlite3`     | `from opentelemetry.instrumentation.sqlite3 import SQLite3Instrumentor`         |
+| `PyMySQL`     | `opentelemetry-instrumentation-pymysql`     | `from opentelemetry.instrumentation.pymysql import PyMySQLInstrumentor`         |
+| `mysqlclient` | `opentelemetry-instrumentation-mysqlclient` | `from opentelemetry.instrumentation.mysqlclient import MySQLClientInstrumentor` |
+
+Then call `.instrument()` on that one.
+
 ## The line behind a finding
 
 Without any setup, pairrun counts the queries in Postgres's log and finds an N+1. It can't tell which Python line sent them, so the cause is a guess from the words a query shares with your diff.

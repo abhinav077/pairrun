@@ -676,6 +676,11 @@ describe('probeNotes', () => {
     ]);
   });
 
+  it('says nothing about a database whose queries only spans count (§13 M39)', () => {
+    const mysql = { on: false, reason: 'from spans', spansOnly: true } as const;
+    expect(probeNotes({ base: mysql, pr: mysql })).toEqual([]);
+  });
+
   it('still gives a line when a side is off without a reason', () => {
     expect(probeNotes({ base: { on: false }, pr: { on: true } })).toEqual([
       "pairrun: note: database queries are not counted on base: the database's log isn't being read",

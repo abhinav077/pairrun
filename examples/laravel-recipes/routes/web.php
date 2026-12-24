@@ -12,5 +12,6 @@ Route::get('/login', [LoginController::class, 'create'])->name('login');
 Route::post('/login', [LoginController::class, 'store']);
 
 Route::middleware('auth')->prefix('my')->group(function (): void {
-    Route::get('/recipes', MyRecipesController::class);
+    Route::get('/recipes', [MyRecipesController::class, 'index']);
+    Route::post('/recipes', [MyRecipesController::class, 'store']);
 });

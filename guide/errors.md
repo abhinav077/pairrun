@@ -69,7 +69,7 @@ Start the production build instead: `next start`, `vite preview --port $PORT`, `
 
 ## PR016
 
-**A stateful service isn't reset between runs** (warning). pairrun resets Postgres before every run, and other services only when `pairrun.yml` says how. If the app keeps state in Redis, a queue or a search index, one run can change what the next one sees: a warm cache on one side, say. Give the service a command in `app.reset`, run in its container before every run:
+**A stateful service isn't reset between runs** (warning). pairrun resets the app's database (`app.database`, `app.sqlite`) before every run, and other services only when `pairrun.yml` says how. If the app keeps state in Redis, a queue or a search index, one run can change what the next one sees: a warm cache on one side, say. Give the service a command in `app.reset`, run in its container before every run:
 
 ```yaml
 app:
@@ -151,6 +151,8 @@ Wait for what the page shows (`await expect(page.getByRole('heading')).toBeVisib
 ## PR050
 
 **Database queries aren't counted** (warning). pairrun counts queries by adding logging flags to the database service's command and reading Postgres's log. That didn't work here; doctor says why. It works with the official `postgres` images.
+
+MySQL and MariaDB have no such log: their queries are counted from the app's OpenTelemetry spans, and this warning means that none arrived. Add the tracing file of the guide for the app's framework. A Node app needs none.
 
 With `app.database.queries: false`, pairrun leaves Postgres's log alone and counts the queries from the app's own OpenTelemetry spans. `pairrun init` writes that for Laravel, Rails and Spring Boot apps that have the guide's tracing file. doctor then warns only if no span arrives:
 

@@ -1037,12 +1037,13 @@ function guessContext(guess: GuessedSetup, path: string): GuessContext {
  */
 export function withProbeNote(
   analysis: ComparisonAnalysis,
-  probe: { readonly on: boolean; readonly reason?: string } | undefined,
+  probe: { readonly on: boolean; readonly reason?: string; readonly spansOnly?: true } | undefined,
   /** The runs' queries came from OpenTelemetry spans instead (D6d). */
   fromSpans = false,
 ): ComparisonAnalysis {
-  if (probe === undefined || probe.on) return analysis;
-  const reason = probe.reason === undefined ? '' : `: ${probe.reason}`;
+  if (probe === undefined || probe.on || (probe.spansOnly === true && fromSpans)) return analysis;
+  const none = probe.spansOnly === true ? ', and none arrived' : '';
+  const reason = probe.reason === undefined ? '' : `: ${probe.reason}${none}`;
   return {
     ...analysis,
     notes: [

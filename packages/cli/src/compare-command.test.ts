@@ -444,6 +444,13 @@ describe('outcome and summary', () => {
       'a note',
       `The database's log wasn't read: ${reason}. Its queries were counted from OpenTelemetry spans.`,
     ]);
+    // MySQL: spans are the only way, so there's something to say only when none came (§13 M39).
+    const mysql = { on: false, reason: 'pairrun counts from spans', spansOnly: true } as const;
+    expect(withProbeNote(analysis, mysql, true).notes).toEqual(['a note']);
+    expect(withProbeNote(analysis, mysql).notes).toEqual([
+      'a note',
+      "Database queries weren't counted: pairrun counts from spans, and none arrived",
+    ]);
     // On, or an app without a database: nothing to say.
     for (const probe of [{ on: true }, undefined]) {
       const same = withProbeNote(analysis, probe);

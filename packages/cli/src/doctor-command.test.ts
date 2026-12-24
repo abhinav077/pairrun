@@ -272,6 +272,18 @@ describe('PR050: queries that should be counted (spec §13 M36)', () => {
     });
   });
 
+  it('asks for the tracing file when a MySQL app sends no spans (§13 M39)', () => {
+    const mysql = { on: false, reason: 'pairrun counts from spans', spansOnly: true };
+    expect(queryCount(result(mysql, true, { mysql: 'app' }), true)).toBe(
+      "database queries are counted, from the app's spans",
+    );
+    expect(queryCount(result(mysql, true), false)).toMatchObject({
+      code: 'PR050',
+      detail: 'pairrun counts from spans, and none arrived while the flows ran.',
+      fix: expect.stringContaining('tracing file') as string,
+    });
+  });
+
   it('still warns when the log should be read and is not', () => {
     const problem = queryCount(result({ on: false, reason: 'no log' }, true), true);
     expect(problem).toEqual({ code: 'PR050', detail: 'no log' });

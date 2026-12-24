@@ -58,7 +58,7 @@ app:
   services: docker-compose.db.yml # backing services only (the database)
   seed: npm run seed
   database:
-    service: db # Postgres 15+
+    service: db # Postgres 15+, MySQL or MariaDB
 flows:
   - perf/checkout.spec.ts # plain Playwright tests; each test.step is measured
   - url: /pricing # or a single page
@@ -76,8 +76,10 @@ app:
   # The seed runs once the app answers, with the same $PORT, so it can fill the app through
   # its own API: curl -X POST localhost:$PORT/api/...
   seed: node scripts/seed.mjs
-  # Postgres is reset before every run. Other services keep their state unless you give them
-  # a command, run in their container before every run:
+  # The app's SQLite file, if it has one: put back before every run, like a database service.
+  sqlite: data/app.sqlite3
+  # The app's database is put back before every run. Other services keep their state unless you
+  # give them a command, run in their container before every run:
   reset:
     redis: redis-cli FLUSHALL
   # More rows, so slow queries show: the seed gets PAIRRUN_SEED_SCALE=200 and decides what it means.

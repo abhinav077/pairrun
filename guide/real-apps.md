@@ -16,9 +16,55 @@ The seed runs once per side, before the first run. The database is then saved an
 
 If something in the app still works in the background after the seed's requests (a job, or one service telling another), let the seed wait until the result is there, not for a fixed number of seconds. A wait that is long enough most of the time fails once in a while, and then the run stops, on base or on the PR.
 
-## A database other than Postgres
+## MySQL, MariaDB and SQLite
 
-With plain commands, pairrun starts and resets only Postgres. For MySQL, MongoDB and others, run the app with Docker Compose (`app.compose`) and the database as a service next to it, so each side gets its own. What a flow writes there stays for the next run, unless [`app.reset`](#resetting-services-between-runs-appreset) puts it back.
+They work like Postgres: each side has its own, and the data is put back before every run. `init` sets this up for Laravel, Rails, Django and Node apps.
+
+**MySQL and MariaDB** are a service in the Compose file, named in `app.database`, both with plain commands and with `app.compose`:
+
+```yaml
+# docker-compose.db.yml
+services:
+  db:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: app
+      MYSQL_DATABASE: app
+    healthcheck:
+      test: ['CMD', 'mysqladmin', 'ping', '-h', '127.0.0.1', '-uroot', '-papp']
+      interval: 2s
+      retries: 60
+```
+
+```yaml
+# pairrun.yml
+app:
+  services: docker-compose.db.yml
+  database:
+    service: db
+    url_env: DATABASE_URL # mysql://root:app@127.0.0.1:<port>/app
+```
+
+- **pairrun needs the root password** (`MYSQL_ROOT_PASSWORD`, or `MARIADB_ROOT_PASSWORD`) and the database's name in the service's `environment`. The app gets `MYSQL_USER`'s login if you set one, and root's if not.
+- **How it's put back:** after the seed pairrun keeps a copy of every table. Before each run it asks the server for each table's checksum and refills only the ones that changed, so it takes a few hundredths of a second. A table with 100,000 rows that a flow writes to takes about half a second. This is outside the timed part.
+- **Only this one database** is put back. If the app has a second one on the same server, what a flow writes there stays, as with Postgres.
+- **The older `mysql` package for Node** can't log in to MySQL 8.4. Use `mysql2`, or a `mariadb` image, which `init` chooses for such an app.
+
+**SQLite** needs the path of its file, or files, from the app's folder. It works with plain commands only:
+
+```yaml
+app:
+  seed: bin/rails db:prepare
+  sqlite: storage/production.sqlite3 # or a list: [a.sqlite3, b.sqlite3]
+```
+
+The file has to exist after the seed, inside the app's folder. pairrun saves it then and puts it back before every run, also while the app has it open. `init` writes the path when it's certain of it, and a note when it isn't. Without `app.sqlite`, what a flow writes stays for the next run.
+
+**Queries** of both are counted from the app's OpenTelemetry spans, and pairrun doesn't read a log or query plans as it does for Postgres. Node apps need no setup for that; for the others, copy the guide's tracing file ([Django](django.md#the-line-behind-a-finding), [Laravel](laravel.md#the-line-behind-a-finding), [Rails](rails.md#the-line-behind-a-finding)).
+
+## Other databases
+
+With plain commands, pairrun starts and resets only Postgres, MySQL and MariaDB. For MongoDB and others, run the app with Docker Compose (`app.compose`) and the database as a service next to it, so each side gets its own. What a flow writes there stays for the next run, unless [`app.reset`](#resetting-services-between-runs-appreset) puts it back.
 
 In a Node app, pairrun counts the queries to MySQL and SQLite by itself. It doesn't see **MongoDB**: for that, start the app with OpenTelemetry's own packages (`@opentelemetry/sdk-node` and `@opentelemetry/instrumentation-mongodb`, sending to `OTEL_EXPORTER_OTLP_ENDPOINT`, which pairrun sets). The queries are then counted, but with two limits:
 
@@ -66,7 +112,7 @@ app:
 - The key is the service's name in the Compose file; the value is a shell command run inside that service's container (`sh -c`), for the side being measured.
 - It runs before every run (warm-up, timing, diagnostic and memory runs), while the app is paused, right after the database reset. It has 30 seconds.
 - A command that fails stops that side with "the reset of redis failed" and the command's last output lines. It's never reported as a slowdown.
-- It can't name the app's own service or the Postgres service (`app.database.service`), which is already reset. With plain commands it needs `app.services`.
+- It can't name the app's own service or the database service (`app.database.service`), which is already reset. With plain commands it needs `app.services`.
 - **Keep the login sessions.** If the app keeps login sessions in that service (common with Redis), `FLUSHALL` also deletes the saved login, and every flow after the first lands on the login page. Delete only what a run changes instead, for example cache keys: `redis-cli --scan --pattern 'cache:*' | xargs -r redis-cli DEL`.
 - `pairrun doctor` warns (PR016) about a stateful service with no reset.
 

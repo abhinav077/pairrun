@@ -3,7 +3,7 @@
 ## One run, end to end
 
 1. pairrun checks out the PR's merge base ("base") and the PR into two folders, builds both, and starts both apps on the same machine, each with its own database.
-2. It seeds each database once, logs in once per side (`auth.setup`), and saves the seeded database as a template. Before every run the database is reset from it.
+2. It seeds each database once, logs in once per side (`auth.setup`), and saves the seeded database. Before every run the database is put back from that copy (Postgres, MySQL, MariaDB, or the app's SQLite file).
 3. It runs every flow on both sides, alternating: base, PR, PR, base, base, PR… The side that isn't running is paused, so it can't steal CPU. The first run of each side is a warm-up and is thrown away.
 4. Requests to any site other than the app fail, the same on both sides, so a slow ad or widget can't make one side look slower. The comment lists the blocked sites; `network.allow` lets some through, and `network.third_party: replay` replays them instead ([Other sites](#other-sites)).
 5. It compares the two sides with paired statistics and writes the comment, `result.json` (every sample) and `pairrun-report.html` (the comment, a chart of every run, and screenshots).

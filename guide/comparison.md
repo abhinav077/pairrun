@@ -39,7 +39,7 @@ From perfgate: running base and PR on one machine, alternating; freezing the rul
 
 pairrun's limits today:
 
-- Postgres only for the database probe (MySQL later).
+- Query plans and slower queries only for Postgres. In MySQL, SQLite and others it counts queries and finds an N+1.
 - One machine per run, so a full run takes longer than a page-load check.
 - No Lighthouse-style audit advice: it reports what changed, not how to make a fast page faster.
 - Its own false-alarm rate is still being measured. Until then it starts warn-only, and the README explains how to measure the noise on your app before letting it block merges.

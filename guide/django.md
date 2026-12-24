@@ -24,6 +24,15 @@ app:
 - **`ready`** should be a route that doesn't touch the database, because pairrun seeds after the app answers.
 - **No `seed`?** `init` leaves it out when it can't be sure your app uses the database pairrun starts: the command would then change another one, like your own. Once the app reads its address from a variable, add the command `init` printed.
 
+## MySQL and SQLite
+
+Both work like Postgres, and `init` sets them up ([how](real-apps.md#mysql-mariadb-and-sqlite)).
+
+- **MySQL or MariaDB** (`mysqlclient` or `PyMySQL`): the settings have to read one address, as for Postgres (`dj-database-url` or `django-environ`).
+- **SQLite:** `init` writes `sqlite: db.sqlite3` when the settings say `BASE_DIR / 'db.sqlite3'`. With a path from somewhere else, write it yourself.
+
+For both, the queries are counted only from spans, so add the file below, without `queries: false`.
+
 ## The line behind a finding
 
 Without any setup, pairrun counts the queries in Postgres's log and finds an N+1. It can't tell which Python line sent them, so the cause is a guess from the words a query shares with your diff.

@@ -20,7 +20,7 @@ app:
 - **`start`** is what `php artisan serve` runs, without `artisan serve` around it. That command puts PHP's workers in a process group of their own, where pairrun can't measure their CPU time, pause them, or be sure to stop them.
 - **`APP_ENV=production APP_DEBUG=false`** win over the `.env` made from `.env.example`, so debug tools stay off. If a provider forces HTTPS links in production, use another name (`init` writes `staging`): pairrun opens the app on `http://localhost`.
 - **`XDEBUG_MODE=off`**: GitHub's machines have Xdebug on, which makes PHP much slower.
-- **`url_env`** is the variable the Postgres connection reads its address from: `DB_URL`, or `DATABASE_URL` in apps made before Laravel 11. The connection in `config/database.php` needs its `'url' => env('DB_URL')` line.
+- **`url_env`** is the variable the connection reads its address from: `DB_URL`, or `DATABASE_URL` in apps made before Laravel 11. The connection in `config/database.php` needs its `'url' => env('DB_URL')` line.
 - **No `config:cache` or `optimize` in `build`.** They would save the settings before pairrun gives the app its database, and the app would use another one.
 - **`ready`** should be a route that doesn't touch the database, because pairrun makes the tables after the app answers. `/up` is one. Without a health route, a file such as `/robots.txt` works.
 - **No `seed`?** `init` leaves it out when it can't be sure your app uses the database pairrun starts: the command would then change another one, like your own. Once the app reads its address from a variable, add the command `init` printed.
@@ -60,9 +60,11 @@ The example has such a setup with [FrankenPHP](https://frankenphp.dev): its [`Do
 
 ## MySQL and SQLite
 
-With plain commands, pairrun starts and resets only Postgres.
+Both work like Postgres, and `init` sets them up ([how](real-apps.md#mysql-mariadb-and-sqlite)).
 
-- **MySQL or MariaDB:** use Docker Compose with the database as a service, so each side gets its own.
-- **SQLite:** works, but the file isn't put back between runs: what a flow writes is still there for the next one.
+- **MySQL:** the `mysql` connection needs its `'url' => env('DB_URL')` line, as above.
+- **MariaDB:** Laravel picks the driver by the first word of the address, and pairrun's says `mysql`. So `init` puts `DB_URL="mariadb${DB_URL#mysql}"` in front of the commands.
+- **A socket or `read` and `write` hosts** in the connection win over the address. `init` then writes no `seed`, because the app could reach another database. It also keeps your shell's `DB_SOCKET` from the app (`app.unset`).
+- **SQLite:** `init` writes `sqlite: database/database.sqlite`. If `DB_DATABASE` in `.env.example` names another file, write its path yourself.
 
 For both, the queries are counted only from spans, so add the file above.

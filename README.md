@@ -4,12 +4,12 @@ See what a pull request changes when your app actually runs.
 
 On every pull request, pairrun runs your app's real user flows on the base branch and on the PR, side by side on the same machine. It compares page speed, network calls, errors, database queries and memory, and posts one comment naming the line that caused each problem.
 
-**Status:** V0. It works end to end on GitHub ([demo pull requests](https://github.com/abhinav077/pairrun-playground/pulls)). Its false-alarm rate is still being measured, so it starts warn-only.
+**Status:** it works end to end on GitHub ([demo pull requests](https://github.com/abhinav077/pairrun-playground/pulls)). In a study that compared one app (umami) with itself on GitHub's machines, using pairrun 1.1.0, 1 of 1,158 runs got a false block ([numbers and raw data](https://github.com/abhinav077/pairrun-aa-study/blob/data/REPORT.md)). Your app may be noisier, so pairrun starts warn-only.
 
 ## Quick start
 
 ```bash
-npx pairrun init      # writes pairrun.yml, two workflow files and a starter flow
+npx pairrun init      # writes pairrun.yml, six workflow files and a starter flow
 npx pairrun doctor    # optional: checks the setup and tries a run here
 ```
 

@@ -5,14 +5,20 @@ namespace Database\Seeders;
 use App\Models\User;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /** The same data every time: 8 authors, 200 recipes with 10 steps each, and one demo user. */
 class DatabaseSeeder extends Seeder
 {
     public function run(): void
     {
+        // Works on Postgres and on MySQL, whose TRUNCATE can't be part of a transaction.
+        Schema::withoutForeignKeyConstraints(function (): void {
+            foreach (['steps', 'recipes', 'authors', 'users'] as $table) {
+                DB::table($table)->truncate();
+            }
+        });
         DB::transaction(function (): void {
-            DB::statement('truncate steps, recipes, authors, users restart identity');
             // The demo login the flows use (login.setup.ts). It opens only this example's own data.
             $demo = User::create([
                 'name' => 'Demo',

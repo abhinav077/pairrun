@@ -7,4 +7,5 @@ Rails.application.routes.draw do
 
   resource :session, only: [ :new, :create ]
   get "my/events" => "my_events#index", as: :my_events
+  post "my/events" => "my_events#create"
 end

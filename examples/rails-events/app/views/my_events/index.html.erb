@@ -5,3 +5,7 @@
     <li><%= event.name %></li>
   <% end %>
 </ul>
+<%= form_with url: my_events_path do |form| %>
+  <%= form.label :name, "Name" %> <%= form.text_field :name, required: true %>
+  <%= form.submit "Add event" %>
+<% end %>

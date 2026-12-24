@@ -36,6 +36,7 @@ export {
   CHECKPOINTS,
   DEFAULT_FLOORS,
   DEFAULT_PAIRS,
+  SMALL_LCP_MS,
   NOISE_MULTIPLIER,
   PRIVATE_REPO,
 } from './defaults.js';

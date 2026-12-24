@@ -73,6 +73,42 @@ function split(runs: readonly SampleRun[]): SampleRun[] {
   return runs.map((run) => ({ ...run, machine: 1 + Math.max(0, Math.floor(run.pair / 10)) }));
 }
 
+describe('a change too small to notice on a fast page (§13 E4b)', () => {
+  /** 20 pairs around 50 ms where single runs move by several ms, as on a real fast page. */
+  const fast = (slowerMs = 0, ms = 50): SampleRun[] =>
+    simulate({ pairs: 20, baseLcp: ms, prLcp: ms }).map((run) => {
+      const wobble = run.pair < 0 ? 0 : [-8, 6, 0, 9, -5, 3, 8, -6, 4, -2][run.pair % 10];
+      const moved = run.side === 'pr' ? (wobble ?? 0) * (ms / 50) + slowerMs : 0;
+      return { ...run, metrics: { ...run.metrics, lcp: ms + moved } };
+    });
+  const lcpOf = (runs: SampleRun[], floors?: { LCP: number }): TimingResult =>
+    timing(
+      analyzeComparison(runs, { seed: 'test', ...(floors === undefined ? {} : { floors }) })
+        .results,
+      'LCP',
+    );
+
+  it('gives 8 ms at the base page speed, and only where that is more than Δ', () => {
+    expect(lcpOf(fast()).smallDelta).toBeCloseTo(Math.log(58 / 50), 12);
+    expect(lcpOf(fast(0, 1000))).not.toHaveProperty('smallDelta');
+  });
+
+  it('passes noise that Δ alone leaves open, and still reports slowdowns', () => {
+    const { smallDelta, smallUsed, ...rest } = lcpOf(fast(1));
+    expect(rest.interval.high).toBeGreaterThan(rest.delta);
+    expect(rest.interval.high).toBeLessThan(smallDelta ?? 0);
+    expect(rest.verdict).toBe('pass');
+    expect(smallUsed).toBe(true);
+    expect(lcpOf(fast(16)).verdict).toBe('regression');
+  });
+
+  it("leaves the user's own thresholds.lcp alone", () => {
+    const own = lcpOf(fast(1), { LCP: 5 });
+    expect(own.verdict).toBe('inconclusive');
+    expect(own).not.toHaveProperty('smallDelta');
+  });
+});
+
 describe('several machines (E11)', () => {
   it('has nothing to say about machines that agree, and finds what is on all of them', () => {
     const same = analyzeComparison(split(simulate({ pairs: 40 })), { seed: 'test' });

@@ -33,7 +33,7 @@ import {
   type Verdict,
 } from '@pairrun/stats';
 
-import { DEFAULT_FLOORS } from './defaults.js';
+import { DEFAULT_FLOORS, SMALL_LCP_MS } from './defaults.js';
 
 import { describeDrift, findDrift } from './drift.js';
 import { flowIssues, type FlowIssue, type FlowOutcome } from './flow-issues.js';
@@ -142,6 +142,10 @@ export interface TimingResult {
    * machines, this run's own noise when it's larger than the calibration's (§13 E11l).
    */
   readonly passDelta?: number;
+  /** LCP on a fast page: 8 ms on the difference scale, when that's more than the margin (§13 E4b). */
+  readonly smallDelta?: number;
+  /** This ✅ or ❔ was judged by `smallDelta`. */
+  readonly smallUsed?: true;
   /** Δ's floor on the difference scale: Δ is the larger of it and the noise term (E3). */
   readonly floor?: number;
   /** Set when Δ's noise term came from the repo's calibration (pairrun.yml `noise`), not this run. */
@@ -524,6 +528,13 @@ export function analyzeComparison(
       const pooled = machines.length === usable.length;
       const ownDelta = threshold({ floor, runStandardError: analysis.standardError }).delta;
       const passDelta = pooled && ownDelta > delta ? { passDelta: ownDelta } : {};
+      const margin = Math.max(delta, passDelta.passDelta ?? 0);
+      // A floor the user chose is their answer to "what is too small": it stands.
+      const smallShift =
+        spec.name === 'LCP' && options.floors?.LCP === undefined
+          ? Math.log(1 + SMALL_LCP_MS / median(base))
+          : 0;
+      const smallDelta = smallShift > margin ? { smallDelta: smallShift } : {};
       if (spec.blocking && pooled) {
         machineTests.push(
           ...compareMachines(pairDifferences(base, pr, spec.scale), machines).map((test) => ({
@@ -547,6 +558,7 @@ export function analyzeComparison(
           interval: analysis.interval,
           delta,
           ...passDelta,
+          ...smallDelta,
         },
         partial: {
           kind: 'timing',
@@ -562,6 +574,7 @@ export function analyzeComparison(
           interval: analysis.interval,
           delta,
           ...passDelta,
+          ...smallDelta,
           floor,
           ...(noiseSource === 'calibration' ? { deltaFrom: 'calibration' as const } : {}),
         },
@@ -580,6 +593,7 @@ export function analyzeComparison(
       verdict: d?.verdict ?? 'inconclusive',
       pWorse: d?.pWorseAdjusted ?? 1,
       pBetter: d?.pBetterAdjusted ?? 1,
+      ...(d?.smallUsed === undefined ? {} : { smallUsed: d.smallUsed }),
     };
   });
 

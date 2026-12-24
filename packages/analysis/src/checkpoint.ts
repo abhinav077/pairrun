@@ -61,7 +61,11 @@ export function checkpointDecision(
     shift: r.shift,
     interval: r.interval,
     // Results saved before M15 have no floor: then Δ is the floor too, and never shrinks.
-    threshold: { delta: r.delta, floor: r.floor ?? r.delta },
+    // More pairs never make a pass need less than the small-change margin of a fast page (E4b).
+    threshold: {
+      delta: Math.max(r.delta, r.smallDelta ?? 0),
+      floor: Math.max(r.floor ?? r.delta, r.smallDelta ?? 0),
+    },
   }));
   const undecided = states.filter((s) => !isDecided(s.verdict)).map((s) => s.id);
   const decision = earlyStop(pairs, checkpoints, states);

@@ -57,6 +57,21 @@ const analysisOf = (results: readonly TimingResult[]): ComparisonAnalysis => ({
 });
 
 describe('checkpointDecision (E7b)', () => {
+  it('goes on while an LCP could still pass as too small to notice (§13 E4b)', () => {
+    const noisy = {
+      verdict: 'inconclusive',
+      shift: 0.01,
+      interval: { low: -0.1, high: 0.16 },
+      delta: 0.12,
+    } as const;
+    expect(checkpointDecision(analysisOf([lcp(noisy)]), 20, PUBLIC)).toMatchObject({
+      stop: true,
+      reason: 'noise-too-high',
+    });
+    const fast = lcp({ ...noisy, base: 50, smallDelta: Math.log(58 / 50) });
+    expect(checkpointDecision(analysisOf([fast]), 20, PUBLIC)).toMatchObject({ stop: false });
+  });
+
   it('stops once every blocking metric is a regression or a pass', () => {
     const decided = analysisOf([
       lcp({}),
